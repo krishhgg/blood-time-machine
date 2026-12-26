@@ -78,6 +78,58 @@ pub fn MemStoreState.new(
     }
 }
 
+@derive(Eq, Show, std.Json)
+pub struct MemPersistedStoreSnapshot {
+    pub target_identity: str
+    pub persisted_generation: u64
+    pub records: Map<str, HistoryRecord>
+    pub published_blobs: Map<str, Map<str, Vec<u8>>>
+}
+
+pub fn MemStoreState.to_persisted_published_json(st: MemStoreState) -> str {
+    std.json.encode(MemPersistedStoreSnapshot {
+        target_identity: st.target_identity.clone()
+        persisted_generation: st.current_generation
+        records: st.records.clone()
+        published_blobs: st.published_blobs.clone()
+    })
+}
+
+/// Constructs a brand-new post-restart `MemStoreState` SOLELY from serialized durable
+/// published records and blobs (zero staged entries, zero shared staging handles).
+pub fn MemStoreState.from_persisted_published_json(
+    raw_json: str,
+    new_generation: u64,
+) -> MemStoreState fails { AdapterError } {
+    let snap = try {
+        std.json.decode<MemPersistedStoreSnapshot>(raw_json)?
+    } catch {
+        err => fail AdapterError.CorruptArtifact {
+            artifact_id: "checkpoint_store_state"
+            reason: "failed to decode persisted store state: $err"
+        }
+    }
+    if new_generation <= snap.persisted_generation {
+        fail AdapterError.StaleGeneration {
+            target_identity: snap.target_identity.clone()
+            expected: snap.persisted_generation + 1
+            actual: new_generation
+        }
+    }
+    MemStoreState {
+        target_identity: snap.target_identity
+        current_generation: new_generation
+        next_staging_seq: 100
+        staged: Map.new()
+        aborted_handles: Map.new()
+        records: snap.records
+        published_blobs: snap.published_blobs
+        quarantined_staging_ids: []
+        simulate_fail_before_publish: false
+        simulate_publish_uncertain: false
+    }
+}
+
 priv fn release_store_mutex(move s: std.sync.Shared<std.sync.Mutex<MemStoreState>>) {
     std.sync.Shared.release_mutex(move s)
 }
@@ -233,16 +285,27 @@ pub layer CheckpointStore.InMemory(
             }
             verify_handle_and_writer(entry, handle, fencing)?
 
+            // Always invalidate any prior validation state BEFORE running checks so a failed
+            // revalidation never leaves stale `validated: true` behind.
+            st.staged.insert(handle.staging_id.clone(), MemStagedEntry { validated: false, ..entry.clone() })
+
             let errors = verify_stored_blobs_match_manifest(entry.manifest, entry.stored_blobs)
             if (try entry.manifest.validate()).is_err() {
                 errors.push("manifest validation or canonical SHA-256 digest check failed")
+            }
+            let recomputed = entry.manifest.compute_canonical_digest()
+            if recomputed != entry.manifest.manifest_digest || recomputed != handle.manifest_digest {
+                errors.push("canonical manifest digest does not match StagingHandle.manifest_digest")
+            }
+            if entry.manifest.checkpoint_id != handle.checkpoint_id {
+                errors.push("manifest checkpoint_id does not match StagingHandle.checkpoint_id")
             }
             if !errors.is_empty() {
                 return ValidationReport {
                     staging_id: handle.staging_id.clone()
                     checkpoint_id: handle.checkpoint_id.clone()
                     valid: false
-                    manifest_digest: entry.manifest.manifest_digest.clone()
+                    manifest_digest: recomputed
                     verified_artifact_count: 0
                     errors
                 }
@@ -253,7 +316,7 @@ pub layer CheckpointStore.InMemory(
                 staging_id: handle.staging_id.clone()
                 checkpoint_id: handle.checkpoint_id.clone()
                 valid: true
-                manifest_digest: entry.manifest.manifest_digest.clone()
+                manifest_digest: recomputed
                 verified_artifact_count: verified_count
                 errors: []
             }
@@ -272,18 +335,44 @@ pub layer CheckpointStore.InMemory(
             }
             verify_handle_and_writer(entry, handle, fencing)?
 
+            if !entry.validated {
+                fail AdapterError.PreconditionFailed {
+                    reason: "staged checkpoint '${handle.staging_id}' must be validated before publish_atomic"
+                }
+            }
+
+            // Revalidate full manifest, canonical digest, StagingHandle binding, and stored
+            // artifact SHA-256 bytes immediately before atomic promotion.
+            if (try entry.manifest.validate()).is_err() {
+                st.staged.insert(handle.staging_id.clone(), MemStagedEntry { validated: false, ..entry.clone() })
+                return PublicationOutcome.Unpublished {
+                    error: .CorruptStagedPayload {
+                        staging_id: handle.staging_id.clone()
+                        reason: "staged manifest failed revalidation immediately before publish_atomic"
+                    }
+                }
+            }
+            let recomputed = entry.manifest.compute_canonical_digest()
+            if recomputed != entry.manifest.manifest_digest
+                || recomputed != handle.manifest_digest
+                || entry.manifest.checkpoint_id != handle.checkpoint_id
+            {
+                st.staged.insert(handle.staging_id.clone(), MemStagedEntry { validated: false, ..entry.clone() })
+                return PublicationOutcome.Unpublished {
+                    error: .CorruptStagedPayload {
+                        staging_id: handle.staging_id.clone()
+                        reason: "staged manifest digest or checkpoint_id diverged from immutable StagingHandle"
+                    }
+                }
+            }
             let blob_errs = verify_stored_blobs_match_manifest(entry.manifest, entry.stored_blobs)
             if !blob_errs.is_empty() {
+                st.staged.insert(handle.staging_id.clone(), MemStagedEntry { validated: false, ..entry.clone() })
                 return PublicationOutcome.Unpublished {
                     error: .CorruptStagedPayload {
                         staging_id: handle.staging_id.clone()
                         reason: "staged payload failed SHA-256 verification before promotion"
                     }
-                }
-            }
-            if !entry.validated {
-                fail AdapterError.PreconditionFailed {
-                    reason: "staged checkpoint '${handle.staging_id}' must be validated before publish_atomic"
                 }
             }
             let cp_key = entry.manifest.checkpoint_id.value
@@ -467,6 +556,92 @@ pub layer CheckpointStore.InMemory(
                 outcomes.push(ReconcileOutcome.Clean)
             }
             outcomes
+        }
+    }
+
+    fn materialize_published_artifact(
+        req: ArtifactMaterializeRequest,
+    ) -> MaterializedArtifact fails { AdapterError } {
+        req.validate()?
+        std.sync.Shared.with_mutex(state) { st =>
+            req.fencing.verify_against(st.target_identity, st.current_generation)?
+            let .Some(rec) = st.records.lookup(req.checkpoint_id.value) else {
+                fail AdapterError.NotFound { resource: req.checkpoint_id.value.clone() }
+            }
+            if rec.durability_uncertain || rec.expired || rec.deleted {
+                fail AdapterError.PreconditionFailed {
+                    reason: "checkpoint '${req.checkpoint_id.value}' is not durable and active for materialization"
+                }
+            }
+            let lease_active = for l in rec.active_leases {
+                if l.lease_id == req.lease_id && l.holder_id == req.holder_id {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !lease_active {
+                fail AdapterError.PreconditionFailed {
+                    reason: "active lease '${req.lease_id}' held by '${req.holder_id}' is required to materialize published artifacts"
+                }
+            }
+            let found_art: Option<ArtifactEntry> = for art in rec.manifest.all_artifacts() {
+                if art.artifact_id == req.artifact_id {
+                    break .Some(art.clone())
+                }
+            } else {
+                .None
+            }
+            let .Some(art) = found_art else {
+                fail AdapterError.NotFound { resource: req.artifact_id.clone() }
+            }
+            let source: PublishedArtifactSource = match art.locator {
+                .StagedBlob { size_bytes, .. } => {
+                    let .Some(cp_blobs) = st.published_blobs.lookup(req.checkpoint_id.value) else {
+                        fail AdapterError.CorruptArtifact {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "published blob bucket missing for checkpoint '${req.checkpoint_id.value}'"
+                        }
+                    }
+                    let .Some(bytes) = cp_blobs.lookup(art.artifact_id) else {
+                        fail AdapterError.CorruptArtifact {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "published bytes missing for artifact '${art.artifact_id}'"
+                        }
+                    }
+                    if bytes.len() != size_bytes || sha256_hex_digest(bytes) != art.digest {
+                        fail AdapterError.CorruptArtifact {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "published bytes failed SHA-256 verification during materialization"
+                        }
+                    }
+                    PublishedArtifactSource.PublishedBytes { bytes: bytes.clone() }
+                }
+                .PostgresImmutableTemplate {
+                    cluster_identity,
+                    database_name,
+                    owner_role,
+                    ownership_generation,
+                    allow_connections_disabled,
+                    is_template_flag_false,
+                    verification_digest,
+                } => PublishedArtifactSource.PostgresImmutableTemplate {
+                    cluster_identity: cluster_identity.clone()
+                    database_name: database_name.clone()
+                    owner_role: owner_role.clone()
+                    ownership_generation
+                    allow_connections_disabled
+                    is_template_flag_false
+                    verification_digest: verification_digest.clone()
+                }
+            }
+            MaterializedArtifact {
+                checkpoint_id: req.checkpoint_id.clone()
+                artifact: art
+                source
+                lease_id: req.lease_id.clone()
+                store_generation: st.current_generation
+            }
         }
     }
 
@@ -681,6 +856,92 @@ pub struct MemResourceMeta {
     pub cleanup_attempts: u32
 }
 
+/// Shared destination occupancy & ownership-loss guard enforced by ALL four reference restore
+/// adapters: refuses handoff/overwrite whenever `ownership_lost == true`, requires verified
+/// `OwnershipHandoff` with strictly higher generation when occupied, and rejects forged
+/// handoffs on empty destinations.
+priv fn check_mem_destination_occupancy(
+    resources: Map<str, MemResourceMeta>,
+    dest_id: str,
+    ownership_handoff: Option<OwnershipHandoff>,
+) -> Option<RestoreOutcome> fails { AdapterError } {
+    if resources.lookup(dest_id) is .Some(existing) {
+        if existing.ownership_lost {
+            return .Some(RestoreOutcome.RefusedOwnershipLost {
+                destination_identity: dest_id.clone()
+                reason: "existing resource has ownership_lost=true; refusing overwrite or handoff to preserve resource for operator reclaim"
+            })
+        }
+        let .Some(handoff) = ownership_handoff else {
+            return .Some(RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: existing.ownership.owner.owner_id.clone()
+                reason: "destination already occupied; explicit OwnershipHandoff with strictly higher generation required"
+            })
+        }
+        if !existing.ownership.matches(handoff.previous_ownership) {
+            return .Some(RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: existing.ownership.owner.owner_id.clone()
+                reason: "ownership_handoff.previous_ownership does not match current occupant"
+            })
+        }
+        if handoff.new_ownership.generation <= existing.ownership.generation {
+            fail AdapterError.StaleGeneration {
+                target_identity: dest_id.clone()
+                expected: existing.ownership.generation + 1
+                actual: handoff.new_ownership.generation
+            }
+        }
+    } else if ownership_handoff is .Some(_) {
+        fail AdapterError.PreconditionFailed {
+            reason: "ownership_handoff requires an existing occupied destination"
+        }
+    }
+    .None
+}
+
+/// Verifies a materialized blob payload's checkpoint binding, non-emptiness, byte size, and
+/// recomputed SHA-256 against `artifact.digest` exclusively from published bytes.
+priv fn verify_materialized_blob_bytes(
+    mat: MaterializedArtifact,
+    expected_cp_id: bdev.contract.CheckpointId,
+) -> (Option<Vec<u8>>, Option<RestoreOutcome>) {
+    if mat.checkpoint_id != expected_cp_id {
+        return (.None, .Some(RestoreOutcome.IntegrityFailed {
+            artifact_id: mat.artifact.artifact_id.clone()
+            reason: "materialized checkpoint_id does not match restore request checkpoint_id"
+        }))
+    }
+    match mat.source {
+        .PublishedBytes { bytes } => {
+            if bytes.is_empty() {
+                return (.None, .Some(RestoreOutcome.IntegrityFailed {
+                    artifact_id: mat.artifact.artifact_id.clone()
+                    reason: "materialized published byte payload is empty"
+                }))
+            }
+            if bytes.len() != mat.artifact.size_bytes {
+                return (.None, .Some(RestoreOutcome.IntegrityFailed {
+                    artifact_id: mat.artifact.artifact_id.clone()
+                    reason: "materialized payload size does not match artifact.size_bytes"
+                }))
+            }
+            if sha256_hex_digest(bytes) != mat.artifact.digest {
+                return (.None, .Some(RestoreOutcome.IntegrityFailed {
+                    artifact_id: mat.artifact.artifact_id.clone()
+                    reason: "materialized payload SHA-256 does not match artifact.digest"
+                }))
+            }
+            (.Some(bytes.clone()), .None)
+        }
+        _ => (.None, .Some(RestoreOutcome.IntegrityFailed {
+            artifact_id: mat.artifact.artifact_id.clone()
+            reason: "expected PublishedBytes materialized source for blob-backed artifact"
+        }))
+    }
+}
+
 priv fn run_mem_cleanup(
     resources_in: Map<str, MemResourceMeta>,
     cleaned_in: Set<str>,
@@ -783,6 +1044,17 @@ priv fn serialize_db_payload(schema_fp: str, tables: Map<str, Map<str, str>>) ->
     std.bytes.of_str(encoded)
 }
 
+pub struct MemPgTemplateRecord {
+    pub cluster_identity: str
+    pub database_name: str
+    pub resource_identity: str
+    pub owner_role: str
+    pub ownership_generation: u64
+    pub allow_connections_disabled: bool
+    pub is_template_flag_false: bool
+    pub instance: MemDbInstance
+}
+
 pub struct MemDbState {
     pub engine: DbEngineKind
     pub source_identity: str
@@ -795,7 +1067,8 @@ pub struct MemDbState {
     pub source_corrupt: bool
     pub next_art_seq: u64
     pub artifacts: Map<str, ArtifactEntry>
-    pub pg_templates: Map<str, MemDbInstance>
+    pub pg_templates: Map<str, MemPgTemplateRecord>
+    pub pg_template_by_resource: Map<str, str>
     pub clones: Map<str, MemDbInstance>
     pub resources: Map<str, MemResourceMeta>
     pub cleaned_history: Set<str>
@@ -825,6 +1098,7 @@ pub fn MemDbState.new(
         next_art_seq: 1
         artifacts: Map.new()
         pg_templates: Map.new()
+        pg_template_by_resource: Map.new()
         clones: Map.new()
         resources: Map.new()
         cleaned_history: Set.new()
@@ -1000,7 +1274,7 @@ pub layer DbAdapter.InMemory(
                     persisted_intent_id: req.persisted_intent.intent_id.clone()
                     persisted_intent_digest: req.persisted_intent.intent_digest.clone()
                     fencing: req.fencing.clone()
-                    created_at_ms: 1735200002000
+                    frozen_at_ms: 1735200002000
                 }
             }
         }
@@ -1083,13 +1357,25 @@ pub layer DbAdapter.InMemory(
                 }
                 .Postgres => {
                     let tpl_name = "btm_tpl_pg_$seq"
+                    let owner_role = req.staging_destination.ownership.owner.owner_id.clone()
+                    let res_id = req.staging_destination.destination_identity.clone()
                     st.pg_templates.insert(
                         tpl_name.clone(),
-                        MemDbInstance {
-                            schema_fingerprint: schema_fp.clone()
-                            tables: st.source_db.tables.clone()
+                        MemPgTemplateRecord {
+                            cluster_identity: st.source_identity.clone()
+                            database_name: tpl_name.clone()
+                            resource_identity: res_id.clone()
+                            owner_role: owner_role.clone()
+                            ownership_generation: req.fencing.generation
+                            allow_connections_disabled: true
+                            is_template_flag_false: true
+                            instance: MemDbInstance {
+                                schema_fingerprint: schema_fp.clone()
+                                tables: st.source_db.tables.clone()
+                            }
                         },
                     )
+                    st.pg_template_by_resource.insert(res_id, tpl_name.clone())
                     ArtifactEntry {
                         artifact_id: "art_pg_tpl_$seq"
                         kind: .PostgresTemplate
@@ -1103,7 +1389,7 @@ pub layer DbAdapter.InMemory(
                         locator: .PostgresImmutableTemplate {
                             cluster_identity: st.source_identity.clone()
                             database_name: tpl_name
-                            owner_role: req.staging_destination.ownership.owner.owner_id.clone()
+                            owner_role
                             ownership_generation: req.fencing.generation
                             allow_connections_disabled: true
                             is_template_flag_false: true
@@ -1164,7 +1450,15 @@ pub layer DbAdapter.InMemory(
                         reason: if ok { "SHA-256 verified against stored bytes" } else { "SHA-256 mismatch against stored bytes" }
                     }
                 }
-                .PostgresImmutableTemplate { database_name, .. } => {
+                .PostgresImmutableTemplate {
+                    cluster_identity,
+                    database_name,
+                    owner_role,
+                    ownership_generation,
+                    allow_connections_disabled,
+                    is_template_flag_false,
+                    verification_digest,
+                } => {
                     let .Some(tpl) = st.pg_templates.lookup(database_name) else {
                         return ArtifactValidation {
                             artifact_id: artifact.artifact_id.clone()
@@ -1174,14 +1468,22 @@ pub layer DbAdapter.InMemory(
                             reason: "immutable PostgreSQL template database not found"
                         }
                     }
-                    let computed = sha256_hex_digest(serialize_db_payload(tpl.schema_fingerprint, tpl.tables))
-                    let ok = computed == artifact.digest && tpl.schema_fingerprint == schema_fp
+                    let computed = sha256_hex_digest(serialize_db_payload(tpl.instance.schema_fingerprint, tpl.instance.tables))
+                    let meta_ok = tpl.cluster_identity == cluster_identity
+                        && tpl.database_name == database_name
+                        && tpl.owner_role == owner_role
+                        && tpl.ownership_generation == ownership_generation
+                        && tpl.allow_connections_disabled
+                        && allow_connections_disabled
+                        && tpl.is_template_flag_false
+                        && is_template_flag_false
+                    let ok = meta_ok && computed == artifact.digest && computed == verification_digest && tpl.instance.schema_fingerprint == schema_fp
                     ArtifactValidation {
                         artifact_id: artifact.artifact_id.clone()
                         valid: ok
                         computed_digest: computed
-                        schema_fingerprint: tpl.schema_fingerprint.clone()
-                        reason: if ok { "immutable template digest verified" } else { "immutable template digest mismatch" }
+                        schema_fingerprint: tpl.instance.schema_fingerprint.clone()
+                        reason: if ok { "immutable template metadata and digest verified" } else { "immutable template metadata or digest mismatch" }
                     }
                 }
             }
@@ -1205,74 +1507,51 @@ pub layer DbAdapter.InMemory(
             )? is .Some(refusal) {
                 return refusal
             }
+            let art = req.materialized.artifact
             let allowed_arts: [ArtifactKind; 1] = match st.engine {
                 .Sqlite => [.SqliteBackup]
                 .Postgres => [.PostgresTemplate]
             }
-            validate_artifact_for_adapter(req.artifact, allowed_arts)?
+            validate_artifact_for_adapter(art, allowed_arts)?
 
-            // Check destination occupancy and explicit ownership handoff.
+            // Check destination occupancy, ownership loss (never bypassed via handoff), and strict handoff.
             let dest_id = req.destination.destination_identity
-            if st.resources.lookup(dest_id) is .Some(existing) {
-                let .Some(handoff) = req.ownership_handoff else {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "destination already occupied; explicit OwnershipHandoff required"
-                    }
-                }
-                if !existing.ownership.matches(handoff.previous_ownership) {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "ownership_handoff.previous_ownership does not match current occupant"
-                    }
-                }
+            if check_mem_destination_occupancy(st.resources, dest_id, req.ownership_handoff)? is .Some(refusal) {
+                return refusal
             }
 
-            // Fail closed on unknown artifact or missing schema evidence.
-            if !st.artifacts.contains(req.artifact.artifact_id) {
-                return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "unknown database artifact ID; refusing to synthesize state"
-                }
-            }
-            let .Some(art_schema) = req.artifact.schema_fingerprint else {
+            let .Some(art_schema) = art.schema_fingerprint else {
                 return RestoreOutcome.MissingSchemaEvidence {
-                    artifact_id: req.artifact.artifact_id.clone()
+                    artifact_id: art.artifact_id.clone()
                     reason: "artifact missing required schema_fingerprint"
                 }
             }
             let .Some(want_schema) = req.expected_schema_fingerprint else {
                 return RestoreOutcome.MissingSchemaEvidence {
-                    artifact_id: req.artifact.artifact_id.clone()
+                    artifact_id: art.artifact_id.clone()
                     reason: "expected_schema_fingerprint must be supplied so migration drift cannot be bypassed"
                 }
             }
 
-            // Load and SHA-256 verify real artifact bytes/template before restoring.
-            let restored_inst: MemDbInstance = match req.artifact.locator {
-                .StagedBlob { staging_root_id, relative_path, .. } => {
-                    let maybe_bytes = std.sync.Shared.with_mutex(blob_store) { bs =>
-                        bs.get(staging_root_id, relative_path)
+            // Restore EXCLUSIVELY from store-materialized published bytes or full verified PG template
+            // metadata (NEVER touching staging blob_store or capturing-adapter st.artifacts!).
+            let restored_inst: MemDbInstance = match st.engine {
+                .Sqlite => {
+                    let (maybe_bytes, maybe_fail) = verify_materialized_blob_bytes(req.materialized, req.checkpoint_id)
+                    if maybe_fail is .Some(f) {
+                        return f
                     }
                     let .Some(data) = maybe_bytes else {
                         return RestoreOutcome.IntegrityFailed {
-                            artifact_id: req.artifact.artifact_id.clone()
-                            reason: "staged artifact bytes missing"
-                        }
-                    }
-                    if sha256_hex_digest(data) != req.artifact.digest {
-                        return RestoreOutcome.IntegrityFailed {
-                            artifact_id: req.artifact.artifact_id.clone()
-                            reason: "artifact SHA-256 digest mismatch on restore"
+                            artifact_id: art.artifact_id.clone()
+                            reason: "missing published SQLite payload bytes"
                         }
                     }
                     let raw_text = data.to_str() ?? ""
                     let decoded_res = try std.json.decode<MemDbSnapshotPayload>(raw_text)
                     let .Ok(decoded) = decoded_res else {
                         return RestoreOutcome.IntegrityFailed {
-                            artifact_id: req.artifact.artifact_id.clone()
+                            artifact_id: art.artifact_id.clone()
                             reason: "corrupt serialized database payload"
                         }
                     }
@@ -1281,29 +1560,80 @@ pub layer DbAdapter.InMemory(
                         tables: decoded.tables
                     }
                 }
-                .PostgresImmutableTemplate { database_name, .. } => {
-                    let .Some(tpl) = st.pg_templates.lookup(database_name) else {
+                .Postgres => {
+                    if req.materialized.checkpoint_id != req.checkpoint_id {
                         return RestoreOutcome.IntegrityFailed {
-                            artifact_id: req.artifact.artifact_id.clone()
-                            reason: "PostgreSQL template database missing"
+                            artifact_id: art.artifact_id.clone()
+                            reason: "materialized checkpoint_id does not match restore request checkpoint_id"
                         }
                     }
-                    if sha256_hex_digest(serialize_db_payload(tpl.schema_fingerprint, tpl.tables)) != req.artifact.digest {
+                    let .PostgresImmutableTemplate {
+                        cluster_identity,
+                        database_name,
+                        owner_role,
+                        ownership_generation,
+                        allow_connections_disabled,
+                        is_template_flag_false,
+                        verification_digest,
+                    } = req.materialized.source else {
                         return RestoreOutcome.IntegrityFailed {
-                            artifact_id: req.artifact.artifact_id.clone()
+                            artifact_id: art.artifact_id.clone()
+                            reason: "PostgreSQL restore requires PostgresImmutableTemplate materialized source"
+                        }
+                    }
+                    let expected_loc = ArtifactLocator.PostgresImmutableTemplate {
+                        cluster_identity: cluster_identity.clone()
+                        database_name: database_name.clone()
+                        owner_role: owner_role.clone()
+                        ownership_generation
+                        allow_connections_disabled
+                        is_template_flag_false
+                        verification_digest: verification_digest.clone()
+                    }
+                    if art.locator != expected_loc {
+                        return RestoreOutcome.IntegrityFailed {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "materialized PostgreSQL template metadata diverges from artifact locator"
+                        }
+                    }
+                    let .Some(tpl) = st.pg_templates.lookup(database_name) else {
+                        return RestoreOutcome.IntegrityFailed {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "PostgreSQL immutable template database '$database_name' not found (missing or already cleaned)"
+                        }
+                    }
+                    if tpl.cluster_identity != cluster_identity
+                        || cluster_identity != st.source_identity
+                        || tpl.database_name != database_name
+                        || tpl.owner_role != owner_role
+                        || tpl.ownership_generation != ownership_generation
+                        || !tpl.allow_connections_disabled
+                        || !allow_connections_disabled
+                        || !tpl.is_template_flag_false
+                        || !is_template_flag_false
+                    {
+                        return RestoreOutcome.IntegrityFailed {
+                            artifact_id: art.artifact_id.clone()
+                            reason: "PostgreSQL template locator metadata failed full cluster/owner/flag verification"
+                        }
+                    }
+                    let computed = sha256_hex_digest(serialize_db_payload(tpl.instance.schema_fingerprint, tpl.instance.tables))
+                    if computed != art.digest || computed != verification_digest {
+                        return RestoreOutcome.IntegrityFailed {
+                            artifact_id: art.artifact_id.clone()
                             reason: "PostgreSQL template verification digest mismatch"
                         }
                     }
                     MemDbInstance {
-                        schema_fingerprint: tpl.schema_fingerprint.clone()
-                        tables: tpl.tables.clone()
+                        schema_fingerprint: tpl.instance.schema_fingerprint.clone()
+                        tables: tpl.instance.tables.clone()
                     }
                 }
             }
 
             if restored_inst.schema_fingerprint != art_schema {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
+                    artifact_id: art.artifact_id.clone()
                     reason: "payload schema_fingerprint diverges from artifact metadata"
                 }
             }
@@ -1331,6 +1661,9 @@ pub layer DbAdapter.InMemory(
                 sentinel_ok = true
             }
 
+            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                st.current_generation = req.fencing.generation
+            }
             st.clones.insert(dest_id.clone(), restored_inst)
             st.resources.insert(
                 dest_id.clone(),
@@ -1347,7 +1680,7 @@ pub layer DbAdapter.InMemory(
                     target_identity: dest_id.clone()
                     ready: true
                     schema_fingerprint: art_schema.clone()
-                    detail: "disposable clone restored and verified"
+                    detail: "disposable clone restored and verified from published artifact"
                 }
                 sentinel_verified: sentinel_ok
             }
@@ -1434,7 +1767,14 @@ pub layer DbAdapter.InMemory(
             req.fencing.verify_against(st.source_identity, st.current_generation)?
             let (outcome, next_res, next_hist) = run_mem_cleanup(st.resources, st.cleaned_history, req)
             if outcome is .Cleaned { resource_identity } {
-                let _ = st.clones.remove(resource_identity)
+                if req.ownership.resource_kind is .PostgresTemplate {
+                    if st.pg_template_by_resource.lookup(resource_identity) is .Some(tpl_name) {
+                        let _ = st.pg_templates.remove(tpl_name)
+                        let _ = st.pg_template_by_resource.remove(resource_identity)
+                    }
+                } else {
+                    let _ = st.clones.remove(resource_identity)
+                }
             }
             st.resources = next_res
             st.cleaned_history = next_hist
@@ -1544,11 +1884,41 @@ pub layer ServiceAdapter.InMemory(
             let seq = st.next_art_seq
             st.next_art_seq = seq + 1
             let rel = "services/redis_$seq.json"
-            let payload_text = if req.redis_snapshot is .Some(snap) {
-                std.json.encode(snap)
+            // Always serialize a valid RedisSnapshotEnvelope into artifact bytes so verified
+            // published bytes are the sole authority at restore time.
+            let snap_to_encode = if req.redis_snapshot is .Some(snap) {
+                snap.clone()
             } else {
-                "{\"namespace\":\"${st.source_namespace}\"}"
+                let entries: Vec<RedisKeySnapshotEntry> = []
+                let src_tags: Vec<str> = []
+                for k in st.source_keys.keys_view() {
+                    src_tags.push(k.clone())
+                }
+                src_tags.sort()
+                for tag in src_tags {
+                    if st.source_keys.lookup(tag) is .Some(se) {
+                        let exp: RedisExpiryPolicy = if se.remaining_ttl_ms is .Some(ms) {
+                            .ExpiresInMs { ms }
+                        } else {
+                            .Persistent
+                        }
+                        entries.push(RedisKeySnapshotEntry {
+                            key_bytes: se.key_bytes.clone()
+                            value_kind: se.value_kind
+                            payload_digest: se.payload_digest.clone()
+                            expiry: exp
+                            captured_at_ms: req.captured_at_ms
+                        })
+                    }
+                }
+                RedisSnapshotEnvelope {
+                    namespace_key: st.source_namespace.clone()
+                    captured_at_ms: req.captured_at_ms
+                    entries
+                }
             }
+            snap_to_encode.validate()?
+            let payload_text = std.json.encode(snap_to_encode)
             let payload_bytes = std.bytes.of_str(payload_text)
             let sz = payload_bytes.len()
             let digest = std.sync.Shared.with_mutex(blob_store) { mut bs =>
@@ -1635,86 +2005,84 @@ pub layer ServiceAdapter.InMemory(
             )? is .Some(refusal) {
                 return refusal
             }
+            let art = req.materialized.artifact
             let allowed_arts: [ArtifactKind; 1] = match st.kind {
                 .Redis => [.RedisSnapshot]
                 .UploadsDir => [.UploadsArchive]
                 .JobQueue => [.JobQueueSnapshot]
                 .ProjectHook => [.ServiceHookState]
             }
-            validate_artifact_for_adapter(req.artifact, allowed_arts)?
+            validate_artifact_for_adapter(art, allowed_arts)?
             if req.restore_at_ms == 0 {
                 fail AdapterError.InvalidInput { field: "restore_at_ms", reason: "restore_at_ms must be > 0" }
             }
 
             let dest_id = req.destination.destination_identity
-            if st.resources.lookup(dest_id) is .Some(existing) {
-                let .Some(handoff) = req.ownership_handoff else {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "service namespace already occupied; explicit OwnershipHandoff required"
-                    }
-                }
-                if !existing.ownership.matches(handoff.previous_ownership) {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "ownership_handoff.previous_ownership does not match current occupant"
-                    }
-                }
+            if check_mem_destination_occupancy(st.resources, dest_id, req.ownership_handoff)? is .Some(refusal) {
+                return refusal
             }
 
-            // Recompute real SHA-256 over staged service bytes.
-            let .StagedBlob { staging_root_id, relative_path, .. } = req.artifact.locator else {
-                fail AdapterError.InvalidInput { field: "artifact.locator", reason: "expected StagedBlob" }
-            }
-            let maybe_bytes = std.sync.Shared.with_mutex(blob_store) { bs =>
-                bs.get(staging_root_id, relative_path)
+            // Recompute real SHA-256 over store-materialized published bytes and decode
+            // RedisSnapshotEnvelope SOLELY from those verified bytes (zero caller overrides!).
+            let (maybe_bytes, maybe_fail) = verify_materialized_blob_bytes(req.materialized, req.checkpoint_id)
+            if maybe_fail is .Some(f) {
+                return f
             }
             let .Some(data) = maybe_bytes else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "service artifact bytes missing"
+                    artifact_id: art.artifact_id.clone()
+                    reason: "service artifact published bytes missing"
                 }
             }
-            if sha256_hex_digest(data) != req.artifact.digest {
+            let raw_text = data.to_str() ?? ""
+            let decoded_res = try std.json.decode<RedisSnapshotEnvelope>(raw_text)
+            let .Ok(snap) = decoded_res else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "service artifact SHA-256 mismatch"
+                    artifact_id: art.artifact_id.clone()
+                    reason: "verified service bytes are not a valid RedisSnapshotEnvelope JSON payload"
+                }
+            }
+            if (try snap.validate()).is_err() {
+                return RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "decoded RedisSnapshotEnvelope failed structural validation"
+                }
+            }
+            if snap.namespace_key != st.source_namespace {
+                return RestoreOutcome.RefusedTargetMismatch {
+                    expected: st.source_namespace.clone()
+                    actual: snap.namespace_key.clone()
                 }
             }
 
-            // Populate restored namespace with elapsed-time TTL subtraction.
+            // Populate restored namespace with elapsed-time TTL subtraction solely from decoded bytes.
             let restored_keys: Map<str, MemRedisStoredEntry> = Map.new()
-            if req.redis_snapshot is .Some(snap) {
-                snap.validate()?
-                for entry in snap.entries {
-                    let eff = entry.expiry.resolve_at_restore(entry.captured_at_ms, req.restore_at_ms)?
-                    match eff {
-                        .RestorePersistent => {
-                            restored_keys.insert(
-                                sha256_hex_digest(entry.key_bytes),
-                                MemRedisStoredEntry {
-                                    key_bytes: entry.key_bytes.clone()
-                                    value_kind: entry.value_kind
-                                    payload_digest: entry.payload_digest.clone()
-                                    remaining_ttl_ms: .None
-                                },
-                            )
-                        }
-                        .RestoreWithRemainingMs { remaining_ms } => {
-                            restored_keys.insert(
-                                sha256_hex_digest(entry.key_bytes),
-                                MemRedisStoredEntry {
-                                    key_bytes: entry.key_bytes.clone()
-                                    value_kind: entry.value_kind
-                                    payload_digest: entry.payload_digest.clone()
-                                    remaining_ttl_ms: .Some(remaining_ms)
-                                },
-                            )
-                        }
-                        .OmitAlreadyExpired => ()
+            for entry in snap.entries {
+                let eff = entry.expiry.resolve_at_restore(entry.captured_at_ms, req.restore_at_ms)?
+                match eff {
+                    .RestorePersistent => {
+                        restored_keys.insert(
+                            sha256_hex_digest(entry.key_bytes),
+                            MemRedisStoredEntry {
+                                key_bytes: entry.key_bytes.clone()
+                                value_kind: entry.value_kind
+                                payload_digest: entry.payload_digest.clone()
+                                remaining_ttl_ms: .None
+                            },
+                        )
                     }
+                    .RestoreWithRemainingMs { remaining_ms } => {
+                        restored_keys.insert(
+                            sha256_hex_digest(entry.key_bytes),
+                            MemRedisStoredEntry {
+                                key_bytes: entry.key_bytes.clone()
+                                value_kind: entry.value_kind
+                                payload_digest: entry.payload_digest.clone()
+                                remaining_ttl_ms: .Some(remaining_ms)
+                            },
+                        )
+                    }
+                    .OmitAlreadyExpired => ()
                 }
             }
 
@@ -1740,6 +2108,9 @@ pub layer ServiceAdapter.InMemory(
                 sentinel_ok = true
             }
 
+            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                st.current_generation = req.fencing.generation
+            }
             st.namespaces.insert(dest_id.clone(), restored_keys)
             st.resources.insert(
                 dest_id.clone(),
@@ -1755,8 +2126,8 @@ pub layer ServiceAdapter.InMemory(
                 readiness: ReadinessCheck {
                     target_identity: dest_id.clone()
                     ready: true
-                    schema_fingerprint: req.artifact.digest.clone()
-                    detail: "service fixture restored into isolated namespace"
+                    schema_fingerprint: art.digest.clone()
+                    detail: "service fixture restored exclusively from verified published bytes"
                 }
                 sentinel_verified: sentinel_ok
             }
@@ -1831,6 +2202,7 @@ pub struct MemWorkspaceState {
     pub current_generation: u64
     pub tracked_files: Map<str, str>
     pub untracked_files: Map<str, str>
+    pub revert_targets: Vec<str>
     pub simulated_undo_conflict: UndoConflictKind
     pub clones: Map<str, Map<str, str>>
     pub resources: Map<str, MemResourceMeta>
@@ -1850,6 +2222,7 @@ pub fn MemWorkspaceState.new(
         current_generation: generation
         tracked_files: tracked
         untracked_files: Map.new()
+        revert_targets: ["src/checkout.blood"]
         simulated_undo_conflict: .None
         clones: Map.new()
         resources: Map.new()
@@ -1862,7 +2235,7 @@ priv fn release_ws_mutex(move s: std.sync.Shared<std.sync.Mutex<MemWorkspaceStat
     std.sync.Shared.release_mutex(move s)
 }
 
-priv fn compute_workspace_digests(st: MemWorkspaceState) -> (str, str) {
+priv fn compute_workspace_content_fp(st: MemWorkspaceState) -> str {
     let content_raw: str = ""
     let keys: Vec<str> = []
     for k in st.tracked_files.keys_view() {
@@ -1873,9 +2246,42 @@ priv fn compute_workspace_digests(st: MemWorkspaceState) -> (str, str) {
         let v = st.tracked_files.lookup(k) ?? ""
         content_raw.push("$k=$v\n")
     }
-    let content_fp = sha256_str_digest(content_raw)
-    let plan_digest = sha256_str_digest("undo_plan:${st.target_identity}:${st.current_generation}:$content_fp")
-    (plan_digest, content_fp)
+    sha256_str_digest(content_raw)
+}
+
+/// Computes canonical SHA-256 `plan_digest` bound to `(checkpoint_id, worktree_id,
+/// target_identity, generation, content_fingerprint, files_to_revert, preserved_human_files)`
+/// so an approval for checkpoint A or worktree 1 can never satisfy checkpoint B or worktree 2.
+priv fn compute_workspace_undo_digests(
+    st: MemWorkspaceState,
+    checkpoint_id: bdev.contract.CheckpointId,
+    worktree_id: bdev.contract.WorktreeId,
+    files_to_revert: Vec<str>,
+    preserved_human_files: Vec<str>,
+) -> (str, str) {
+    let content_fp = compute_workspace_content_fp(st)
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("btm-undo-plan-v1:")
+    buf.push_str(checkpoint_id.value)
+    buf.push_byte('|')
+    buf.push_str(worktree_id.value)
+    buf.push_byte('|')
+    buf.push_str(st.target_identity)
+    buf.push_byte('|')
+    buf.push_str("${st.current_generation}")
+    buf.push_byte('|')
+    buf.push_str(content_fp)
+    buf.push_str("|revert:")
+    for f in files_to_revert {
+        buf.push_str(f)
+        buf.push_byte(',')
+    }
+    buf.push_str("|preserve:")
+    for f in preserved_human_files {
+        buf.push_str(f)
+        buf.push_byte(',')
+    }
+    (sha256_hex_digest(buf.view_of()), content_fp)
 }
 
 pub layer WorkspaceAdapter.InMemory(
@@ -1887,7 +2293,7 @@ pub layer WorkspaceAdapter.InMemory(
 
     fn inspect(worktree_id: bdev.contract.WorktreeId) -> WorkspaceDescriptor fails { AdapterError } {
         std.sync.Shared.with_mutex(state) { st =>
-            let (_, content_fp) = compute_workspace_digests(st)
+            let content_fp = compute_workspace_content_fp(st)
             WorkspaceDescriptor {
                 worktree_id: worktree_id.clone()
                 target: TargetIdentity {
@@ -1976,49 +2382,32 @@ pub layer WorkspaceAdapter.InMemory(
             )? is .Some(refusal) {
                 return refusal
             }
-            validate_artifact_for_adapter(req.artifact, [.WorkspaceSnapshot])?
+            let art = req.materialized.artifact
+            validate_artifact_for_adapter(art, [.WorkspaceSnapshot])?
             let dest_id = req.destination.destination_identity
-            if st.resources.lookup(dest_id) is .Some(existing) {
-                let .Some(handoff) = req.ownership_handoff else {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "worktree destination occupied; explicit OwnershipHandoff required"
-                    }
-                }
-                if !existing.ownership.matches(handoff.previous_ownership) {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "handoff previous_ownership mismatch"
-                    }
-                }
+            if check_mem_destination_occupancy(st.resources, dest_id, req.ownership_handoff)? is .Some(refusal) {
+                return refusal
             }
-            let .StagedBlob { staging_root_id, relative_path, .. } = req.artifact.locator else {
-                fail AdapterError.InvalidInput { field: "artifact.locator", reason: "expected StagedBlob" }
-            }
-            let maybe_bytes = std.sync.Shared.with_mutex(blob_store) { bs =>
-                bs.get(staging_root_id, relative_path)
+            let (maybe_bytes, maybe_fail) = verify_materialized_blob_bytes(req.materialized, req.checkpoint_id)
+            if maybe_fail is .Some(f) {
+                return f
             }
             let .Some(data) = maybe_bytes else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "workspace snapshot bytes missing"
-                }
-            }
-            if sha256_hex_digest(data) != req.artifact.digest {
-                return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "workspace snapshot SHA-256 mismatch"
+                    artifact_id: art.artifact_id.clone()
+                    reason: "workspace snapshot published bytes missing"
                 }
             }
             let raw_text = data.to_str() ?? ""
             let decoded_res = try std.json.decode<Map<str, str>>(raw_text)
             let .Ok(files) = decoded_res else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
+                    artifact_id: art.artifact_id.clone()
                     reason: "corrupt workspace snapshot payload"
                 }
+            }
+            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                st.current_generation = req.fencing.generation
             }
             st.clones.insert(dest_id.clone(), files)
             st.resources.insert(
@@ -2035,8 +2424,8 @@ pub layer WorkspaceAdapter.InMemory(
                 readiness: ReadinessCheck {
                     target_identity: dest_id.clone()
                     ready: true
-                    schema_fingerprint: req.artifact.digest.clone()
-                    detail: "disposable worktree restored"
+                    schema_fingerprint: art.digest.clone()
+                    detail: "disposable worktree restored exclusively from published bytes"
                 }
                 sentinel_verified: true
             }
@@ -2046,7 +2435,15 @@ pub layer WorkspaceAdapter.InMemory(
     fn plan_selective_undo(req: SelectiveUndoPlanRequest) -> SelectiveUndoPlan fails { AdapterError } {
         std.sync.Shared.with_mutex(state) { st =>
             req.fencing.verify_against(st.target_identity, st.current_generation)?
-            let (plan_digest, content_fp) = compute_workspace_digests(st)
+            let files_to_revert = st.revert_targets.clone()
+            let preserved: Vec<str> = ["src/human_notes.blood"]
+            let (plan_digest, content_fp) = compute_workspace_undo_digests(
+                st,
+                req.target_checkpoint_id,
+                req.worktree_id,
+                files_to_revert,
+                preserved,
+            )
             let trusted = req.attribution is .Trusted
             let conflict = st.simulated_undo_conflict
             SelectiveUndoPlan {
@@ -2054,8 +2451,8 @@ pub layer WorkspaceAdapter.InMemory(
                 generation: st.current_generation
                 plan_digest
                 content_fingerprint: content_fp
-                files_to_revert: ["src/checkout.blood"]
-                preserved_human_files: ["src/human_notes.blood"]
+                files_to_revert
+                preserved_human_files: preserved
                 conflict
                 diff_fallback_available: true
                 can_apply: trusted && (conflict is .None)
@@ -2073,7 +2470,15 @@ pub layer WorkspaceAdapter.InMemory(
                     diff_fallback_available: true
                 }
             }
-            let (live_plan_digest, live_content_fp) = compute_workspace_digests(st)
+            let files_to_revert = st.revert_targets.clone()
+            let preserved: Vec<str> = ["src/human_notes.blood"]
+            let (live_plan_digest, live_content_fp) = compute_workspace_undo_digests(
+                st,
+                req.target_checkpoint_id,
+                req.worktree_id,
+                files_to_revert,
+                preserved,
+            )
             let pre = MutationPrecondition {
                 target: TargetIdentity {
                     canonical_id: st.target_identity.clone()
@@ -2089,14 +2494,16 @@ pub layer WorkspaceAdapter.InMemory(
             if !(st.simulated_undo_conflict is .None) {
                 return SelectiveUndoApplyOutcome.RefusedConflict {
                     conflict: st.simulated_undo_conflict
-                    preserved_human_files: ["src/human_notes.blood"]
+                    preserved_human_files: preserved
                 }
             }
-            st.tracked_files.insert("src/checkout.blood", "baseline_reverted")
+            for f in files_to_revert {
+                st.tracked_files.insert(f.clone(), "baseline_reverted")
+            }
             st.current_generation += 1
             SelectiveUndoApplyOutcome.Applied {
-                reverted_files: ["src/checkout.blood"]
-                preserved_human_files: ["src/human_notes.blood"]
+                reverted_files: files_to_revert
+                preserved_human_files: preserved
                 new_generation: st.current_generation
             }
         }
@@ -2248,49 +2655,32 @@ pub layer BrowserAdapter.InMemory(
             )? is .Some(refusal) {
                 return refusal
             }
-            validate_artifact_for_adapter(req.artifact, [.BrowserContext])?
+            let art = req.materialized.artifact
+            validate_artifact_for_adapter(art, [.BrowserContext])?
             let dest_id = req.destination.destination_identity
-            if st.resources.lookup(dest_id) is .Some(existing) {
-                let .Some(handoff) = req.ownership_handoff else {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "browser profile destination occupied; explicit OwnershipHandoff required"
-                    }
-                }
-                if !existing.ownership.matches(handoff.previous_ownership) {
-                    return RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: existing.ownership.owner.owner_id.clone()
-                        reason: "handoff previous_ownership mismatch"
-                    }
-                }
+            if check_mem_destination_occupancy(st.resources, dest_id, req.ownership_handoff)? is .Some(refusal) {
+                return refusal
             }
-            let .StagedBlob { staging_root_id, relative_path, .. } = req.artifact.locator else {
-                fail AdapterError.InvalidInput { field: "artifact.locator", reason: "expected StagedBlob" }
-            }
-            let maybe_bytes = std.sync.Shared.with_mutex(blob_store) { bs =>
-                bs.get(staging_root_id, relative_path)
+            let (maybe_bytes, maybe_fail) = verify_materialized_blob_bytes(req.materialized, req.checkpoint_id)
+            if maybe_fail is .Some(f) {
+                return f
             }
             let .Some(data) = maybe_bytes else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "browser artifact bytes missing"
-                }
-            }
-            if sha256_hex_digest(data) != req.artifact.digest {
-                return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
-                    reason: "browser artifact SHA-256 mismatch"
+                    artifact_id: art.artifact_id.clone()
+                    reason: "browser artifact published bytes missing"
                 }
             }
             let raw_text = data.to_str() ?? ""
             let decoded_res = try std.json.decode<MemBrowserRecord>(raw_text)
             let .Ok(rec) = decoded_res else {
                 return RestoreOutcome.IntegrityFailed {
-                    artifact_id: req.artifact.artifact_id.clone()
+                    artifact_id: art.artifact_id.clone()
                     reason: "corrupt browser context JSON"
                 }
+            }
+            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                st.current_generation = req.fencing.generation
             }
             st.restored_profiles.insert(dest_id.clone(), rec)
             st.resources.insert(
@@ -2307,8 +2697,8 @@ pub layer BrowserAdapter.InMemory(
                 readiness: ReadinessCheck {
                     target_identity: dest_id.clone()
                     ready: true
-                    schema_fingerprint: req.artifact.digest.clone()
-                    detail: "disposable browser profile restored"
+                    schema_fingerprint: art.digest.clone()
+                    detail: "disposable browser profile restored exclusively from published bytes"
                 }
                 sentinel_verified: true
             }
@@ -2421,7 +2811,8 @@ pub fn MemParticipantState.to_persisted_json(st: MemParticipantState) -> str {
 }
 
 /// Constructs a brand-new post-restart participant state SOLELY from serialized recovery JSON
-/// with a new post-restart fencing generation (zero shared memory with pre-crash instance).
+/// with a strictly-higher post-restart fencing generation (zero shared memory with pre-crash
+/// instance), after validating structural consistency via `PersistedParticipantRecoveryState.validate()`.
 pub fn MemParticipantState.from_persisted_json(
     raw_json: str,
     new_generation: u64,
@@ -2434,10 +2825,11 @@ pub fn MemParticipantState.from_persisted_json(
             reason: "failed to decode persisted participant state: $err"
         }
     }
-    if new_generation < snap.persisted_generation {
+    snap.validate()?
+    if new_generation <= snap.persisted_generation {
         fail AdapterError.StaleGeneration {
             target_identity: snap.target_identity.clone()
-            expected: snap.persisted_generation
+            expected: snap.persisted_generation + 1
             actual: new_generation
         }
     }
@@ -2517,7 +2909,7 @@ pub layer QuiescenceParticipant.InMemory(
                 persisted_intent_id: req.persisted_intent.intent_id.clone()
                 persisted_intent_digest: req.persisted_intent.intent_digest.clone()
                 fencing: req.fencing.clone()
-                created_at_ms: 1735200003000 + seq
+                frozen_at_ms: 1735200003000 + seq
             }
             st.frozen = true
             st.active_token = .Some(tok.clone())
@@ -2580,11 +2972,12 @@ pub layer QuiescenceParticipant.InMemory(
         token.validate()?
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
-            // Explicit generation-handoff rule across restart: recovery fence must be >= token generation.
-            if fencing.generation < token.fencing.generation {
+            // Explicit generation-handoff rule across restart: recovery fence must be strictly
+            // higher than the token's immutable original capture generation.
+            if fencing.generation <= token.fencing.generation {
                 fail AdapterError.StaleGeneration {
                     target_identity: st.target_identity.clone()
-                    expected: token.fencing.generation
+                    expected: token.fencing.generation + 1
                     actual: fencing.generation
                 }
             }

@@ -551,6 +551,22 @@ test "disk store: competing writers, case-insensitive ID collision, and cross-ha
             assert (try btm.core.CheckpointStore.abort_staged(handle_a, fence_b)) is .Err(.OwnershipMismatch { .. })
         }
 
+        // Stage case-insensitive colliding ID BEFORE Writer A publishes so we test BOTH:
+        // (1) publish_atomic refusal on a pre-staged case-variant handle, AND
+        // (2) stage refusal on a fresh case-variant request after Writer A publishes.
+        let h_ci_pre = provide { DiskCheckpointStore(store_b.clone()) } {
+            let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                manifest: man_ci.clone()
+                publisher_id: "writer_b"
+                staging_destination: test_dest("stage:race:ci_pre", target_ws, owner_b, 5)
+                fencing: fence_b.clone()
+                created_at_ms: 1735212000002
+                artifact_transfers: tr_ci.clone()
+            })?
+            assert btm.core.CheckpointStore.validate_staged(h, fence_b)?.valid
+            h
+        }
+
         // Writer A wins atomic publication.
         provide { DiskCheckpointStore(store_a.clone()) } {
             assert btm.core.CheckpointStore.validate_staged(handle_a, fence_a)?.valid
@@ -558,24 +574,25 @@ test "disk store: competing writers, case-insensitive ID collision, and cross-ha
             assert out_a.is_published() && out_a.is_durable()
         }
 
-        // Writer B fails with CompetingPublisher on exact ID AND on case-insensitive colliding ID!
+        // Writer B fails with CompetingPublisher on exact ID AND on pre-staged case-variant ID,
+        // and fresh staging of a case-variant ID fails closed with PreconditionFailed!
         provide { DiskCheckpointStore(store_b.clone()) } {
             assert btm.core.CheckpointStore.validate_staged(handle_b, fence_b)?.valid
             let out_b = btm.core.CheckpointStore.publish_atomic(handle_b, fence_b)?
             assert !out_b.is_published() && (out_b is .Unpublished { error: .CompetingPublisher { .. } })
 
-            let h_ci = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+            let out_ci_pre = btm.core.CheckpointStore.publish_atomic(h_ci_pre, fence_b)?
+            assert !out_ci_pre.is_published() && (out_ci_pre is .Unpublished { error: .CompetingPublisher { .. } })
+            assert btm.core.CheckpointStore.abort_staged(h_ci_pre, fence_b)? is .Cleaned { .. }
+
+            assert (try btm.core.CheckpointStore.stage(btm.core.StageRequest {
                 manifest: man_ci
                 publisher_id: "writer_b"
-                staging_destination: test_dest("stage:race:ci", target_ws, owner_b, 5)
+                staging_destination: test_dest("stage:race:ci_post", target_ws, owner_b, 5)
                 fencing: fence_b.clone()
-                created_at_ms: 1735212000002
+                created_at_ms: 1735212000003
                 artifact_transfers: tr_ci
-            })?
-            assert btm.core.CheckpointStore.validate_staged(h_ci, fence_b)?.valid
-            let out_ci = btm.core.CheckpointStore.publish_atomic(h_ci, fence_b)?
-            assert !out_ci.is_published() && (out_ci is .Unpublished { error: .CompetingPublisher { .. } })
-            assert btm.core.CheckpointStore.abort_staged(h_ci, fence_b)? is .Cleaned { .. }
+            })) is .Err(.PreconditionFailed { .. })
 
             let .Some(winner) = btm.core.CheckpointStore.get(cp_id)? else {
                 std.test.fail_msg("winner checkpoint missing")
@@ -993,6 +1010,120 @@ test "disk store P2.1: true concurrent OS-thread publish_atomic race elects exac
                     assert btm.core.CheckpointStore.abort_staged(ha, fence_a)? is .Cleaned { .. }
                 }
             }
+        }
+    }
+}
+
+// ============================================================================
+// 7. P1.1: Synchronized Concurrent `init_fresh` Race Test (`PoolTasks`)
+// ============================================================================
+
+priv fn run_concurrent_init_fresh_round(
+    root_dir: str,
+    target_a: str,
+    gen_a: u64,
+    target_b: str,
+    gen_b: u64,
+) -> (Result<DiskStore, btm.core.AdapterError>, Result<DiskStore, btm.core.AdapterError>)
+    needs { std.tasks.Tasks, std.sys.Fs }
+{
+    let ready = std.sync.Atomic.new(0u64)
+    let res_a: Result<DiskStore, btm.core.AdapterError> = Result.Err(
+        btm.core.AdapterError.PreconditionFailed { reason: "uninitialized" },
+    )
+    let res_b: Result<DiskStore, btm.core.AdapterError> = Result.Err(
+        btm.core.AdapterError.PreconditionFailed { reason: "uninitialized" },
+    )
+    let root_a = root_dir.clone()
+    let root_b = root_dir.clone()
+    let ta_id = target_a.clone()
+    let tb_id = target_b.clone()
+
+    scope {
+        let ta = fork {
+            let _ = ready.fetch_add(1u64, .AcqRel)
+            while ready.load(.Acquire) < 2u64 {}
+            try DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_a.clone()
+                target_identity: ta_id.clone()
+                generation: gen_a
+            })
+        }
+        let tb = fork {
+            let _ = ready.fetch_add(1u64, .AcqRel)
+            while ready.load(.Acquire) < 2u64 {}
+            try DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_b.clone()
+                target_identity: tb_id.clone()
+                generation: gen_b
+            })
+        }
+        res_a = std.tasks.Task.join_ok(move ta)
+        res_b = std.tasks.Task.join_ok(move tb)
+    }
+    (res_a, res_b)
+}
+
+test "disk store P1.1: synchronized concurrent init_fresh elects exactly one winner and preserves identity and generation" {
+    provide { std.tasks.PoolTasks, std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("btm-store-init-race-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let target_a = "wt:main:init-race-alpha"
+        let target_b = "wt:main:init-race-beta"
+
+        for round in 1u64..7u64 {
+            let root_dir = td.join("init_root_$round")?
+            // Alternate between non-existent root and pre-existing empty root!
+            if round % 2 == 0 {
+                std.sys.Fs.create_dir(root_dir)?
+            }
+
+            let (res_a, res_b) = run_concurrent_init_fresh_round(
+                root_dir,
+                target_a,
+                3,
+                target_b,
+                7,
+            )
+
+            let a_won = res_a.is_ok()
+            let b_won = res_b.is_ok()
+            assert (a_won && !b_won) || (!a_won && b_won)
+            if a_won {
+                assert res_b is .Err(.PreconditionFailed { .. })
+            } else {
+                assert res_a is .Err(.PreconditionFailed { .. })
+            }
+
+            let win_target = if a_won { target_a.clone() } else { target_b.clone() }
+            let win_gen = if a_won { 3u64 } else { 7u64 }
+            let lose_target = if a_won { target_b.clone() } else { target_a.clone() }
+
+            // Reopen with winner's exact identity & generation -> succeeds and preserves exact generation!
+            let opened = DiskStore.open_existing(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: win_target.clone()
+                generation: win_gen
+            })?
+            assert opened.current_generation()? == win_gen
+            // Loser's target_identity MUST be rejected!
+            assert (try DiskStore.open_existing(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: lose_target
+                generation: 10
+            })) is .Err(.PreconditionFailed { .. })
+            // Stale generation below winner's generation MUST be rejected!
+            let stale_res = try DiskStore.open_existing(DiskStoreConfig {
+                root_dir
+                target_identity: win_target
+                generation: win_gen - 1
+            })
+            let stale_ok = match stale_res {
+                .Err(.StaleGeneration { expected, actual, .. }) => expected == win_gen && actual == win_gen - 1
+                _ => false
+            }
+            assert stale_ok
         }
     }
 }

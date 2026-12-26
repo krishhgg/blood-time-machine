@@ -170,6 +170,16 @@ pub fn AdapterConfig.validate(config: AdapterConfig) fails { btm.core.AdapterErr
             reason: "template_owner_role must be a valid PostgreSQL role identifier"
         }
     }
+    if owner_role == config.app_role.user {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "template_owner_role '$owner_role' must differ from app_role.user '${config.app_role.user}'; immutable templates require admin-only ownership"
+        }
+    }
+    if owner_role != config.admin_role.user {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "template_owner_role '$owner_role' must equal admin_role.user '${config.admin_role.user}' for admin-only immutable template ownership"
+        }
+    }
     if !is_trimmed_non_empty(config.state_dir) {
         fail btm.core.AdapterError.InvalidInput {
             field: "pg_config.state_dir"
@@ -254,6 +264,21 @@ pub fn derive_managed_db_name(
     "${prefix}${src_tag}_${frag}_${id_tag}"
 }
 
+/// Derives a unique temporary staging or retirement database name (`<= 42` bytes, valid
+/// lowercase PostgreSQL identifier) for non-destructive `OwnershipHandoff`.
+pub fn derive_handoff_temp_db_name(
+    prefix: str,
+    source_database: str,
+    seq: u64,
+    rand_hex: str,
+) -> str {
+    let src_hash_full = btm.core.sha256_str_digest(source_database)
+    let src_tag = src_hash_full[7..15]
+    let p_tag = sanitize_ident_fragment(prefix, 8)
+    let r_tag = sanitize_ident_fragment(rand_hex, 8)
+    "${p_tag}_${src_tag}_${seq}_${r_tag}"
+}
+
 priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
     buf.push_u64_be(s.len())
     buf.push_str(s)
@@ -269,8 +294,10 @@ priv fn push_bool(mut buf: std.bytes.Bytes, v: bool) {
 pub struct TemplateDigestInput {
     pub cluster_identity: str
     pub database_name: str
+    pub database_oid: u64
     pub owner_role: str
     pub ownership_generation: u64
+    pub checkpoint_id: str
     pub allow_connections_disabled: bool
     pub is_template_flag_false: bool
     pub schema_fingerprint: str
@@ -280,16 +307,19 @@ pub struct TemplateDigestInput {
 /// Computes the canonical `sha256:<64-hex>` verification digest bound into
 /// `ArtifactLocator.PostgresImmutableTemplate.verification_digest` and `ArtifactEntry.digest`.
 ///
-/// Binds live cluster identity, database name, owner role, ownership generation, both catalog
-/// hardening flags (`datallowconn == false`, `datistemplate == false`), canonical schema
-/// fingerprint, and canonical PK-ordered content digest.
+/// Binds live cluster identity, database name, PostgreSQL catalog `oid`, owner role,
+/// ownership generation, checkpoint identity, both catalog hardening flags
+/// (`datallowconn == false`, `datistemplate == false`), canonical schema fingerprint,
+/// and canonical PK-ordered content digest.
 pub fn compute_template_verification_digest(input: TemplateDigestInput) -> str {
-    let buf = std.bytes.Bytes.with_capacity(384)
-    push_len_str(mut buf, "btm.pg.template.v1")
+    let buf = std.bytes.Bytes.with_capacity(448)
+    push_len_str(mut buf, "btm.pg.template.v2")
     push_len_str(mut buf, input.cluster_identity)
     push_len_str(mut buf, input.database_name)
+    buf.push_u64_be(input.database_oid)
     push_len_str(mut buf, input.owner_role)
     buf.push_u64_be(input.ownership_generation)
+    push_len_str(mut buf, input.checkpoint_id)
     push_bool(mut buf, input.allow_connections_disabled)
     push_bool(mut buf, input.is_template_flag_false)
     push_len_str(mut buf, input.schema_fingerprint)
@@ -313,6 +343,7 @@ pub struct DatabaseOwnershipMarker {
     pub generation: u64
     pub cluster_identity: str
     pub database_name: str
+    pub database_oid: u64
     pub owner_role: str
     pub checkpoint_id: str
     pub schema_fingerprint: str
@@ -339,6 +370,26 @@ pub fn DatabaseOwnershipMarker.to_ownership_marker(
         resource_kind: m.resource_kind
         resource_identity: m.resource_identity.clone()
         generation: m.generation
+    }
+}
+
+/// Projects `DatabaseOwnershipMarker` into a durable `OwnedDatabaseRecord`.
+pub fn DatabaseOwnershipMarker.to_catalog_record(
+    m: DatabaseOwnershipMarker,
+) -> OwnedDatabaseRecord {
+    OwnedDatabaseRecord {
+        resource_kind: m.resource_kind
+        resource_identity: m.resource_identity.clone()
+        cluster_identity: m.cluster_identity.clone()
+        database_name: m.database_name.clone()
+        database_oid: m.database_oid
+        owner_role: m.owner_role.clone()
+        owner_id: m.owner_id.clone()
+        run_id: m.run_id.clone()
+        fork_id: m.fork_id.clone()
+        generation: m.generation
+        checkpoint_id: m.checkpoint_id.clone()
+        verification_digest: m.verification_digest.clone()
     }
 }
 
@@ -375,6 +426,12 @@ pub fn DatabaseOwnershipMarker.validate(
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: m.database_name.clone()
             reason: "invalid database_name in PostgreSQL ownership marker"
+        }
+    }
+    if m.database_oid == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "database_oid must be > 0 in PostgreSQL ownership marker"
         }
     }
     if !is_valid_ident(m.owner_role) {
@@ -436,11 +493,12 @@ pub fn DatabaseOwnershipMarker.decode_json(
 @std.Json(rename_all: "snake_case")
 pub enum CreateIntentStatus {
     PendingCreate
+    NeedsManualInspection
 }
 
 /// Durable pre-create intent persisted atomically BEFORE `CREATE DATABASE` so a crash
-/// between `CREATE DATABASE` and `COMMENT ON DATABASE` is diagnosable and safely recoverable
-/// without stranding unowned templates or dropping foreign databases.
+/// between `CREATE DATABASE` and `COMMENT ON DATABASE` is diagnosable and preserved for
+/// explicit operator reconciliation without ever dropping unmarked or foreign databases.
 @derive(Eq, Show, std.Json)
 pub struct PendingCreateIntent {
     pub intent_id: str
@@ -465,19 +523,24 @@ pub struct IntentLedger {
 }
 
 /// Outcome for each pending pre-create intent processed by `reconcile_pending_creates`.
+/// Unmarked databases are NEVER dropped automatically; they emit `NeedsManualInspection`
+/// carrying an explicit `btm.core.UnresolvedCleanupRecord`.
 @derive(Eq, Show, std.Json)
 pub enum IntentReconcileOutcome {
     IntentAbsentCleaned {
         database_name: str
         resource_identity: str
     }
-    UnmarkedDatabaseReclaimed {
+    NeedsManualInspection {
         database_name: str
         resource_identity: str
+        database_oid: u64
+        record: btm.core.UnresolvedCleanupRecord
     }
     AlreadyMarkedVerified {
         database_name: str
         resource_identity: str
+        database_oid: u64
     }
     RefusedForeignConflict {
         database_name: str
@@ -486,9 +549,166 @@ pub enum IntentReconcileOutcome {
     }
 }
 
+/// Lookup key for a durable `OwnedDatabaseRecord` inside `OwnedDatabaseCatalog`.
+@derive(Eq, Show)
+pub struct OwnedCatalogKey {
+    pub cluster_identity: str
+    pub database_name: str
+}
+
+/// Durable locally-persisted catalog ownership record binding PostgreSQL catalog `oid`,
+/// `database_name`, `owner_role`, `generation`, `checkpoint_id`, and `verification_digest`
+/// so same-name/same-owner foreign database replacement is always detected and refused.
+@derive(Eq, Show, std.Json)
+pub struct OwnedDatabaseRecord {
+    pub resource_kind: btm.core.DisposableResourceKind
+    pub resource_identity: str
+    pub cluster_identity: str
+    pub database_name: str
+    pub database_oid: u64
+    pub owner_role: str
+    pub owner_id: str
+    pub run_id: str
+    @std.Json(omit_empty) pub fork_id: Option<str> = .None
+    pub generation: u64
+    pub checkpoint_id: str
+    pub verification_digest: str
+}
+
+/// Validates structural invariants of an `OwnedDatabaseRecord`.
+pub fn OwnedDatabaseRecord.validate(r: OwnedDatabaseRecord) fails { btm.core.AdapterError } {
+    if !bdev.contract.is_valid_target_identity(r.resource_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid resource_identity in owned catalog record"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(r.cluster_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid cluster_identity in owned catalog record"
+        }
+    }
+    if !is_valid_ident(r.database_name) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid database_name in owned catalog record"
+        }
+    }
+    if r.database_oid == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "database_oid must be > 0 in owned catalog record"
+        }
+    }
+    if !is_valid_ident(r.owner_role) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid owner_role in owned catalog record"
+        }
+    }
+    if !bdev.contract.is_valid_opaque_id(r.owner_id) || !bdev.contract.is_valid_opaque_id(r.run_id) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid owner_id or run_id in owned catalog record"
+        }
+    }
+    if r.generation == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "generation must be >= 1 in owned catalog record"
+        }
+    }
+    if !bdev.contract.is_valid_prefixed_id(r.checkpoint_id, "cp_") {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid checkpoint_id in owned catalog record"
+        }
+    }
+    if !bdev.contract.is_valid_digest(r.verification_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.database_name.clone()
+            reason: "invalid verification_digest in owned catalog record"
+        }
+    }
+}
+
+/// On-disk JSON envelope for durable OID-bound owned database records.
+@derive(Eq, Show, std.Json)
+pub struct OwnedDatabaseCatalog {
+    pub version: u32 = 1
+    pub records: Vec<OwnedDatabaseRecord> = []
+}
+
+/// Durable freeze-time source database baseline bound to the complete `QuiescenceRecoveryToken`,
+/// allowing `capture` with `require_quiesced: true` to fail closed if any committed write
+/// altered the source database between `freeze` and `capture`.
+@derive(Eq, Show, std.Json)
+pub struct FreezeSourceBaseline {
+    pub baseline_version: u32 = 1
+    pub token: btm.core.QuiescenceRecoveryToken
+    pub cluster_identity: str
+    pub source_database: str
+    pub source_oid: u64
+    pub schema_fingerprint: str
+    pub content_digest: str
+    @std.Json(omit_empty) pub wal_lsn: Option<str> = .None
+}
+
+/// Validates structural invariants of a `FreezeSourceBaseline`.
+pub fn FreezeSourceBaseline.validate(b: FreezeSourceBaseline) fails { btm.core.AdapterError } {
+    if b.baseline_version != 1 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "unsupported freeze source baseline version ${b.baseline_version}"
+        }
+    }
+    b.token.validate()?
+    if !bdev.contract.is_valid_target_identity(b.cluster_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "invalid cluster_identity in freeze source baseline"
+        }
+    }
+    if !is_valid_ident(b.source_database) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "invalid source_database in freeze source baseline"
+        }
+    }
+    if b.source_oid == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "source_oid must be > 0 in freeze source baseline"
+        }
+    }
+    if !bdev.contract.is_valid_digest(b.schema_fingerprint) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "invalid schema_fingerprint in freeze source baseline"
+        }
+    }
+    if !bdev.contract.is_valid_digest(b.content_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "invalid content_digest in freeze source baseline"
+        }
+    }
+}
+
+/// Path to the exclusive advisory state lock file under `state_dir`.
+pub fn state_lock_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pg_state.lock")
+}
+
 /// Path to the durable pre-create intent ledger under `state_dir`.
 pub fn intent_ledger_path(state_dir: str) -> str {
     std.path.join(state_dir, "pg_create_intents.json")
+}
+
+/// Path to the durable OID-bound owned database catalog under `state_dir`.
+pub fn owned_catalog_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pg_owned_catalog.json")
 }
 
 /// Path to the durable quiescence recovery state file under `state_dir`.
@@ -496,8 +716,168 @@ pub fn quiescence_state_path(state_dir: str) -> str {
     std.path.join(state_dir, "pg_quiescence_state.json")
 }
 
-/// Loads `IntentLedger` from `state_dir`, returning an empty ledger when no file exists yet.
-pub fn load_intent_ledger(
+/// Path to the durable freeze-time source baseline file under `state_dir`.
+pub fn freeze_baseline_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pg_freeze_baseline.json")
+}
+
+/// Linear exclusive file-lock guard serializing all read-modify-write state ledger mutations
+/// under `state_dir`. Rejects symlinks and non-regular lock targets via `ReadWriteCreateNoFollow`
+/// plus `stat_fd` verification.
+pub linear struct StateLock {
+    priv fd: std.os.Fd
+}
+
+/// Acquires the blocking exclusive lock on `<state_dir>/pg_state.lock`.
+pub fn StateLock.acquire(
+    state_dir: str,
+) -> StateLock needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "acquire_state_lock"
+            reason: "failed to create state_dir '$state_dir': $err"
+        }
+    }
+    let path = state_lock_path(state_dir)
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "acquire_state_lock"
+            reason: "failed to open state lock '$path': $err"
+        }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "acquire_state_lock"
+            reason: "failed to stat state lock '$path': $err"
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "state lock '$path' is not a regular file"
+        }
+    }
+    try {
+        std.sys.Fs.lock(fd, std.os.FlockMode.Exclusive)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "acquire_state_lock"
+            reason: "failed to acquire exclusive lock on '$path': $err"
+        }
+    }
+    StateLock { fd }
+}
+
+/// Attempts a non-blocking exclusive lock on `<state_dir>/pg_state.lock`, returning `.None`
+/// when another holder currently owns the lock (`IoKind.WouldBlock`).
+pub fn StateLock.try_acquire(
+    state_dir: str,
+) -> Option<StateLock> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "try_acquire_state_lock"
+            reason: "failed to create state_dir '$state_dir': $err"
+        }
+    }
+    let path = state_lock_path(state_dir)
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "try_acquire_state_lock"
+            reason: "failed to open state lock '$path': $err"
+        }
+    }
+    errdefer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "try_acquire_state_lock"
+            reason: "failed to stat state lock '$path': $err"
+        }
+    }
+    if !(st.kind is std.sys.FileKind.File) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "state lock '$path' is not a regular file"
+        }
+    }
+    let lock_res = try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking)
+    match lock_res {
+        .Ok(_) => .Some(StateLock { fd })
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        }
+        .Err(err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "try_acquire_state_lock"
+            reason: "failed to probe non-blocking lock on '$path': $err"
+        }
+    }
+}
+
+/// Unlocks and closes `StateLock`.
+pub fn StateLock.release(move lock: StateLock) needs { std.sys.Fs } {
+    let StateLock { fd } = move lock
+    match (try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock)) {
+        .Ok(_) | .Err(_) => ()
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Writes `bytes` durably and atomically to `path` via `std.sys.AtomicFile`
+/// (`0o600`, sibling temp file + `SyncMode.Stable` file fsync + atomic rename + parent dir fsync).
+priv fn write_file_atomic_durable(
+    path: str,
+    operation: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let af = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "failed to create staged atomic file for '$path': $err"
+        }
+    }
+    let write_res = try af.write_all(bytes)
+    if write_res is .Err(err) {
+        af.abort()
+        fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "failed to write staged atomic file for '$path': $err"
+        }
+    }
+    match (try af.commit_durable_staged(std.os.SyncMode.Stable)) {
+        .Ok(_) => ()
+        .Err(std.sys.AtomicCommitError.Sync { error }) => fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "failed to fsync staged file for '$path': $error"
+        }
+        .Err(std.sys.AtomicCommitError.Close { error }) => fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "failed to close staged file for '$path': $error"
+        }
+        .Err(std.sys.AtomicCommitError.Rename { error }) => fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "failed to atomically rename staged file to '$path': $error"
+        }
+        .Err(std.sys.AtomicCommitError.SyncDir { error }) => fail btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "post-rename parent dir fsync failed for '$path': $error"
+        }
+    }
+}
+
+priv fn load_intent_ledger_unlocked(
     state_dir: str,
 ) -> IntentLedger needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let path = intent_ledger_path(state_dir)
@@ -534,31 +914,43 @@ pub fn load_intent_ledger(
     }
 }
 
-/// Atomically persists `IntentLedger` under `state_dir` via `std.sys.Fs.write`
-/// (sibling temp file + fsync + atomic rename + parent dir fsync).
+priv fn save_intent_ledger_unlocked(
+    state_dir: str,
+    ledger: IntentLedger,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = intent_ledger_path(state_dir)
+    let encoded = std.json.encode(ledger)
+    write_file_atomic_durable(path, "save_intent_ledger", std.bytes.of_str(encoded).view_of())?
+}
+
+/// Loads `IntentLedger` under `StateLock`, returning an empty ledger when no file exists yet.
+pub fn load_intent_ledger(
+    state_dir: str,
+) -> IntentLedger needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    load_intent_ledger_unlocked(state_dir)?
+}
+
+/// Atomically persists `IntentLedger` under `StateLock` using `AtomicFile.commit_durable_staged`.
 pub fn save_intent_ledger(
     state_dir: str,
     ledger: IntentLedger,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    try {
-        std.sys.Fs.make_dir_all(state_dir)?
-        let path = intent_ledger_path(state_dir)
-        let encoded = std.json.encode(ledger)
-        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
-    } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
-            operation: "save_intent_ledger"
-            reason: "failed to persist pre-create intent ledger: $err"
-        }
-    }
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    save_intent_ledger_unlocked(state_dir, ledger)?
 }
 
-/// Records or updates a single pre-create intent durably before `CREATE DATABASE`.
+/// Serializes recording or updating a single pre-create intent durably before `CREATE DATABASE`
+/// under an exclusive `StateLock` + `AtomicFile.commit_durable_staged(.Stable)`.
 pub fn record_pending_create_intent(
     state_dir: str,
     intent: PendingCreateIntent,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let ledger = load_intent_ledger(state_dir)?
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let ledger = load_intent_ledger_unlocked(state_dir)?
     let next_intents: Vec<PendingCreateIntent> = []
     for existing in ledger.intents {
         if existing.database_name != intent.database_name {
@@ -566,47 +958,240 @@ pub fn record_pending_create_intent(
         }
     }
     next_intents.push(intent.clone())
-    save_intent_ledger(state_dir, IntentLedger { version: 1, intents: next_intents })?
+    save_intent_ledger_unlocked(state_dir, IntentLedger { version: 1, intents: next_intents })?
 }
 
-/// Removes a completed or rolled-back pre-create intent for `database_name` durably.
+/// Serializes removing a completed or rolled-back pre-create intent for `database_name`
+/// under `StateLock` + `AtomicFile.commit_durable_staged(.Stable)`.
 pub fn remove_pending_create_intent(
     state_dir: str,
     database_name: str,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let ledger = load_intent_ledger(state_dir)?
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let ledger = load_intent_ledger_unlocked(state_dir)?
     let next_intents: Vec<PendingCreateIntent> = []
     for existing in ledger.intents {
         if existing.database_name != database_name {
             next_intents.push(existing.clone())
         }
     }
-    save_intent_ledger(state_dir, IntentLedger { version: 1, intents: next_intents })?
+    save_intent_ledger_unlocked(state_dir, IntentLedger { version: 1, intents: next_intents })?
 }
 
-/// Atomically persists `PersistedParticipantRecoveryState` to `state_dir`.
+/// Marks a pending create intent for `database_name` as `NeedsManualInspection` durably under
+/// `StateLock` when creation failed before canonical marking completed.
+pub fn mark_pending_create_intent_manual(
+    state_dir: str,
+    database_name: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let ledger = load_intent_ledger_unlocked(state_dir)?
+    let next_intents: Vec<PendingCreateIntent> = []
+    for existing in ledger.intents {
+        if existing.database_name == database_name {
+            next_intents.push(PendingCreateIntent {
+                status: .NeedsManualInspection
+                ..existing.clone()
+            })
+        } else {
+            next_intents.push(existing.clone())
+        }
+    }
+    save_intent_ledger_unlocked(state_dir, IntentLedger { version: 1, intents: next_intents })?
+}
+
+/// Applies reconciliation updates (removals and `NeedsManualInspection` transitions keyed by
+/// `intent_id`) under `StateLock` while preserving any concurrently appended intents.
+pub fn apply_reconcile_intent_updates(
+    state_dir: str,
+    removed_intent_ids: Set<str>,
+    manual_intent_ids: Set<str>,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let ledger = load_intent_ledger_unlocked(state_dir)?
+    let next_intents: Vec<PendingCreateIntent> = []
+    for existing in ledger.intents {
+        if removed_intent_ids.contains(existing.intent_id) {
+            continue
+        }
+        if manual_intent_ids.contains(existing.intent_id) {
+            next_intents.push(PendingCreateIntent {
+                status: .NeedsManualInspection
+                ..existing.clone()
+            })
+        } else {
+            next_intents.push(existing.clone())
+        }
+    }
+    save_intent_ledger_unlocked(state_dir, IntentLedger { version: 1, intents: next_intents })?
+}
+
+priv fn load_owned_catalog_unlocked(
+    state_dir: str,
+) -> OwnedDatabaseCatalog needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = owned_catalog_path(state_dir)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_owned_catalog"
+            reason: "failed to stat owned database catalog '$path': $err"
+        }
+    }
+    if !exists {
+        return OwnedDatabaseCatalog {}
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_owned_catalog"
+            reason: "failed to read owned database catalog '$path': $kind"
+        }
+        std.Malformed { at } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_owned_catalog"
+            reason: "owned database catalog contains invalid UTF-8 at byte $at"
+        }
+    }
+    let decoded = try {
+        std.json.decode<OwnedDatabaseCatalog>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_owned_catalog"
+            reason: "failed to decode owned database catalog JSON: $err"
+        }
+    }
+    for rec in decoded.records {
+        rec.validate()?
+    }
+    decoded
+}
+
+priv fn save_owned_catalog_unlocked(
+    state_dir: str,
+    catalog: OwnedDatabaseCatalog,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = owned_catalog_path(state_dir)
+    let encoded = std.json.encode(catalog)
+    write_file_atomic_durable(path, "save_owned_catalog", std.bytes.of_str(encoded).view_of())?
+}
+
+/// Loads `OwnedDatabaseCatalog` under `StateLock`.
+pub fn load_owned_catalog(
+    state_dir: str,
+) -> OwnedDatabaseCatalog needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    load_owned_catalog_unlocked(state_dir)?
+}
+
+/// Looks up a single OID-bound `OwnedDatabaseRecord` by `(cluster_identity, database_name)`.
+pub fn lookup_owned_catalog_record(
+    state_dir: str,
+    key: OwnedCatalogKey,
+) -> Option<OwnedDatabaseRecord> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let cat = load_owned_catalog(state_dir)?
+    for rec in cat.records {
+        if rec.cluster_identity == key.cluster_identity
+            && rec.database_name == key.database_name
+        {
+            return .Some(rec.clone())
+        }
+    }
+    .None
+}
+
+/// Upserts an OID-bound `OwnedDatabaseRecord` durably under `StateLock`.
+pub fn upsert_owned_catalog_record(
+    state_dir: str,
+    record: OwnedDatabaseRecord,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    record.validate()?
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let cat = load_owned_catalog_unlocked(state_dir)?
+    let next: Vec<OwnedDatabaseRecord> = []
+    for existing in cat.records {
+        if !(existing.cluster_identity == record.cluster_identity
+            && existing.database_name == record.database_name)
+        {
+            next.push(existing.clone())
+        }
+    }
+    next.push(record.clone())
+    save_owned_catalog_unlocked(state_dir, OwnedDatabaseCatalog { version: 1, records: next })?
+}
+
+/// Removes an `OwnedDatabaseRecord` durably under `StateLock`.
+pub fn remove_owned_catalog_record(
+    state_dir: str,
+    key: OwnedCatalogKey,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let cat = load_owned_catalog_unlocked(state_dir)?
+    let next: Vec<OwnedDatabaseRecord> = []
+    for existing in cat.records {
+        if !(existing.cluster_identity == key.cluster_identity
+            && existing.database_name == key.database_name)
+        {
+            next.push(existing.clone())
+        }
+    }
+    save_owned_catalog_unlocked(state_dir, OwnedDatabaseCatalog { version: 1, records: next })?
+}
+
+/// Atomically replaces the old/staged catalog records during a completed non-destructive
+/// `OwnershipHandoff` swap under a single `StateLock` + `AtomicFile.commit_durable_staged`.
+pub fn swap_owned_catalog_handoff(
+    state_dir: str,
+    staged_key: OwnedCatalogKey,
+    final_record: OwnedDatabaseRecord,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    final_record.validate()?
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let cat = load_owned_catalog_unlocked(state_dir)?
+    let next: Vec<OwnedDatabaseRecord> = []
+    for existing in cat.records {
+        let is_staged = existing.cluster_identity == staged_key.cluster_identity
+            && existing.database_name == staged_key.database_name
+        let is_final = existing.cluster_identity == final_record.cluster_identity
+            && existing.database_name == final_record.database_name
+        if !is_staged && !is_final {
+            next.push(existing.clone())
+        }
+    }
+    next.push(final_record.clone())
+    save_owned_catalog_unlocked(state_dir, OwnedDatabaseCatalog { version: 1, records: next })?
+}
+
+/// Atomically persists `PersistedParticipantRecoveryState` to `state_dir` under `StateLock`.
 pub fn save_persisted_quiescence_state(
     state_dir: str,
     state: btm.core.PersistedParticipantRecoveryState,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     state.validate()?
-    try {
-        std.sys.Fs.make_dir_all(state_dir)?
-        let path = quiescence_state_path(state_dir)
-        let encoded = std.json.encode(state)
-        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
-    } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
-            operation: "save_persisted_quiescence_state"
-            reason: "failed to persist PostgreSQL quiescence state: $err"
-        }
-    }
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let path = quiescence_state_path(state_dir)
+    let encoded = std.json.encode(state)
+    write_file_atomic_durable(
+        path,
+        "save_persisted_quiescence_state",
+        std.bytes.of_str(encoded).view_of(),
+    )?
 }
 
-/// Reads and validates `PersistedParticipantRecoveryState` from `state_dir`, if present.
+/// Reads and validates `PersistedParticipantRecoveryState` from `state_dir` under `StateLock`.
 pub fn load_persisted_quiescence_state(
     state_dir: str,
 ) -> Option<btm.core.PersistedParticipantRecoveryState> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
     let path = quiescence_state_path(state_dir)
     let exists = try {
         std.sys.Fs.exists(path)?
@@ -641,4 +1226,80 @@ pub fn load_persisted_quiescence_state(
     }
     decoded.validate()?
     .Some(decoded)
+}
+
+/// Atomically persists `FreezeSourceBaseline` to `state_dir` under `StateLock`.
+pub fn save_freeze_baseline(
+    state_dir: str,
+    baseline: FreezeSourceBaseline,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    baseline.validate()?
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let path = freeze_baseline_path(state_dir)
+    let encoded = std.json.encode(baseline)
+    write_file_atomic_durable(
+        path,
+        "save_freeze_baseline",
+        std.bytes.of_str(encoded).view_of(),
+    )?
+}
+
+/// Reads and validates `FreezeSourceBaseline` from `state_dir` under `StateLock`.
+pub fn load_freeze_baseline(
+    state_dir: str,
+) -> Option<FreezeSourceBaseline> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let path = freeze_baseline_path(state_dir)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_freeze_baseline"
+            reason: "failed to stat freeze baseline file '$path': $err"
+        }
+    }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_freeze_baseline"
+            reason: "failed to read freeze baseline file '$path': $kind"
+        }
+        std.Malformed { at } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "freeze baseline file contains invalid UTF-8 at byte $at"
+        }
+    }
+    let decoded = try {
+        std.json.decode<FreezeSourceBaseline>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_freeze_baseline"
+            reason: "failed to decode freeze baseline JSON: $err"
+        }
+    }
+    decoded.validate()?
+    .Some(decoded)
+}
+
+/// Removes `pg_freeze_baseline.json` under `StateLock` when a freeze barrier resumes.
+pub fn clear_freeze_baseline(
+    state_dir: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock = StateLock.acquire(state_dir)?
+    defer StateLock.release(move lock)
+    let path = freeze_baseline_path(state_dir)
+    match (try std.sys.Fs.remove(path)) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+        .Err(err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "clear_freeze_baseline"
+            reason: "failed to remove freeze baseline file '$path': $err"
+        }
+    }
 }

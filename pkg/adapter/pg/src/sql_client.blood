@@ -349,6 +349,77 @@ pub fn find_database_by_resource_identity(
     .None
 }
 
+/// Reads the current backend PID (`pg_backend_pid()`) on `conn`.
+pub fn query_self_backend_pid(
+    mut conn: pg.Conn,
+) -> u64 needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let res = try {
+        conn.query("SELECT pg_catalog.pg_backend_pid()::bigint::text", [], 0u64, .None)?
+    } catch {
+        err => fail map_pg_err("query_self_backend_pid", err)
+    }
+    if res.rows.is_empty() {
+        return 0u64
+    }
+    cell_req_u64(res.rows[0].view_of(), 0u64, "backend_pid")?
+}
+
+/// Waits briefly (bounded at 500ms) for our own already-closed client backend PIDs to disappear
+/// from `pg_stat_activity` so subsequent `CREATE DATABASE ... TEMPLATE`, `ALTER DATABASE RENAME`,
+/// or `count_active_sessions` checks never race with TCP teardown of our own closed connections.
+/// NEVER ignores, cancels, or terminates any backend.
+pub fn wait_for_own_backends_exit(
+    mut admin: pg.Conn,
+    pids: [u64],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for pid in pids {
+        if pid == 0u64 {
+            continue
+        }
+        for _ in 0..100 {
+            let still_up = match (try admin.query(
+                "SELECT count(*)::bigint::text FROM pg_catalog.pg_stat_activity WHERE pid = $1::int4",
+                [pg.Param.text("${pid}")],
+                0u64,
+                .None,
+            )) {
+                .Ok(res) => {
+                    if res.rows.is_empty() {
+                        false
+                    } else {
+                        (cell_req_u64(res.rows[0].view_of(), 0u64, "pid_cnt") ?? 0u64) > 0u64
+                    }
+                }
+                .Err(_) => false
+            }
+            if !still_up {
+                break
+            }
+            std.sys.Clock.sleep(std.time.millis(5i64))
+        }
+    }
+}
+
+/// Best-effort read of `pg_current_wal_lsn()` for freeze-time audit provenance.
+/// Returns `.None` if unavailable (e.g., standby in recovery or restricted privilege).
+pub fn query_current_wal_lsn(
+    mut conn: pg.Conn,
+) -> Option<str> needs { std.sys.Net, std.sys.Poll } {
+    match (try conn.query("SELECT pg_catalog.pg_current_wal_lsn()::text", [], 0u64, .None)) {
+        .Ok(res) => {
+            if res.rows.is_empty() {
+                .None
+            } else {
+                match (try cell_opt_str(res.rows[0].view_of(), 0u64, "wal_lsn")) {
+                    .Ok(v) => v
+                    .Err(_) => .None
+                }
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
 /// Strictly read-only `pg_stat_activity` count of sessions connected to `db_name`.
 /// Excludes zero user/client sessions on `db_name` (the admin connection is connected to the
 /// maintenance DB, never `db_name`), ignoring only internal `autovacuum worker` daemons.
@@ -373,7 +444,8 @@ pub fn count_active_sessions(
     cell_req_u64(res.rows[0].view_of(), 0u64, "session_count")?
 }
 
-/// Outcome of `CREATE DATABASE <target> TEMPLATE <src> OWNER <owner>` preserving SQLSTATE `55006`.
+/// Outcome of `CREATE DATABASE <target> TEMPLATE <src> OWNER <owner> ALLOW_CONNECTIONS false IS_TEMPLATE false`
+/// preserving SQLSTATE `55006`.
 @derive(Eq, Show)
 pub enum CreateDbResult {
     Created
@@ -381,9 +453,10 @@ pub enum CreateDbResult {
     AlreadyExists { sqlstate: str, message: str }
 }
 
-/// Executes `CREATE DATABASE <target_db> TEMPLATE <template_db> OWNER <owner_role>` via
-/// `Conn.simple_query`, surfacing SQLSTATE `55006` (`object_in_use`) and `42P04`
-/// (`duplicate_database`) as typed values without evicting any competing backend.
+/// Executes `CREATE DATABASE <target_db> TEMPLATE <template_db> OWNER <owner_role> ALLOW_CONNECTIONS false IS_TEMPLATE false`
+/// via `Conn.simple_query` so the new database is born locked with zero open `PUBLIC` connection
+/// window, surfacing SQLSTATE `55006` (`object_in_use`) and `42P04` (`duplicate_database`) as
+/// typed values without evicting any competing backend.
 pub fn exec_create_database_from_template(
     mut conn: pg.Conn,
     target_db: str,
@@ -393,7 +466,7 @@ pub fn exec_create_database_from_template(
     let q_target = sql_quote_ident(target_db)?
     let q_tpl = sql_quote_ident(template_db)?
     let q_owner = sql_quote_ident(owner_role)?
-    let sql = "CREATE DATABASE ${q_target} TEMPLATE ${q_tpl} OWNER ${q_owner}"
+    let sql = "CREATE DATABASE ${q_target} TEMPLATE ${q_tpl} OWNER ${q_owner} ALLOW_CONNECTIONS false IS_TEMPLATE false"
     try {
         let _ = conn.simple_query(sql)?
         CreateDbResult.Created
@@ -417,37 +490,93 @@ pub fn exec_create_database_from_template(
     }
 }
 
-/// Revokes `PUBLIC` access and enforces `IS_TEMPLATE false` immediately after creating a
-/// template database (before brief read-only admin inspection and final `ALLOW_CONNECTIONS false`).
-pub fn exec_template_pre_harden(
+/// Immediately revokes database-level `PUBLIC` and `app_role` privileges while enforcing
+/// `ALLOW_CONNECTIONS false` and `IS_TEMPLATE false`.
+pub fn exec_revoke_database_connect(
     mut conn: pg.Conn,
-    tpl_db: str,
+    db_name: str,
+    app_role: str,
 ) needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
-    let q_tpl = sql_quote_ident(tpl_db)?
+    let q_db = sql_quote_ident(db_name)?
+    let q_app = sql_quote_ident(app_role)?
     try {
-        let _ = conn.simple_query("REVOKE ALL ON DATABASE ${q_tpl} FROM PUBLIC")?
-        let _ = conn.simple_query("ALTER DATABASE ${q_tpl} IS_TEMPLATE false")?
+        let _ = conn.simple_query("REVOKE ALL ON DATABASE ${q_db} FROM PUBLIC")?
+        let _ = conn.simple_query("REVOKE ALL ON DATABASE ${q_db} FROM ${q_app}")?
+        let _ = conn.simple_query("ALTER DATABASE ${q_db} ALLOW_CONNECTIONS false")?
+        let _ = conn.simple_query("ALTER DATABASE ${q_db} IS_TEMPLATE false")?
     } catch {
-        err => fail map_pg_err("template_pre_harden", err)
+        err => fail map_pg_err("revoke_database_connect", err)
+    }
+}
+
+/// Toggles `ALLOW_CONNECTIONS` explicitly (e.g., brief admin-only inspection window AFTER
+/// `PUBLIC` and `app_role` have been revoked and `IS_TEMPLATE false` verified, or enabling
+/// connections on a disposable fork right before explicit app-role grants).
+pub fn exec_set_allow_connections(
+    mut conn: pg.Conn,
+    db_name: str,
+    allow: bool,
+) needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let q_db = sql_quote_ident(db_name)?
+    let flag = if allow { "true" } else { "false" }
+    try {
+        let _ = conn.simple_query("ALTER DATABASE ${q_db} ALLOW_CONNECTIONS ${flag}")?
+    } catch {
+        err => fail map_pg_err("set_allow_connections", err)
     }
 }
 
 /// Hardens an immutable session-state template database:
 /// - `REVOKE ALL ON DATABASE <tpl> FROM PUBLIC`
+/// - `REVOKE ALL ON DATABASE <tpl> FROM <app_role>`
 /// - `ALTER DATABASE <tpl> ALLOW_CONNECTIONS false`
 /// - `ALTER DATABASE <tpl> IS_TEMPLATE false` (explicitly kept false so non-owner `CREATEDB`
 ///   roles can NEVER clone from it!)
 pub fn exec_harden_immutable_template(
     mut conn: pg.Conn,
     tpl_db: str,
+    app_role: str,
 ) needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
-    let q_tpl = sql_quote_ident(tpl_db)?
+    exec_revoke_database_connect(mut conn, tpl_db, app_role)?
+}
+
+/// Outcome of `ALTER DATABASE <from_db> RENAME TO <to_db>` preserving SQLSTATE `55006`.
+@derive(Eq, Show)
+pub enum RenameDbResult {
+    Renamed
+    ObjectInUse { sqlstate: str, message: str }
+    AlreadyExists { sqlstate: str, message: str }
+}
+
+/// Executes `ALTER DATABASE <from_db> RENAME TO <to_db>` via `Conn.simple_query` without
+/// ever terminating competing sessions (SQLSTATE `55006` returns `ObjectInUse`).
+pub fn exec_rename_database(
+    mut conn: pg.Conn,
+    from_db: str,
+    to_db: str,
+) -> RenameDbResult needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let q_from = sql_quote_ident(from_db)?
+    let q_to = sql_quote_ident(to_db)?
     try {
-        let _ = conn.simple_query("REVOKE ALL ON DATABASE ${q_tpl} FROM PUBLIC")?
-        let _ = conn.simple_query("ALTER DATABASE ${q_tpl} ALLOW_CONNECTIONS false")?
-        let _ = conn.simple_query("ALTER DATABASE ${q_tpl} IS_TEMPLATE false")?
+        let _ = conn.simple_query("ALTER DATABASE ${q_from} RENAME TO ${q_to}")?
+        RenameDbResult.Renamed
     } catch {
-        err => fail map_pg_err("harden_immutable_template", err)
+        pg.Error.Server(srv) => {
+            if srv.code == "55006" {
+                return RenameDbResult.ObjectInUse {
+                    sqlstate: srv.code.clone()
+                    message: srv.message.clone()
+                }
+            }
+            if srv.code == "42P04" {
+                return RenameDbResult.AlreadyExists {
+                    sqlstate: srv.code.clone()
+                    message: srv.message.clone()
+                }
+            }
+            fail map_pg_err("ALTER DATABASE RENAME", pg.Error.Server(srv))
+        }
+        other => fail map_pg_err("ALTER DATABASE RENAME", other)
     }
 }
 
@@ -520,47 +649,55 @@ pub fn grant_fork_app_privileges(
     let q_app = sql_quote_ident(config.app_role.user)?
     try {
         let _ = maint_conn.simple_query("REVOKE ALL ON DATABASE ${q_fork} FROM PUBLIC")?
+        let _ = maint_conn.simple_query("ALTER DATABASE ${q_fork} ALLOW_CONNECTIONS true")?
+        let _ = maint_conn.simple_query("ALTER DATABASE ${q_fork} IS_TEMPLATE false")?
         let _ = maint_conn.simple_query("GRANT CONNECT, TEMP ON DATABASE ${q_fork} TO ${q_app}")?
     } catch {
         err => fail map_pg_err("grant_fork_database_connect", err)
     }
 
-    let fork_admin = connect_admin_db(config, fork_db)?
-    defer fork_admin.close()
+    let grant_pid: u64 = 0u64
+    {
+        let fork_admin = connect_admin_db(config, fork_db)?
+        defer fork_admin.close()
+        grant_pid = query_self_backend_pid(mut fork_admin)?
 
-    let schema_res = try {
-        fork_admin.query(
-            "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp_%' ORDER BY nspname",
-            [],
-            0u64,
-            .None,
-        )?
-    } catch {
-        err => fail map_pg_err("list_fork_schemas", err)
-    }
-    for row in schema_res.rows {
-        let schema_name = cell_req_str(row.view_of(), 0u64, "nspname")?
-        let q_schema = sql_quote_ident(schema_name)?
-        try {
-            let _ = fork_admin.simple_query("GRANT USAGE, CREATE ON SCHEMA ${q_schema} TO ${q_app}")?
-            let _ = fork_admin.simple_query("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${q_schema} TO ${q_app}")?
-            let _ = fork_admin.simple_query("GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${q_schema} TO ${q_app}")?
-            let _ = fork_admin.simple_query("ALTER DEFAULT PRIVILEGES IN SCHEMA ${q_schema} GRANT ALL PRIVILEGES ON TABLES TO ${q_app}")?
-            let _ = fork_admin.simple_query("ALTER DEFAULT PRIVILEGES IN SCHEMA ${q_schema} GRANT ALL PRIVILEGES ON SEQUENCES TO ${q_app}")?
+        let schema_res = try {
+            fork_admin.query(
+                "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp_%' ORDER BY nspname",
+                [],
+                0u64,
+                .None,
+            )?
         } catch {
-            err => fail map_pg_err("grant_fork_schema_privileges($schema_name)", err)
+            err => fail map_pg_err("list_fork_schemas", err)
+        }
+        for row in schema_res.rows {
+            let schema_name = cell_req_str(row.view_of(), 0u64, "nspname")?
+            let q_schema = sql_quote_ident(schema_name)?
+            try {
+                let _ = fork_admin.simple_query("GRANT USAGE, CREATE ON SCHEMA ${q_schema} TO ${q_app}")?
+                let _ = fork_admin.simple_query("GRANT ALL PRIVILEGES ON ALL TABLES IN SCHEMA ${q_schema} TO ${q_app}")?
+                let _ = fork_admin.simple_query("GRANT ALL PRIVILEGES ON ALL SEQUENCES IN SCHEMA ${q_schema} TO ${q_app}")?
+                let _ = fork_admin.simple_query("ALTER DEFAULT PRIVILEGES IN SCHEMA ${q_schema} GRANT ALL PRIVILEGES ON TABLES TO ${q_app}")?
+                let _ = fork_admin.simple_query("ALTER DEFAULT PRIVILEGES IN SCHEMA ${q_schema} GRANT ALL PRIVILEGES ON SEQUENCES TO ${q_app}")?
+            } catch {
+                err => fail map_pg_err("grant_fork_schema_privileges($schema_name)", err)
+            }
         }
     }
+    wait_for_own_backends_exit(mut maint_conn, [grant_pid])
 }
 
 /// Ensures `_btm_internal._btm_sentinels` exists on `fork_db` with explicit `app_role` grants,
 /// writes the isolation sentinel row via the separate `app_role` connection, reads it back via
-/// `app_role`, and verifies `source_database` does not contain the sentinel.
-pub fn write_and_verify_fork_sentinel(
+/// `app_role`, verifies `source_database` does not contain the sentinel, and returns the exact
+/// backend PIDs of our own closed connections on `fork_db`.
+pub fn write_and_verify_fork_sentinel_with_pids(
     config: AdapterConfig,
     fork_db: str,
     sentinel: btm.core.IsolationSentinel,
-) -> bool needs {
+) -> (bool, Vec<u64>) needs {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Poll,
@@ -569,9 +706,11 @@ pub fn write_and_verify_fork_sentinel(
     std.sys.TlsRoots,
 } fails { btm.core.AdapterError } {
     let q_app = sql_quote_ident(config.app_role.user)?
+    let pids: Vec<u64> = []
     {
         let admin_conn = connect_admin_db(config, fork_db)?
         defer admin_conn.close()
+        pids.push(query_self_backend_pid(mut admin_conn)?)
         try {
             let _ = admin_conn.simple_query("CREATE SCHEMA IF NOT EXISTS \"_btm_internal\"")?
             let _ = admin_conn.simple_query(
@@ -586,6 +725,7 @@ pub fn write_and_verify_fork_sentinel(
     {
         let app_conn = connect_app_db(config, fork_db)?
         defer app_conn.close()
+        pids.push(query_self_backend_pid(mut app_conn)?)
         try {
             let _ = app_conn.exec(
                 "INSERT INTO \"_btm_internal\".\"_btm_sentinels\" (sentinel_key, sentinel_value, source_identity, fork_identity) VALUES ($1, $2, $3, $4) ON CONFLICT (sentinel_key) DO UPDATE SET sentinel_value = EXCLUDED.sentinel_value, source_identity = EXCLUDED.source_identity, fork_identity = EXCLUDED.fork_identity",
@@ -602,17 +742,38 @@ pub fn write_and_verify_fork_sentinel(
             err => fail map_pg_err("write_fork_sentinel_via_app", err)
         }
     }
-    let (fork_ok, source_untouched, _) = query_sentinel_isolation(config, fork_db, sentinel)?
-    fork_ok && source_untouched
+    let (fork_ok, source_untouched, _, read_pid) = query_sentinel_isolation_with_pid(config, fork_db, sentinel)?
+    if read_pid > 0u64 {
+        pids.push(read_pid)
+    }
+    (fork_ok && source_untouched, pids)
 }
 
-/// Queries the isolation sentinel row in `fork_db` via `app_role`, verifies identities and value,
-/// and checks read-only via `app_role` that `config.source_database` has no matching sentinel row.
-pub fn query_sentinel_isolation(
+/// Ensures `_btm_internal._btm_sentinels` exists on `fork_db`, writes and verifies the sentinel.
+pub fn write_and_verify_fork_sentinel(
     config: AdapterConfig,
     fork_db: str,
     sentinel: btm.core.IsolationSentinel,
-) -> (bool, bool, str) needs {
+) -> bool needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let (ok, _) = write_and_verify_fork_sentinel_with_pids(config, fork_db, sentinel)?
+    ok
+}
+
+/// Queries the isolation sentinel row in `fork_db` via `app_role`, verifies identities and value,
+/// checks read-only via `app_role` that `config.source_database` has no matching sentinel row,
+/// and returns our closed fork backend PID.
+pub fn query_sentinel_isolation_with_pid(
+    config: AdapterConfig,
+    fork_db: str,
+    sentinel: btm.core.IsolationSentinel,
+) -> (bool, bool, str, u64) needs {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Poll,
@@ -622,9 +783,11 @@ pub fn query_sentinel_isolation(
 } fails { btm.core.AdapterError } {
     let fork_ok = false
     let fork_reason = "sentinel row not found in fork database"
+    let fork_pid: u64 = 0u64
     {
         let fork_conn = connect_app_db(config, fork_db)?
         defer fork_conn.close()
+        fork_pid = query_self_backend_pid(mut fork_conn)?
         let exists_res = try {
             fork_conn.query(
                 "SELECT pg_catalog.to_regclass('\"_btm_internal\".\"_btm_sentinels\"')::text",
@@ -709,7 +872,56 @@ pub fn query_sentinel_isolation(
     } else {
         fork_reason
     }
-    (fork_ok, source_untouched, reason)
+    (fork_ok, source_untouched, reason, fork_pid)
+}
+
+/// Queries the isolation sentinel row in `fork_db` via `app_role`, verifies identities and value,
+/// and checks read-only via `app_role` that `config.source_database` has no matching sentinel row.
+pub fn query_sentinel_isolation(
+    config: AdapterConfig,
+    fork_db: str,
+    sentinel: btm.core.IsolationSentinel,
+) -> (bool, bool, str) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let (ok, untouched, reason, _) = query_sentinel_isolation_with_pid(config, fork_db, sentinel)?
+    (ok, untouched, reason)
+}
+
+/// Probes connectivity (`SELECT 1`) on `db_name` using `config.app_role` (or admin when requested)
+/// and returns `(ready, closed_backend_pid)`.
+pub fn probe_database_select_one_with_pid(
+    config: AdapterConfig,
+    db_name: str,
+    use_app_role: bool,
+) -> (bool, u64) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} {
+    let conn_res = if use_app_role {
+        try connect_app_db(config, db_name)
+    } else {
+        try connect_admin_db(config, db_name)
+    }
+    let .Ok(conn) = conn_res else {
+        return (false, 0u64)
+    }
+    defer conn.close()
+    let pid = query_self_backend_pid(mut conn) ?? 0u64
+    let q_res = try conn.query("SELECT 1::text", [], 0u64, .None)
+    match q_res {
+        .Ok(r) => (!r.rows.is_empty(), pid)
+        .Err(_) => (false, pid)
+    }
 }
 
 /// Probes connectivity (`SELECT 1`) on `db_name` using `config.app_role` (or admin when requested).
@@ -725,20 +937,8 @@ pub fn probe_database_select_one(
     std.sys.Random,
     std.sys.TlsRoots,
 } {
-    let conn_res = if use_app_role {
-        try connect_app_db(config, db_name)
-    } else {
-        try connect_admin_db(config, db_name)
-    }
-    let .Ok(conn) = conn_res else {
-        return false
-    }
-    defer conn.close()
-    let q_res = try conn.query("SELECT 1::text", [], 0u64, .None)
-    match q_res {
-        .Ok(r) => !r.rows.is_empty()
-        .Err(_) => false
-    }
+    let (ok, _) = probe_database_select_one_with_pid(config, db_name, use_app_role)
+    ok
 }
 
 // ============================================================================
@@ -794,13 +994,12 @@ priv fn append_str_map_list(mut m: Map<str, Vec<str>>, key: str, val: str) {
 }
 
 /// Captures a strictly read-only (`REPEATABLE READ READ ONLY`) schema and PK-ordered row
-/// snapshot of `db_name` using `pg_catalog` (excluding internal `_btm_internal`, `pg_catalog`,
-/// `information_schema`, `pg_toast*`, and `pg_temp_*` schemas).
-pub fn inspect_database_snapshot(
+/// snapshot of `db_name` and returns `(snapshot, closed_backend_pid)`.
+pub fn inspect_database_snapshot_with_pid(
     config: AdapterConfig,
     db_name: str,
     use_app_role: bool,
-) -> DatabaseSnapshot needs {
+) -> (DatabaseSnapshot, u64) needs {
     std.sys.Net,
     std.sys.Dns,
     std.sys.Poll,
@@ -814,6 +1013,7 @@ pub fn inspect_database_snapshot(
         connect_admin_db(config, db_name)?
     }
     defer conn.close()
+    let self_pid = query_self_backend_pid(mut conn)?
 
     try {
         let _ = conn.simple_query("BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")?
@@ -833,7 +1033,7 @@ pub fn inspect_database_snapshot(
             } catch {
                 err => fail map_pg_err("commit_readonly_snapshot($db_name)", err)
             }
-            snap
+            (snap, self_pid)
         }
         .Err(err) => {
             // Best-effort rollback before propagating the original inspection error.
@@ -843,6 +1043,25 @@ pub fn inspect_database_snapshot(
             fail err
         }
     }
+}
+
+/// Captures a strictly read-only (`REPEATABLE READ READ ONLY`) schema and PK-ordered row
+/// snapshot of `db_name` using `pg_catalog` (excluding internal `_btm_internal`, `pg_catalog`,
+/// `information_schema`, `pg_toast*`, and `pg_temp_*` schemas).
+pub fn inspect_database_snapshot(
+    config: AdapterConfig,
+    db_name: str,
+    use_app_role: bool,
+) -> DatabaseSnapshot needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let (snap, _) = inspect_database_snapshot_with_pid(config, db_name, use_app_role)?
+    snap
 }
 
 priv fn inspect_database_snapshot_in_tx(

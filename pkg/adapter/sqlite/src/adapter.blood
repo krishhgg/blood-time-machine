@@ -54,10 +54,10 @@ priv fn cleanup_handoff_rollback_dir(ctx: HandoffRollbackCtx) needs { std.sys.Fs
     let _ = try_remove_empty_dir(ctx.rbk_dir)
 }
 
-/// Restores a single moved backup artifact back to its original path using strict metadata
-/// verification, no-clobber `hard_link`, post-link `(dev, ino)` verification, and backup
-/// unlink ONLY after the restored link is positively verified.
-priv fn restore_backed_up_file_no_clobber(
+/// Phase 1 link-only helper for `rollback_handoff`: verifies the backup artifact exists and
+/// matches `expected_fid`, creates a no-clobber hard-link at `orig_path`, and verifies the
+/// new link's `(dev, ino)` WITHOUT unlinking `bak_path` inside `rollback_dir`.
+priv fn link_backed_up_file_phase1(
     spec: RestoreBackupSpec,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let bak_exists = probe_path_exists_strict(spec.bak_path)?
@@ -85,14 +85,25 @@ priv fn restore_backed_up_file_no_clobber(
             reason: "restored path '${spec.orig_path}' failed post-link (dev, ino) verification"
         }
     }
-    try {
-        std.sys.Fs.remove(spec.bak_path)?
-    } catch {
-        io_err => fail btm.core.AdapterError.TransientFailure {
-            operation: "rollback.unlink_backup_link"
-            reason: "failed unlinking backup link '${spec.bak_path}' after restore: $io_err"
+}
+
+/// Unwinds any partial destination hard-links created during an aborted Phase 1 rollback,
+/// strictly re-verifying each path's `(dev, ino)` before unlinking so a split database
+/// (e.g., main DB without its committed `-wal`) is never left exposed at `dest_path` while
+/// foreign files remain untouched.
+priv fn unwind_newly_linked_phase1(
+    newly_linked: Vec<(str, BoundFileId)>,
+    parent_dir: str,
+) needs { std.sys.Fs } {
+    let idx = newly_linked.len()
+    while idx > 0 {
+        idx -= 1
+        let (orig_path, expected_fid) = newly_linked[idx]
+        if (try stat_bound_file_id(orig_path)) == .Ok(expected_fid) {
+            let _ = try_remove_temp_file(orig_path)
         }
     }
+    let _ = sync_dir_best_effort(parent_dir)
 }
 
 priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std.sys.Fs } {
@@ -103,7 +114,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
         }
     }
 
-    // 1. If we promoted tmp_path -> dest_path, positively verify dest_path STILL has new_fid
+    // 0. If we promoted tmp_path -> dest_path, positively verify dest_path STILL has new_fid
     //    via strict metadata check BEFORE unlinking it so we can never unlink a foreign file!
     if ctx.promoted_new {
         let dest_present = match try probe_path_exists_strict(ctx.dest_path) {
@@ -140,68 +151,73 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
         }
     }
 
-    // 2. Restore prior main DB FIRST via identity-checked, no-clobber hard_link. If main DB
-    //    cannot be restored (e.g., dest_path occupied by foreign file), STOP immediately so we
-    //    never attach our prior companions next to a foreign file and preserve rbk_dir intact!
+    // Build ordered restore manifest for ALL moved prior-fork family artifacts.
+    let specs: Vec<RestoreBackupSpec> = []
     if ctx.prior_main_fid is .Some(expected_main_fid) {
-        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+        specs.push(RestoreBackupSpec {
             bak_path: ctx.rbk_main.clone()
             orig_path: ctx.dest_path.clone()
             expected_fid: expected_main_fid
-        })) is .Err(err) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "failed restoring prior main DB '${ctx.dest_path}': $err"
-            }
-        }
+        })
     }
-
-    // 3. Restore every moved companion (-wal/-shm/-journal) via identity-checked no-clobber hard_link.
     if ctx.moved_wal is .Some(expected_wal_fid) {
-        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+        specs.push(RestoreBackupSpec {
             bak_path: "${ctx.rbk_main}-wal"
             orig_path: "${ctx.dest_path}-wal"
             expected_fid: expected_wal_fid
-        })) is .Err(err) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "failed restoring prior -wal companion: $err"
-            }
-        }
+        })
     }
     if ctx.moved_shm is .Some(expected_shm_fid) {
-        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+        specs.push(RestoreBackupSpec {
             bak_path: "${ctx.rbk_main}-shm"
             orig_path: "${ctx.dest_path}-shm"
             expected_fid: expected_shm_fid
-        })) is .Err(err) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "failed restoring prior -shm companion: $err"
-            }
-        }
+        })
     }
     if ctx.moved_journal is .Some(expected_jrn_fid) {
-        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+        specs.push(RestoreBackupSpec {
             bak_path: "${ctx.rbk_main}-journal"
             orig_path: "${ctx.dest_path}-journal"
             expected_fid: expected_jrn_fid
-        })) is .Err(err) {
+        })
+    }
+
+    // Phase 1 (link-only, ZERO unlinks inside rollback_dir):
+    // Link every moved artifact back to its original path while keeping ALL hard-links inside
+    // rollback_dir untouched. On ANY failure, unwind any links we just created so a split
+    // database (e.g., main DB without its committed -wal) is NEVER left exposed on disk!
+    let newly_linked: Vec<(str, BoundFileId)> = []
+    for spec in specs {
+        if (try link_backed_up_file_phase1(spec)) is .Err(err) {
+            unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
-                detail: "failed restoring prior -journal companion: $err"
+                detail: "Phase 1 rollback link failed for '${spec.orig_path}': $err"
+            }
+        }
+        newly_linked.push((spec.orig_path.clone(), spec.expected_fid))
+    }
+
+    // Positively verify EVERY moved artifact is back at its original path with its exact FileId.
+    for spec in specs {
+        if (try stat_bound_file_id(spec.orig_path)) != .Ok(spec.expected_fid) {
+            unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "Phase 1 positive (dev, ino) verification failed for '${spec.orig_path}'"
             }
         }
     }
 
-    // 4. Restore exact prior ownership sidecar bytes ONLY if marker_path was modified, then
-    //    positively re-read and confirm verbatim byte equality.
+    // Restore exact prior ownership sidecar bytes ONLY if marker_path was modified, then
+    // positively re-read and confirm verbatim byte equality.
     let marker_already_intact = match try std.sys.Fs.read(ctx.marker_path) {
         .Ok(cur_bytes) => cur_bytes == ctx.prior_marker_bytes
         .Err(_) => false
     }
     if !marker_already_intact {
         if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(io_err) {
+            unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: "failed restoring prior ownership sidecar '${ctx.marker_path}': $io_err"
@@ -212,6 +228,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
             .Err(_) => false
         }
         if !verified_marker {
+            unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: "restored ownership sidecar '${ctx.marker_path}' failed post-write byte verification"
@@ -219,48 +236,17 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
         }
     }
 
-    // 5. Positive end-to-end verification of EVERY moved artifact's live FileId + parent dir sync
-    //    BEFORE removing rollback_dir!
-    if ctx.prior_main_fid is .Some(expected_main_fid) {
-        if (try stat_bound_file_id(ctx.dest_path)) != .Ok(expected_main_fid) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "positive verification failed for restored main DB '${ctx.dest_path}'"
-            }
-        }
-    }
-    if ctx.moved_wal is .Some(expected_wal_fid) {
-        if (try stat_bound_file_id("${ctx.dest_path}-wal")) != .Ok(expected_wal_fid) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "positive verification failed for restored -wal companion"
-            }
-        }
-    }
-    if ctx.moved_shm is .Some(expected_shm_fid) {
-        if (try stat_bound_file_id("${ctx.dest_path}-shm")) != .Ok(expected_shm_fid) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "positive verification failed for restored -shm companion"
-            }
-        }
-    }
-    if ctx.moved_journal is .Some(expected_jrn_fid) {
-        if (try stat_bound_file_id("${ctx.dest_path}-journal")) != .Ok(expected_jrn_fid) {
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: "positive verification failed for restored -journal companion"
-            }
-        }
-    }
+    // Durably sync parent_dir before entering Phase 2 cleanup.
     if (try sync_dir(ctx.parent_dir)) is .Err(io_err) {
+        unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
         return RollbackOutcome.Incomplete {
             rollback_dir: ctx.rbk_dir.clone()
-            detail: "failed syncing parent directory '${ctx.parent_dir}' after rollback: $io_err"
+            detail: "failed syncing parent directory '${ctx.parent_dir}' after Phase 1 rollback: $io_err"
         }
     }
 
-    // All moved artifacts positively restored & synced: safe to remove rollback backup dir.
+    // Phase 2 (cleanup ONLY after ALL of Phase 1 succeeded):
+    // Unlink backup entries inside rollback_dir, remove rollback_dir, and sync parent_dir.
     cleanup_handoff_rollback_dir(ctx)
     let _ = sync_dir_best_effort(ctx.parent_dir)
     RollbackOutcome.RestoredIntact
@@ -1947,7 +1933,75 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
 
-                // 4. Final integrity check passed: delete rollback backup directory & sync parent.
+                // 4. Positively verify live promoted (dev, ino), ownership sidecar, and optional
+                //    sentinel BEFORE discarding rollback_dir, advancing generation, or reporting
+                //    Restored! If ANY drift occurred (e.g., concurrent swap with a different valid
+                //    same-schema DB), preserve BOTH dest_path and rollback_dir and fail closed!
+                let live_dest_fid = match try stat_bound_file_id(dest_path) {
+                    .Ok(fid) => fid
+                    .Err(err) => {
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.handoff_post_promote_verify_inode"
+                            reason: "promoted '$dest_path' failed post-check (dev, ino) verification ($err); preserving target and prior fork backup intact at rollback_dir='$rbk_dir'"
+                        }
+                    }
+                }
+                if live_dest_fid != new_fid {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.handoff_post_promote_inode_drift"
+                        reason: "promoted '$dest_path' (dev, ino) drifted from expected new_fid before commit completion; refusing to overwrite replacement or discard prior fork backup at rollback_dir='$rbk_dir'"
+                    }
+                }
+                let live_marker = match try read_ownership_sidecar(marker_path) {
+                    .Ok(sc) => sc
+                    .Err(err) => {
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.handoff_post_promote_verify_marker"
+                            reason: "ownership sidecar '$marker_path' failed post-check verification ($err); preserving prior fork backup intact at rollback_dir='$rbk_dir'"
+                        }
+                    }
+                }
+                if !live_marker.ownership.matches(req.destination.ownership)
+                    || live_marker.file_id != .Some(new_fid)
+                    || live_marker.pending_commit
+                    || live_marker.ownership_lost
+                {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.handoff_post_promote_marker_drift"
+                        reason: "live ownership sidecar '$marker_path' drifted from expected handoff ownership or new_fid; preserving prior fork backup intact at rollback_dir='$rbk_dir'"
+                    }
+                }
+                if req.sentinel is .Some(s) {
+                    let live_sent = try {
+                        let rconn = btm.adapter.sqlite_ffi.SqliteEngine.open(dest_path, .ReadOnly, 50i32)?
+                        defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move rconn)
+                        btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(rconn, s.sentinel_key)?
+                    }
+                    let sent_matches = match live_sent {
+                        .Ok(.Some(rec)) => rec.value == s.expected_value
+                            && rec.source_identity == s.source_identity
+                            && rec.fork_identity == s.fork_identity
+                        _ => false
+                    }
+                    if !sent_matches {
+                        fail fail_handoff_with_rollback(
+                            rbk_ctx,
+                            "restore.handoff_post_promote_sentinel_drift",
+                            btm.core.AdapterError.TransientFailure {
+                                operation: "restore.handoff_post_promote_sentinel_drift"
+                                reason: "promoted '$dest_path' failed post-promote sentinel verification; rollback_dir='$rbk_dir'"
+                            },
+                        )
+                    }
+                    if (try stat_bound_file_id(dest_path)) != .Ok(new_fid) {
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.handoff_post_sentinel_inode_drift"
+                            reason: "promoted '$dest_path' (dev, ino) drifted during sentinel verification; preserving target and prior fork backup intact at rollback_dir='$rbk_dir'"
+                        }
+                    }
+                }
+
+                // 5. All post-promote checks passed: delete rollback backup directory & sync parent.
                 cleanup_handoff_rollback_dir(rbk_ctx)
                 let _ = sync_dir_best_effort(parent_dir)
                 f_schema

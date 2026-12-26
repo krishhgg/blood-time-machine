@@ -5057,8 +5057,12 @@ test "sqlite adapter: R3 P1.2 double-fault rollback (hard_link failure and backu
         }
         let fork_2_path = std.sync.Shared.with_mutex(st_2) { st => resolve_fork_file_path(st, fork_2_id) }
         let marker_2_path = ownership_sidecar_path(fork_2_path)
+        // prepare_uncheckpointed_wal_fork commits a WAL-only row (id=77, 'prior_wal_r3') that
+        // sits strictly in `-wal` and is ABSENT from `main.sqlite` alone!
         prepare_uncheckpointed_wal_fork(fork_2_path, tmp.join("snap_df2")?)?
+        let prior_2_main = std.sys.Fs.read(fork_2_path)?
         let prior_2_wal = std.sys.Fs.read("${fork_2_path}-wal")?
+        let prior_2_shm = std.sys.Fs.read("${fork_2_path}-shm")?
         let prior_2_marker = std.sys.Fs.read(marker_2_path)?
 
         let if_2 = std.sync.Shared.new_mutex(IntegrityFaultState { calls: 0, fail_on_call: 2 })
@@ -5096,9 +5100,28 @@ test "sqlite adapter: R3 P1.2 double-fault rollback (hard_link failure and backu
                 return
             }
         }
-        // Moved backup `-wal` and `owner.json` inside preserved rollback_dir MUST remain verbatim!
+        // Two-phase rollback MUST unwind partial main link so dest_path is NOT exposed as a split
+        // main-without-WAL DB, AND rollback_dir MUST preserve the COMPLETE family verbatim!
+        assert !std.sys.Fs.exists(fork_2_path)?
+        assert !std.sys.Fs.exists("${fork_2_path}-wal")?
+        assert std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite"))? == prior_2_main
         assert std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite-wal"))? == prior_2_wal
+        assert std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite-shm"))? == prior_2_shm
         assert std.sys.Fs.read(std.path.normalize("$rbk_2_dir/owner.json"))? == prior_2_marker
+
+        // Prove the preserved recovery family inside rollback_dir is completely recoverable:
+        // copying main + -wal + -shm to a fresh path reads back the committed WAL-only row!
+        let recovered_path = tmp.join("recovered_from_rbk.sqlite")?
+        std.sys.Fs.write(recovered_path, std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite"))?)?
+        std.sys.Fs.write("${recovered_path}-wal", std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite-wal"))?)?
+        std.sys.Fs.write("${recovered_path}-shm", std.sys.Fs.read(std.path.normalize("$rbk_2_dir/main.sqlite-shm"))?)?
+        {
+            let rconn = btm.adapter.sqlite_ffi.SqliteEngine.open(recovered_path, .ReadOnlyWalSafe, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move rconn)
+            let rows = btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(rconn, "orders")?
+            assert rows.len() == 4
+            assert rows[3].row_repr.contains("prior_wal_r3")
+        }
     }
 }
 
@@ -5280,5 +5303,178 @@ test "sqlite adapter: R3 P1.3 cleanup_owned refuses active readers and writers i
             assert !std.sys.Fs.exists("${wal_path}-shm")?
             assert !std.sys.Fs.exists(wal_marker)?
         }
+    }
+}
+
+// ============================================================================
+// 28. Astra Round 4 P1.1: Post-Promote (dev, ino) & Marker Verification
+// ============================================================================
+
+priv struct SwapValidDbAfterMarkerCfg {
+    marker_suffix: str
+    dest_path: str
+    swap_tmp_path: str
+    foreign_valid_db_bytes: Vec<u8>
+    swapped: bool = false
+}
+
+priv fn release_swap_valid_db_mutex(
+    move s: std.sync.Shared<std.sync.Mutex<SwapValidDbAfterMarkerCfg>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+// Test-only Fs decorator that lets marker finalization SUCCEED cleanly, then atomically swaps
+// `dest_path` with a different VALID, SAME-SCHEMA SQLite database (distinct inode != new_fid)
+// before final integrity check and post-promote verification run!
+priv layer SwapWithValidDbAfterPromoteFs(
+    move cfg: std.sync.Shared<std.sync.Mutex<SwapValidDbAfterMarkerCfg>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_swap_valid_db_mutex(move cfg)
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.rename_os(from, to)?
+        let shown = to.display_safe()
+        let action: Option<(str, str, Vec<u8>)> = std.sync.Shared.with_mutex(cfg) { mut c =>
+            if !c.swapped && shown.ends_with(c.marker_suffix) {
+                c.swapped = true
+                .Some((c.dest_path.clone(), c.swap_tmp_path.clone(), c.foreign_valid_db_bytes.clone()))
+            } else {
+                .None
+            }
+        }
+        if action is .Some((dp, sp, bytes)) {
+            std.sys.Fs.write(sp, bytes)?
+            std.sys.Fs.rename_os(std.path.OsPath.from_str(sp), std.path.OsPath.from_str(dp))?
+        }
+    }
+
+    ..
+}
+
+test "sqlite adapter: R4 P1.1 handoff catches post-promote swap with a valid same-schema foreign DB before discarding rollback_dir or advancing generation" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-r4-p11-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("r4_p11_src.sqlite")?
+        let foreign_valid_path = tmp.join("r4_foreign_valid_same_schema.sqlite")?
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:r4_p11.db"
+        let owner_a = mk_owner("owner_r4_11a", "run_r4_11a", .Some("fk_r4_11_001"))
+        let owner_b = mk_owner("owner_r4_11b", "run_r4_11b", .Some("fk_r4_11_002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_r4_p11_01")?
+
+        seed_sample_sqlite_db(src_path, false)?
+        // Build a DIFFERENT, completely valid SQLite DB with the EXACT SAME schema (passes
+        // PRAGMA integrity_check == "ok" and schema_fingerprint match, but carries foreign rows!).
+        seed_sample_sqlite_db(foreign_valid_path, false)?
+        {
+            let fc = btm.adapter.sqlite_ffi.SqliteEngine.open(foreign_valid_path, .ReadWrite, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fc)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+                fc,
+                "INSERT INTO orders VALUES (555, 'foreign_valid_same_schema_row', 5550);",
+            )?
+        }
+        let foreign_valid_bytes = std.sys.Fs.read(foreign_valid_path)?
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir.clone()
+            current_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let f3 = mk_fence(source_id, 3, "holder_r4_p11")
+        let f4 = mk_fence(source_id, 4, "holder_r4_p11")
+
+        let db_l = std.sync.Shared.share(st_h)
+        let (mat, schema_fp) = provide { DbAdapter.Sqlite(move db_l) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:r4:p11", source_id, owner_a, 3)
+                fencing: f3.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected capture")
+                return
+            }
+            (materialize_staged_file(st_h, cp_id, artifact, "lease_r4_p11", 3)?, schema_fingerprint)
+        }
+
+        let fork_id = "sqlite:fork:r4_p11_valid_swap"
+        let dest_3 = mk_dest(.SqliteClone, fork_id, source_id, owner_a, 3)
+        let dest_4 = mk_dest(.SqliteClone, fork_id, source_id, owner_b, 4)
+        let db_l2 = std.sync.Shared.share(st_h)
+        provide { DbAdapter.Sqlite(move db_l2) } {
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: dest_3.clone()
+                fencing: f3
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+            })? is .Restored { .. }
+        }
+        let fork_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, fork_id) }
+        let marker_path = ownership_sidecar_path(fork_path)
+        prepare_uncheckpointed_wal_fork(fork_path, tmp.join("snap_r4")?)?
+        let prior_main = std.sys.Fs.read(fork_path)?
+        let prior_wal = std.sys.Fs.read("${fork_path}-wal")?
+        let prior_shm = std.sys.Fs.read("${fork_path}-shm")?
+        let prior_marker = std.sys.Fs.read(marker_path)?
+
+        let swap_cfg = std.sync.Shared.new_mutex(SwapValidDbAfterMarkerCfg {
+            marker_suffix: "${safe_identity_segment(fork_id)}.sqlite.btm-owner.json"
+            dest_path: fork_path.clone()
+            swap_tmp_path: tmp.join("foreign_valid_swap.sqlite")?
+            foreign_valid_db_bytes: foreign_valid_bytes.clone()
+            swapped: false
+        })
+        defer std.sync.Shared.release_mutex(move swap_cfg)
+        let swap_l = std.sync.Shared.share(swap_cfg)
+        let db_l3 = std.sync.Shared.share(st_h)
+        let res = provide {
+            SwapWithValidDbAfterPromoteFs(move swap_l),
+            DbAdapter.Sqlite(move db_l3),
+        } {
+            try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: dest_4.clone()
+                fencing: f4
+                expected_source_identity: source_id
+                expected_schema_fingerprint: .Some(schema_fp)
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: dest_3.ownership
+                    new_ownership: dest_4.ownership
+                    handoff_reason: "handoff with concurrent valid same-schema DB swap after promote"
+                })
+            })
+        }
+
+        let rbk_dir = find_single_rbk_dir(forks_dir)?
+        match res {
+            .Err(.TransientFailure { reason, .. }) => {
+                assert reason.contains("new_fid")
+                assert reason.contains(rbk_dir)
+            }
+            other => {
+                std.test.fail_msg("expected fail-closed TransientFailure reporting rollback_dir on post-promote valid DB swap, got: $other")
+                return
+            }
+        }
+        // Generation MUST NOT advance, foreign replacement DB at dest_path MUST be preserved
+        // byte-for-byte untouched, and rollback_dir MUST retain the complete prior fork family!
+        assert std.sync.Shared.with_mutex(st_h) { st => st.current_generation } == 3
+        assert std.sys.Fs.read(fork_path)? == foreign_valid_bytes
+        assert std.sys.Fs.read(std.path.normalize("$rbk_dir/main.sqlite"))? == prior_main
+        assert std.sys.Fs.read(std.path.normalize("$rbk_dir/main.sqlite-wal"))? == prior_wal
+        assert std.sys.Fs.read(std.path.normalize("$rbk_dir/main.sqlite-shm"))? == prior_shm
+        assert std.sys.Fs.read(std.path.normalize("$rbk_dir/owner.json"))? == prior_marker
     }
 }

@@ -3689,3 +3689,883 @@ test "sqlite adapter: P1.5 restore_to_disposable enforces MaterializedArtifact.v
         }
     }
 }
+
+@derive(Copy)
+priv struct IntegrityFaultState {
+    calls: u64 = 0
+    fail_on_call: u64 = 2
+}
+
+priv fn release_integrity_fault_mutex(
+    move s: std.sync.Shared<std.sync.Mutex<IntegrityFaultState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+// Test-only SqliteEngine decorator injecting a PRAGMA integrity_check failure on the Nth call
+// so we deterministically exercise post-marker higher-generation handoff rollback!
+priv layer FaultIntegrityCheckEngine(
+    move fault_state: std.sync.Shared<std.sync.Mutex<IntegrityFaultState>>,
+): btm.adapter.sqlite_ffi.SqliteEngine needs { btm.adapter.sqlite_ffi.SqliteEngine } {
+    defer release_integrity_fault_mutex(move fault_state)
+
+    fn integrity_check_raw_text(
+        conn: btm.adapter.sqlite_ffi.SqliteConn,
+    ) -> str fails { btm.adapter.sqlite_ffi.SqliteError } {
+        let should_fail = std.sync.Shared.with_mutex(fault_state) { mut fs =>
+            fs.calls += 1
+            fs.calls == fs.fail_on_call
+        }
+        if should_fail {
+            return "injected post-promote integrity_check failure"
+        }
+        btm.adapter.sqlite_ffi.SqliteEngine.integrity_check_raw_text(conn)?
+    }
+
+    ..
+}
+
+// ============================================================================
+// 21. Astra Round 2 P1.1: Non-Destructive Handoff Rollback & Active-Fork Refusal
+// ============================================================================
+
+test "sqlite adapter: R2 P1.1 handoff rolls back prior fork+WAL+marker+inode on post-promote/marker/integrity failures and refuses active readers/writers" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-r2-p11-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("r2_p11_src.sqlite")?
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:r2_p11.db"
+        let owner_a = mk_owner("owner_r2a", "run_r2_11a", .Some("fk_r2_11_001"))
+        let owner_b = mk_owner("owner_r2b", "run_r2_11b", .Some("fk_r2_11_002"))
+        let owner_c = mk_owner("owner_r2c", "run_r2_11c", .Some("fk_r2_11_003"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_r2_p11_01")?
+
+        seed_sample_sqlite_db(src_path, false)?
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir.clone()
+            current_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let f3 = mk_fence(source_id, 3, "holder_r2_p11")
+        let f4 = mk_fence(source_id, 4, "holder_r2_p11")
+        let f5 = mk_fence(source_id, 5, "holder_r2_p11")
+
+        let db_l = std.sync.Shared.share(st_h)
+        provide { DbAdapter.Sqlite(move db_l) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:r2:p11", source_id, owner_a, 3)
+                fencing: f3.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected capture")
+                return
+            }
+            let mat = materialize_staged_file(st_h, cp_id, artifact, "lease_r2_p11", 3)?
+
+            // Seed an owned WAL-mode fork with real committed uncheckpointed WAL frames and NO
+            // open connections (so pre-handoff exclusive probe succeeds and tests rollback!).
+            let wal_fork_id = "sqlite:fork:r2_p11_rbk"
+            let wal_dest_3 = mk_dest(.SqliteClone, wal_fork_id, source_id, owner_a, 3)
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: wal_dest_3.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .Restored { .. }
+
+            let wal_fork_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, wal_fork_id) }
+            let wal_marker_path = ownership_sidecar_path(wal_fork_path)
+            // Populate uncheckpointed WAL state + preserve exact inode by editing in-place then copying
+            // -wal/-shm bytes back after writer closes cleanly with checkpoint!
+            let staged_wal_snap = tmp.join("snap_wal_bytes")?
+            let staged_shm_snap = tmp.join("snap_shm_bytes")?
+            let staged_main_snap = tmp.join("snap_main_bytes")?
+            {
+                let w = btm.adapter.sqlite_ffi.SqliteEngine.open(wal_fork_path, .ReadWrite, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move w)
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(w, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; INSERT INTO orders VALUES (77, 'prior_wal_only', 770);")?
+                std.sys.Fs.write(staged_main_snap, std.sys.Fs.read(wal_fork_path)?)?
+                std.sys.Fs.write(staged_wal_snap, std.sys.Fs.read("${wal_fork_path}-wal")?)?
+                std.sys.Fs.write(staged_shm_snap, std.sys.Fs.read("${wal_fork_path}-shm")?)?
+            }
+            // Write exact uncheckpointed main bytes in-place via O_TRUNC (preserving exact inode!) + restore -wal/-shm.
+            {
+                let fd = std.sys.Fs.open(wal_fork_path, .ReadWriteCreateTrunc)?
+                defer std.sys.Fs.close_quiet(move fd)
+                std.sys.Fs.write_all(fd, std.sys.Fs.read(staged_main_snap)?)?
+            }
+            std.sys.Fs.write("${wal_fork_path}-wal", std.sys.Fs.read(staged_wal_snap)?)?
+            std.sys.Fs.write("${wal_fork_path}-shm", std.sys.Fs.read(staged_shm_snap)?)?
+            // Warm WAL-index header once via probe_exclusive_access so subsequent probes leave -shm stable too.
+            assert btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(wal_fork_path, 0i32) == .Idle
+
+            let prior_main_bytes = std.sys.Fs.read(wal_fork_path)?
+            let prior_wal_bytes = std.sys.Fs.read("${wal_fork_path}-wal")?
+            let prior_marker_bytes = std.sys.Fs.read(wal_marker_path)?
+            let prior_fid = stat_bound_file_id(wal_fork_path)?
+            assert !prior_wal_bytes.is_empty()
+            assert read_ownership_sidecar(wal_marker_path)?.file_id == .Some(prior_fid)
+
+            let wal_dest_4 = mk_dest(.SqliteClone, wal_fork_id, source_id, owner_b, 4)
+            let handoff_3_to_4 = btm.core.OwnershipHandoff {
+                previous_ownership: wal_dest_3.ownership.clone()
+                new_ownership: wal_dest_4.ownership.clone()
+                handoff_reason: "gen 3 -> gen 4 handoff"
+            }
+
+            // (a) Inject marker finalization failure during higher-generation handoff!
+            let mfail_suffix = "${safe_identity_segment(wal_fork_id)}.sqlite.btm-owner.json"
+            let db_mf = std.sync.Shared.share(st_h)
+            provide {
+                FaultMarkerFinalizeFs(move mfail_suffix),
+                DbAdapter.Sqlite(move db_mf),
+            } {
+                assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: wal_dest_4.clone()
+                    fencing: f4.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(handoff_3_to_4.clone())
+                })) is .Err(.TransientFailure { .. })
+            }
+            // Verify 100% rollback: prior DB, prior -wal, prior marker, exact (dev, ino), gen 3, zero leftover temps/rbk!
+            assert std.sys.Fs.read(wal_fork_path)? == prior_main_bytes
+            assert std.sys.Fs.read("${wal_fork_path}-wal")? == prior_wal_bytes
+            assert std.sys.Fs.read(wal_marker_path)? == prior_marker_bytes
+            assert stat_bound_file_id(wal_fork_path)? == prior_fid
+            assert read_ownership_sidecar(wal_marker_path)?.ownership.generation == 3
+            assert std.sync.Shared.with_mutex(st_h) { st => st.current_generation } == 3
+            for ent in std.sys.Fs.list(forks_dir)? {
+                assert !ent.name.ends_with(".tmp")
+                assert !ent.name.ends_with(".rbk")
+            }
+
+            // (b) Inject post-marker final PRAGMA integrity_check failure during higher-gen handoff!
+            let if_h = std.sync.Shared.new_mutex(IntegrityFaultState { calls: 0, fail_on_call: 2 })
+            defer std.sync.Shared.release_mutex(move if_h)
+            let if_l = std.sync.Shared.share(if_h)
+            let db_if = std.sync.Shared.share(st_h)
+            provide {
+                FaultIntegrityCheckEngine(move if_l),
+                DbAdapter.Sqlite(move db_if),
+            } {
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: wal_dest_4.clone()
+                    fencing: f4.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(handoff_3_to_4.clone())
+                })? is .IntegrityFailed { .. }
+            }
+            // Verify 100% rollback including marker rolled back from gen 4 back to exact gen 3 bytes!
+            assert std.sys.Fs.read(wal_fork_path)? == prior_main_bytes
+            assert std.sys.Fs.read("${wal_fork_path}-wal")? == prior_wal_bytes
+            assert std.sys.Fs.read(wal_marker_path)? == prior_marker_bytes
+            assert stat_bound_file_id(wal_fork_path)? == prior_fid
+            assert read_ownership_sidecar(wal_marker_path)?.ownership.generation == 3
+            for ent in std.sys.Fs.list(forks_dir)? {
+                assert !ent.name.ends_with(".tmp")
+                assert !ent.name.ends_with(".rbk")
+            }
+
+            // Verify subsequent retry handoff (gen 3 -> gen 4) SUCCEEDS and updates marker + cleans rollback dir!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: wal_dest_4.clone()
+                fencing: f4.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                ownership_handoff: .Some(handoff_3_to_4)
+            })? is .Restored { .. }
+            assert read_ownership_sidecar(wal_marker_path)?.ownership.generation == 4
+            assert !std.sys.Fs.exists("${wal_fork_path}-wal")?
+            for ent in std.sys.Fs.list(forks_dir)? {
+                assert !ent.name.ends_with(".tmp")
+                assert !ent.name.ends_with(".rbk")
+            }
+
+            // (c) Active-use handoff refusal (DELETE mode: active writer AND active reader)!
+            let del_fork_id = "sqlite:fork:r2_p11_active_del"
+            let del_dest_4 = mk_dest(.SqliteClone, del_fork_id, source_id, owner_b, 4)
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: del_dest_4.clone()
+                fencing: f4.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .Restored { .. }
+            let del_fork_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, del_fork_id) }
+            let del_marker_path = ownership_sidecar_path(del_fork_path)
+            let del_fid_4 = stat_bound_file_id(del_fork_path)?
+            let del_dest_5 = mk_dest(.SqliteClone, del_fork_id, source_id, owner_c, 5)
+            let ho_del_4_5 = btm.core.OwnershipHandoff {
+                previous_ownership: del_dest_4.ownership.clone()
+                new_ownership: del_dest_5.ownership.clone()
+                handoff_reason: "gen 4 -> gen 5 while active"
+            }
+
+            {
+                let active_conn = btm.adapter.sqlite_ffi.SqliteEngine.open(del_fork_path, .ReadWrite, 0i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move active_conn)
+
+                // Active writer blocks handoff!
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(active_conn, "BEGIN IMMEDIATE; INSERT INTO orders VALUES (91, 'active_wr', 910);")?
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: del_dest_5.clone()
+                    fencing: f5.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(ho_del_4_5.clone())
+                })? is .RefusedDestinationOccupied { .. }
+                assert stat_bound_file_id(del_fork_path)? == del_fid_4
+                assert read_ownership_sidecar(del_marker_path)?.ownership.generation == 4
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(active_conn, "ROLLBACK;")?
+
+                // Active reader blocks handoff!
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(active_conn, "BEGIN DEFERRED; SELECT count(*) FROM orders;")?
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: del_dest_5.clone()
+                    fencing: f5.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(ho_del_4_5.clone())
+                })? is .RefusedDestinationOccupied { .. }
+                assert stat_bound_file_id(del_fork_path)? == del_fid_4
+                assert read_ownership_sidecar(del_marker_path)?.ownership.generation == 4
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(active_conn, "ROLLBACK;")?
+            }
+
+            // (d) Active-use handoff refusal in WAL mode (active reader & active writer), then succeeds after close!
+            {
+                let wal_active = btm.adapter.sqlite_ffi.SqliteEngine.open(del_fork_path, .ReadWrite, 0i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move wal_active)
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_active, "PRAGMA journal_mode=WAL; BEGIN DEFERRED; SELECT count(*) FROM orders;")?
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: del_dest_5.clone()
+                    fencing: f5.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(ho_del_4_5.clone())
+                })? is .RefusedDestinationOccupied { .. }
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_active, "ROLLBACK; BEGIN IMMEDIATE; INSERT INTO orders VALUES (92, 'wal_wr', 920);")?
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: del_dest_5.clone()
+                    fencing: f5.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                    ownership_handoff: .Some(ho_del_4_5.clone())
+                })? is .RefusedDestinationOccupied { .. }
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_active, "ROLLBACK;")?
+            }
+            // Once all connections close, gen 4 -> gen 5 handoff succeeds cleanly AND cleanup_owned succeeds!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: del_dest_5.clone()
+                fencing: f5.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint)
+                ownership_handoff: .Some(ho_del_4_5)
+            })? is .Restored { .. }
+            assert read_ownership_sidecar(del_marker_path)?.ownership.generation == 5
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: del_dest_5.ownership
+                fencing: f5.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: wal_dest_4.ownership
+                fencing: f5
+            })? is .Cleaned { .. }
+        }
+    }
+}
+
+// ============================================================================
+// 22. Astra Round 2 P1.2: Full Source-Family Isolation & Missing-Main Cleanup Refusal
+// ============================================================================
+
+test "sqlite adapter: R2 P1.2 refuses explicit fork paths aliasing absent source companions or symlinked parents and refuses missing-main cleanup when companions remain" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-r2-p12-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_dir = tmp.join("src_real")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        let src_path = std.path.normalize("$src_dir/live_source.sqlite")
+        let src_dir_link = tmp.join("src_link")?
+        std.sys.Fs.symlink(src_dir, src_dir_link)?
+
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:r2_p12.db"
+        let owner = mk_owner("owner_r2_12", "run_r2_12", .Some("fk_r2_12_001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_r2_p12_01")?
+
+        // DELETE mode so <source>-wal, <source>-journal, and <source>-shm are ALL genuinely absent!
+        seed_sample_sqlite_db(src_path, false)?
+        let src_bytes_before = std.sys.Fs.read(src_path)?
+        assert !std.sys.Fs.exists("${src_path}-wal")?
+        assert !std.sys.Fs.exists("${src_path}-shm")?
+        assert !std.sys.Fs.exists("${src_path}-journal")?
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir
+            current_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let f2 = mk_fence(source_id, 2, "holder_r2_p12")
+
+        let alias_targets: Vec<(str, str)> = [
+            ("sqlite:fork:alias_wal", "${src_path}-wal"),
+            ("sqlite:fork:alias_journal", "${src_path}-journal"),
+            ("sqlite:fork:alias_shm", "${src_path}-shm"),
+            ("sqlite:fork:sym_alias_wal", "$src_dir_link/live_source.sqlite-wal"),
+            ("sqlite:fork:sym_alias_journal", "$src_dir_link/live_source.sqlite-journal"),
+            ("sqlite:fork:sym_alias_shm", "$src_dir_link/live_source.sqlite-shm"),
+            ("sqlite:fork:sym_alias_main", "$src_dir_link/live_source.sqlite"),
+        ]
+        std.sync.Shared.with_mutex(st_h) { mut st =>
+            for (fid, fpath) in alias_targets {
+                st.register_explicit_path(fid, fpath)
+            }
+        }
+
+        let db_l = std.sync.Shared.share(st_h)
+        provide { DbAdapter.Sqlite(move db_l) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:r2:p12", source_id, owner, 2)
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected capture")
+                return
+            }
+            let mat = materialize_staged_file(st_h, cp_id, artifact, "lease_r2_p12", 2)?
+
+            // (a) Every absent source-companion alias and symlinked-parent alias MUST be refused
+            //     with RefusedNotDisposable, zero files written, source family untouched!
+            for (fid, fpath) in alias_targets {
+                let res = btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: mk_dest(.SqliteClone, fid, source_id, owner, 2)
+                    fencing: f2.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                })?
+                assert res is .RefusedNotDisposable { .. }
+                assert !std.sys.Fs.exists(ownership_sidecar_path(fpath))?
+            }
+            assert !std.sys.Fs.exists("${src_path}-wal")?
+            assert !std.sys.Fs.exists("${src_path}-shm")?
+            assert !std.sys.Fs.exists("${src_path}-journal")?
+            assert std.sys.Fs.read(src_path)? == src_bytes_before
+
+            // (b) Missing-main cleanup refusal: if main DB file is absent while -wal, -shm, or
+            //     -journal remains under a valid sidecar, cleanup_owned MUST refuse (OwnershipLost)
+            //     and preserve BOTH the companion bytes AND sidecar marker verbatim!
+            let companion_cases: Vec<(str, str, str)> = [
+                ("sqlite:fork:miss_main_wal", "-wal", "PRESERVE_ORPHAN_WAL_BYTES"),
+                ("sqlite:fork:miss_main_shm", "-shm", "PRESERVE_ORPHAN_SHM_BYTES"),
+                ("sqlite:fork:miss_main_jrn", "-journal", "PRESERVE_ORPHAN_JOURNAL_BYTES"),
+            ]
+            for (fid, suffix, payload_txt) in companion_cases {
+                let fdest = mk_dest(.SqliteClone, fid, source_id, owner, 2)
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_id.clone()
+                    materialized: mat.clone()
+                    destination: fdest.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: source_id.clone()
+                    expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                })? is .Restored { .. }
+                let fpath = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, fid) }
+                let mpath = ownership_sidecar_path(fpath)
+                let cpath = "${fpath}${suffix}"
+                let cbytes = std.bytes.of_str(payload_txt)
+                let mbytes = std.sys.Fs.read(mpath)?
+                std.sys.Fs.write(cpath, cbytes)?
+                // Remove ONLY the main DB file!
+                std.sys.Fs.remove(fpath)?
+
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: fdest.ownership.clone()
+                    fencing: f2.clone()
+                })? is .OwnershipLost { .. }
+                assert std.sys.Fs.read(cpath)? == cbytes
+                assert std.sys.Fs.read(mpath)? == mbytes
+
+                // Positive control: once the remaining companion is ALSO removed (both main AND all
+                // companions absent), cleanup_owned treats it as idempotent AlreadyCleaned!
+                std.sys.Fs.remove(cpath)?
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: fdest.ownership
+                    fencing: f2.clone()
+                })? is .AlreadyCleaned { .. }
+                assert !std.sys.Fs.exists(mpath)?
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 23. Astra Round 2 P1.3: Cross-Process POSIX Lock Preservation (DELETE & WAL)
+// ============================================================================
+
+priv fn run_python_sqlite_probe(
+    script: str,
+    db_path: str,
+) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let base = std.sys.command("python3")
+    let cmd = std.sys.Command {
+        args: ["-c", script.clone(), db_path.clone()]
+        ..base
+    }
+    let out = std.sys.Process.run(cmd)?
+    out.stdout.trim()
+}
+
+test "sqlite adapter: R2 P1.3 fork-isolated watermark and fingerprint preserve live same-process SQLite POSIX locks against a separate OS process in DELETE and WAL modes" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-r2-p13-xproc-")?
+        defer close_test_temp_dir(move tmp)
+
+        // (a) DELETE (rollback-journal) mode: hold a live same-process SQLite SHARED read lock,
+        //     run a SUCCESSFUL freeze + watermark + fingerprint collection, then prove a genuinely
+        //     separate OS python3 child receives SQLITE_BUSY on BEGIN EXCLUSIVE!
+        let del_src = tmp.join("xproc_delete.sqlite")?
+        let del_stage = tmp.join("del_stage")?
+        let del_forks = tmp.join("del_forks")?
+        let del_rec = tmp.join("del_rec.json")?
+        let del_src_id = "sqlite:local:r2_p13_del.db"
+        seed_sample_sqlite_db(del_src, false)?
+
+        // Verify pure-C SHA-256 inside read_write_watermark_with_digests matches btm.core.sha256_hex_digest!
+        let del_wm_check = btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(del_src)?
+        assert del_wm_check.main_sha256 == btm.core.sha256_hex_digest(std.sys.Fs.read(del_src)?)
+        assert del_wm_check.wal_sha256 == "none"
+
+        let del_cfg = AdapterConfig {
+            source_identity: del_src_id.clone()
+            source_db_path: del_src.clone()
+            staging_root_dir: del_stage
+            forks_root_dir: del_forks
+            current_generation: 2
+        }
+        let del_q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_r2_p13_del", del_cfg, .Some(del_rec)),
+        )?)
+        defer std.sync.Shared.release_mutex(move del_q_h)
+        let del_q_l = std.sync.Shared.share(del_q_h)
+        let f_del = mk_fence(del_src_id, 2, "holder_r2_p13")
+
+        let py_excl_probe = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0.0, isolation_level=None)\ntry:\n    c.execute('BEGIN EXCLUSIVE;')\n    c.execute('ROLLBACK;')\n    print('EXCLUSIVE_OK')\nexcept sqlite3.OperationalError as e:\n    print('BUSY:' + str(e))\nfinally:\n    c.close()\n"
+
+        provide { QuiescenceParticipant.Sqlite(move del_q_l) } {
+            let reader = btm.adapter.sqlite_ffi.SqliteEngine.open(del_src, .ReadWrite, 0i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move reader)
+            // Acquire live POSIX SHARED lock in this parent process!
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(reader, "BEGIN DEFERRED;")?
+            let pre_rows = btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(reader, "orders")?
+            assert pre_rows.len() == 3
+
+            // Freeze SUCCEEDS while SHARED reader lock is held (BEGIN IMMEDIATE acquires RESERVED,
+            // which coexists with SHARED, then ROLLBACK releases RESERVED while watermark+fingerprint
+            // run strictly inside a fork()ed child!).
+            let intent = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_r2_p13_del"
+                barrier_id: "bar_r2_p13_del"
+                participant_id: "part_r2_p13_del"
+                participant_kind: .Database
+                target_identity: del_src_id.clone()
+                fencing_generation: 2
+                holder_id: "holder_r2_p13"
+                created_at_ms: 1735250000000
+                intent_digest: ""
+            }.with_computed_digest()
+            let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_r2_p13_del"
+                participant_id: "part_r2_p13_del"
+                fencing: f_del.clone()
+                persisted_intent: intent
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected DELETE-mode freeze to succeed alongside active SHARED reader")
+                return
+            }
+            // Also explicitly invoke compute_source_file_fingerprint while reader stays open!
+            let fp_during = compute_source_file_fingerprint(del_src)?
+            assert fp_during.starts_with("sha256:")
+
+            // Separate OS process MUST get SQLITE_BUSY on BEGIN EXCLUSIVE — proving parent SHARED lock survived!
+            let child_while_locked = run_python_sqlite_probe(py_excl_probe, del_src)?
+            assert child_while_locked.starts_with("BUSY:")
+
+            // Positive control: release parent SHARED lock -> separate OS process BEGIN EXCLUSIVE now succeeds!
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(reader, "ROLLBACK;")?
+            let child_after_unlock = run_python_sqlite_probe(py_excl_probe, del_src)?
+            assert child_after_unlock == "EXCLUSIVE_OK"
+
+            assert btm.core.QuiescenceParticipant.resume(tok, f_del)? is .Resumed { .. }
+        }
+
+        // (b) WAL mode: live same-process read transaction holds WAL read-mark at snapshot v1 while
+        //     new WAL frames (v2) are committed; freeze + watermark + fingerprint MUST preserve
+        //     reader's WAL read-mark against a separate OS process's PRAGMA wal_checkpoint(TRUNCATE)!
+        let wal_src = tmp.join("xproc_wal.sqlite")?
+        let wal_stage = tmp.join("wal_stage")?
+        let wal_forks = tmp.join("wal_forks")?
+        let wal_rec = tmp.join("wal_rec.json")?
+        let wal_src_id = "sqlite:local:r2_p13_wal.db"
+        seed_sample_sqlite_db(wal_src, true)?
+
+        let wal_cfg = AdapterConfig {
+            source_identity: wal_src_id.clone()
+            source_db_path: wal_src.clone()
+            staging_root_dir: wal_stage
+            forks_root_dir: wal_forks
+            current_generation: 2
+        }
+        let wal_q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_r2_p13_wal", wal_cfg, .Some(wal_rec)),
+        )?)
+        defer std.sync.Shared.release_mutex(move wal_q_h)
+        let wal_q_l = std.sync.Shared.share(wal_q_h)
+        let f_wal = mk_fence(wal_src_id, 2, "holder_r2_p13_wal")
+
+        let py_wal_ckpt = "import sqlite3, sys\nc = sqlite3.connect(sys.argv[1], timeout=0.0, isolation_level=None)\ntry:\n    row = c.execute('PRAGMA wal_checkpoint(TRUNCATE);').fetchone()\n    print(f'{row[0]},{row[1]},{row[2]}')\nfinally:\n    c.close()\n"
+
+        provide { QuiescenceParticipant.Sqlite(move wal_q_l) } {
+            let wal_writer = btm.adapter.sqlite_ffi.SqliteEngine.open(wal_src, .ReadWrite, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move wal_writer)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_writer, "PRAGMA wal_autocheckpoint=0; INSERT INTO orders VALUES (50, 'before_reader', 500);")?
+
+            let wal_reader = btm.adapter.sqlite_ffi.SqliteEngine.open(wal_src, .ReadOnly, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move wal_reader)
+            // Pin WAL read-mark at 4 rows!
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_reader, "BEGIN DEFERRED;")?
+            assert btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(wal_reader, "orders")?.len() == 4
+
+            // Commit a newer WAL frame (5th row) on wal_writer while wal_reader holds its read-mark!
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_writer, "INSERT INTO orders VALUES (51, 'after_reader', 510);")?
+
+            // Verify pure-C WAL SHA-256 matches btm.core.sha256_hex_digest byte-for-byte!
+            let wal_wm_check = btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(wal_src)?
+            assert wal_wm_check.watermark.has_wal
+            assert wal_wm_check.wal_sha256 == btm.core.sha256_hex_digest(std.sys.Fs.read("${wal_src}-wal")?)
+
+            // Run successful freeze + watermark + fingerprint while wal_reader is STILL open!
+            let wal_intent = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_r2_p13_wal"
+                barrier_id: "bar_r2_p13_wal"
+                participant_id: "part_r2_p13_wal"
+                participant_kind: .Database
+                target_identity: wal_src_id.clone()
+                fencing_generation: 2
+                holder_id: "holder_r2_p13_wal"
+                created_at_ms: 1735250001000
+                intent_digest: ""
+            }.with_computed_digest()
+            let .Frozen { recovery_token: wtok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_r2_p13_wal"
+                participant_id: "part_r2_p13_wal"
+                fencing: f_wal.clone()
+                persisted_intent: wal_intent
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected WAL-mode freeze to succeed alongside active WAL reader")
+                return
+            }
+            let _ = compute_source_file_fingerprint(wal_src)?
+
+            // Separate OS process PRAGMA wal_checkpoint(TRUNCATE) MUST see busy == 1 because
+            // wal_reader's WAL read-mark survived freeze + watermark + fingerprint intact!
+            let ckpt_blocked = run_python_sqlite_probe(py_wal_ckpt, wal_src)?
+            assert ckpt_blocked.starts_with("1,")
+            // Reader MUST still observe its exact 4-row snapshot!
+            assert btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(wal_reader, "orders")?.len() == 4
+
+            // Positive control: end read transaction -> separate OS process TRUNCATE checkpoint succeeds (busy == 0)!
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_reader, "ROLLBACK;")?
+            let ckpt_clear = run_python_sqlite_probe(py_wal_ckpt, wal_src)?
+            assert ckpt_clear.starts_with("0,")
+
+            assert btm.core.QuiescenceParticipant.resume(wtok, f_wal)? is .Resumed { .. }
+        }
+    }
+}
+
+// ============================================================================
+// 24. Codex Thread 1 (PRRT_kwDOWiZrVM7JKOMP): Uncheckpointed WAL Zero-Mutation
+//     Across probe_active_writer / describe / check_quiesce_readiness / freeze
+//     + Unrecovered -wal-without--shm & Hot -journal Refusal
+// ============================================================================
+
+test "sqlite adapter: Codex Thread 1 uncheckpointed WAL with zero connections stays uncheckpointed across probe/describe/freeze and unrecovered -wal-without--shm or hot -journal refuses without mutation" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-codex-t1-")?
+        defer close_test_temp_dir(move tmp)
+
+        let live_path = tmp.join("live_writer.sqlite")?
+        let unckpt_path = tmp.join("unckpt_zero_conns.sqlite")?
+        let no_shm_path = tmp.join("unrecovered_no_shm.sqlite")?
+        let hot_jrn_path = tmp.join("unrecovered_hot_jrn.sqlite")?
+
+        {
+            let w = btm.adapter.sqlite_ffi.SqliteEngine.open(live_path, .ReadWriteCreate, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move w)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(w, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(w, "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);")?
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(w, "INSERT INTO orders VALUES (1, 'wal_unckpt_1', 111), (2, 'wal_unckpt_2', 222);")?
+            let mb = std.sys.Fs.read(live_path)?
+            let wb = std.sys.Fs.read("${live_path}-wal")?
+            let sb = std.sys.Fs.read("${live_path}-shm")?
+            // Copy A: uncheckpointed WAL WITH -shm and ZERO open connections.
+            std.sys.Fs.write(unckpt_path, mb)?
+            std.sys.Fs.write("${unckpt_path}-wal", wb)?
+            std.sys.Fs.write("${unckpt_path}-shm", sb)?
+            // Copy B: unrecovered non-empty -wal WITHOUT -shm.
+            std.sys.Fs.write(no_shm_path, mb)?
+            std.sys.Fs.write("${no_shm_path}-wal", wb)?
+        }
+
+        // (a) Uncheckpointed WAL DB with zero open connections: probe_active_writer, describe,
+        //     check_quiesce_readiness, and freeze MUST leave main DB size + SHA-256 and -wal
+        //     size + SHA-256 100% byte-for-byte unchanged and keep -shm intact!
+        let main_bytes_0 = std.sys.Fs.read(unckpt_path)?
+        let main_sha_0 = btm.core.sha256_hex_digest(main_bytes_0)
+        let wal_bytes_0 = std.sys.Fs.read("${unckpt_path}-wal")?
+        let wal_sha_0 = btm.core.sha256_hex_digest(wal_bytes_0)
+        assert !wal_bytes_0.is_empty()
+        assert std.sys.Fs.exists("${unckpt_path}-shm")?
+
+        let src_id = "sqlite:local:codex_t1.db"
+        let cfg = AdapterConfig {
+            source_identity: src_id.clone()
+            source_db_path: unckpt_path.clone()
+            staging_root_dir: tmp.join("t1_stage")?
+            forks_root_dir: tmp.join("t1_forks")?
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_codex_t1", cfg, .Some(tmp.join("t1_rec.json")?)),
+        )?)
+        defer std.sync.Shared.release_mutex(move q_h)
+        let f2 = mk_fence(src_id, 2, "holder_t1")
+        let owner = mk_owner("owner_t1", "run_t1_01", .Some("fk_t1_000001"))
+
+        let db_l = std.sync.Shared.share(st_h)
+        let q_l = std.sync.Shared.share(q_h)
+        provide {
+            DbAdapter.Sqlite(move db_l),
+            QuiescenceParticipant.Sqlite(move q_l),
+        } {
+            assert btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(unckpt_path, 0i32) == .Idle
+            let shm_after_probe = std.sys.Fs.read("${unckpt_path}-shm")?
+            assert std.sys.Fs.read(unckpt_path)?.len() == main_bytes_0.len()
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(unckpt_path)?) == main_sha_0
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read("${unckpt_path}-wal")?) == wal_sha_0
+
+            let desc = btm.core.DbAdapter.describe(src_id)?
+            assert desc.active_connection_count == 0
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(unckpt_path)?) == main_sha_0
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read("${unckpt_path}-wal")?) == wal_sha_0
+            assert std.sys.Fs.read("${unckpt_path}-shm")? == shm_after_probe
+
+            assert btm.core.DbAdapter.check_quiesce_readiness(src_id, f2)? is .ReadyToFreeze
+            let intent = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_codex_t1"
+                barrier_id: "bar_codex_t1"
+                participant_id: "part_codex_t1"
+                participant_kind: .Database
+                target_identity: src_id.clone()
+                fencing_generation: 2
+                holder_id: "holder_t1"
+                created_at_ms: 1735251000000
+                intent_digest: ""
+            }.with_computed_digest()
+            let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_codex_t1"
+                participant_id: "part_codex_t1"
+                fencing: f2.clone()
+                persisted_intent: intent
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected freeze on uncheckpointed WAL DB")
+                return
+            }
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(unckpt_path)?) == main_sha_0
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read("${unckpt_path}-wal")?) == wal_sha_0
+            assert std.sys.Fs.read("${unckpt_path}-shm")? == shm_after_probe
+
+            // Full quiesced capture succeeds and preserves uncheckpointed source untouched!
+            let plan = btm.core.QuiescencePlan.build(
+                "bar_codex_t1",
+                [btm.core.BarrierParticipantDescriptor {
+                    participant_id: "part_codex_t1"
+                    kind: .Database
+                    target_identity: src_id.clone()
+                }],
+            )?
+            let proof = plan.verify_complete_acquisition([tok.clone()])?
+            let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_codex_t1_01")?
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id
+                source_identity: src_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:t1:cap", src_id, owner, 2)
+                fencing: f2.clone()
+                require_quiesced: true
+                quiescence_proof: .Some(proof)
+            })? is .Captured { .. }
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(unckpt_path)?) == main_sha_0
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read("${unckpt_path}-wal")?) == wal_sha_0
+            assert btm.core.QuiescenceParticipant.resume(tok, f2)? is .Resumed { .. }
+        }
+
+        // (b) Unrecovered non-empty -wal WITHOUT -shm: probe, check_quiesce_readiness, freeze,
+        //     and capture MUST refuse without creating -shm or mutating main/-wal!
+        let ns_id = "sqlite:local:codex_t1_noshm.db"
+        let ns_cfg = AdapterConfig {
+            source_identity: ns_id.clone()
+            source_db_path: no_shm_path.clone()
+            staging_root_dir: tmp.join("ns_stage")?
+            forks_root_dir: tmp.join("ns_forks")?
+            current_generation: 2
+        }
+        let ns_st = std.sync.Shared.new_mutex(AdapterState.new(ns_cfg)?)
+        defer std.sync.Shared.release_mutex(move ns_st)
+        let ns_q = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_t1_noshm", ns_cfg, .None),
+        )?)
+        defer std.sync.Shared.release_mutex(move ns_q)
+        let ns_f2 = mk_fence(ns_id, 2, "holder_ns")
+        let ns_owner = mk_owner("owner_ns", "run_ns_01", .None)
+        let ns_db_l = std.sync.Shared.share(ns_st)
+        let ns_q_l = std.sync.Shared.share(ns_q)
+        provide {
+            DbAdapter.Sqlite(move ns_db_l),
+            QuiescenceParticipant.Sqlite(move ns_q_l),
+        } {
+            assert btm.core.DbAdapter.check_quiesce_readiness(ns_id, ns_f2)? is .RefusedActiveWriters { .. }
+            let ns_intent = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_t1_ns"
+                barrier_id: "bar_t1_ns"
+                participant_id: "part_t1_noshm"
+                participant_kind: .Database
+                target_identity: ns_id.clone()
+                fencing_generation: 2
+                holder_id: "holder_ns"
+                created_at_ms: 1735251001000
+                intent_digest: ""
+            }.with_computed_digest()
+            assert btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_t1_ns"
+                participant_id: "part_t1_noshm"
+                fencing: ns_f2.clone()
+                persisted_intent: ns_intent
+                timeout_ms: 2000
+            })? is .RefusedActiveWork { .. }
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: bdev.contract.CheckpointId.from_str("cp_sq_t1_ns_01")?
+                source_identity: ns_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:t1:ns", ns_id, ns_owner, 2)
+                fencing: ns_f2
+                require_quiesced: false
+            })? is .RefusedActiveWriters { .. }
+            assert !std.sys.Fs.exists("${no_shm_path}-shm")?
+            assert std.sys.Fs.read(no_shm_path)? == main_bytes_0
+            assert std.sys.Fs.read("${no_shm_path}-wal")? == wal_bytes_0
+        }
+
+        // (c) Unrecovered hot rollback -journal: check_quiesce_readiness, freeze, and capture
+        //     MUST refuse without recovering or mutating main/-journal!
+        seed_sample_sqlite_db(hot_jrn_path, false)?
+        let hot_main_0 = std.sys.Fs.read(hot_jrn_path)?
+        let hot_jrn_bytes: Vec<u8> = [0xd9u8, 0xd5u8, 0x05u8, 0xf9u8, 0x20u8, 0xa1u8, 0x63u8, 0xd7u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        std.sys.Fs.write("${hot_jrn_path}-journal", hot_jrn_bytes)?
+
+        let hj_id = "sqlite:local:codex_t1_hotjrn.db"
+        let hj_cfg = AdapterConfig {
+            source_identity: hj_id.clone()
+            source_db_path: hot_jrn_path.clone()
+            staging_root_dir: tmp.join("hj_stage")?
+            forks_root_dir: tmp.join("hj_forks")?
+            current_generation: 2
+        }
+        let hj_st = std.sync.Shared.new_mutex(AdapterState.new(hj_cfg)?)
+        defer std.sync.Shared.release_mutex(move hj_st)
+        let hj_q = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_t1_hj", hj_cfg, .None),
+        )?)
+        defer std.sync.Shared.release_mutex(move hj_q)
+        let hj_f2 = mk_fence(hj_id, 2, "holder_hj")
+        let hj_owner = mk_owner("owner_hj", "run_hj_01", .None)
+        let hj_db_l = std.sync.Shared.share(hj_st)
+        let hj_q_l = std.sync.Shared.share(hj_q)
+        provide {
+            DbAdapter.Sqlite(move hj_db_l),
+            QuiescenceParticipant.Sqlite(move hj_q_l),
+        } {
+            assert btm.core.DbAdapter.check_quiesce_readiness(hj_id, hj_f2)? is .RefusedActiveWriters { .. }
+            let hj_intent = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_t1_hj"
+                barrier_id: "bar_t1_hj"
+                participant_id: "part_t1_hj"
+                participant_kind: .Database
+                target_identity: hj_id.clone()
+                fencing_generation: 2
+                holder_id: "holder_hj"
+                created_at_ms: 1735251002000
+                intent_digest: ""
+            }.with_computed_digest()
+            assert btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_t1_hj"
+                participant_id: "part_t1_hj"
+                fencing: hj_f2.clone()
+                persisted_intent: hj_intent
+                timeout_ms: 2000
+            })? is .RefusedActiveWork { .. }
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: bdev.contract.CheckpointId.from_str("cp_sq_t1_hj_01")?
+                source_identity: hj_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:t1:hj", hj_id, hj_owner, 2)
+                fencing: hj_f2
+                require_quiesced: false
+            })? is .RefusedActiveWriters { .. }
+            assert std.sys.Fs.read(hot_jrn_path)? == hot_main_0
+            assert std.sys.Fs.read("${hot_jrn_path}-journal")? == hot_jrn_bytes
+        }
+    }
+}

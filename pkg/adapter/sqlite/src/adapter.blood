@@ -11,6 +11,88 @@ priv struct DiffTarget {
     path: str
 }
 
+/// Tracks all moved prior-fork artifacts during a higher-generation `OwnershipHandoff` so any
+/// failure during companion relocation, promotion, marker update, or final `PRAGMA integrity_check`
+/// restores the prior fork DB (preserving its exact `(dev, ino)`), all prior companions
+/// (`-wal`/`-shm`/`-journal`), and exact prior `<dest>.btm-owner.json` bytes atomically.
+priv struct HandoffRollbackCtx {
+    dest_path: str
+    marker_path: str
+    parent_dir: str
+    tmp_path: str
+    rbk_dir: str
+    rbk_main: str
+    rbk_marker: str
+    prior_marker_bytes: Vec<u8>
+    moved_main: bool
+    moved_wal: bool
+    moved_shm: bool
+    moved_journal: bool
+    promoted_new: bool
+}
+
+priv fn cleanup_handoff_rollback_dir(ctx: HandoffRollbackCtx) needs { std.sys.Fs } {
+    let _ = try_remove_temp_file(ctx.rbk_main)
+    let _ = try_remove_temp_file("${ctx.rbk_main}-wal")
+    let _ = try_remove_temp_file("${ctx.rbk_main}-shm")
+    let _ = try_remove_temp_file("${ctx.rbk_main}-journal")
+    let _ = try_remove_temp_file(ctx.rbk_marker)
+    let _ = try_remove_empty_dir(ctx.rbk_dir)
+}
+
+priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> bool needs { std.sys.Fs } {
+    let restored_ok = true
+    // 1. Remove any partially promoted replacement DB and freshly created companions.
+    if ctx.promoted_new {
+        if !try_remove_temp_file(ctx.dest_path) {
+            restored_ok = false
+        }
+        let _ = try_remove_temp_file("${ctx.dest_path}-wal")
+        let _ = try_remove_temp_file("${ctx.dest_path}-shm")
+        let _ = try_remove_temp_file("${ctx.dest_path}-journal")
+    }
+    // 2. Restore prior fork DB + companions back to dest_path* (rename preserves exact dev/ino!).
+    if ctx.moved_main && path_present_or_dangling(ctx.rbk_main) {
+        if (try std.sys.Fs.rename(ctx.rbk_main, ctx.dest_path)) is .Err(_) {
+            restored_ok = false
+        }
+    }
+    if ctx.moved_wal && path_present_or_dangling("${ctx.rbk_main}-wal") {
+        if (try std.sys.Fs.rename("${ctx.rbk_main}-wal", "${ctx.dest_path}-wal")) is .Err(_) {
+            restored_ok = false
+        }
+    }
+    if ctx.moved_shm && path_present_or_dangling("${ctx.rbk_main}-shm") {
+        if (try std.sys.Fs.rename("${ctx.rbk_main}-shm", "${ctx.dest_path}-shm")) is .Err(_) {
+            restored_ok = false
+        }
+    }
+    if ctx.moved_journal && path_present_or_dangling("${ctx.rbk_main}-journal") {
+        if (try std.sys.Fs.rename("${ctx.rbk_main}-journal", "${ctx.dest_path}-journal")) is .Err(_) {
+            restored_ok = false
+        }
+    }
+    // 3. Restore exact prior ownership sidecar bytes ONLY if marker_path was already modified
+    //    (so a failure during marker write itself leaves the untouched prior marker intact).
+    let marker_already_intact = match try std.sys.Fs.read(ctx.marker_path) {
+        .Ok(cur_bytes) => cur_bytes == ctx.prior_marker_bytes
+        .Err(_) => false
+    }
+    if !marker_already_intact {
+        if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(_) {
+            restored_ok = false
+        }
+    }
+    let _ = sync_dir_best_effort(ctx.parent_dir)
+    // 4. Always clean up replacement temp file; delete rollback dir ONLY if restore succeeded so
+    //    we never discard the last backup copy on a double fault.
+    let _ = try_remove_temp_file(ctx.tmp_path)
+    if restored_ok {
+        cleanup_handoff_rollback_dir(ctx)
+    }
+    restored_ok
+}
+
 priv fn map_ffi_error(op: str, err: btm.adapter.sqlite_ffi.SqliteError) -> btm.core.AdapterError {
     match err {
         .NotFound { detail, .. } => btm.core.AdapterError.NotFound { resource: detail.clone() }
@@ -697,10 +779,10 @@ pub layer DbAdapter.Sqlite(
             let stage_marker_path = ownership_sidecar_path(staging_dir)
             if has_untrusted_symlink_component(staging_dir)
                 || has_untrusted_symlink_component(stage_marker_path)
-                || paths_alias_on_disk(staging_dir, st.source_db_path)
+                || path_family_aliases_source_family(staging_dir, st.source_db_path)
             {
                 fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "staging destination path '$staging_dir' is a symlink or aliases source SQLite database"
+                    reason: "staging destination path '$staging_dir' is a symlink or aliases live source SQLite database family"
                 }
             }
             if path_exists_safe(stage_marker_path) {
@@ -722,11 +804,11 @@ pub layer DbAdapter.Sqlite(
             let backup_path = std.path.normalize("${staging_dir}/$rel")
             if has_untrusted_symlink_component(backup_dir)
                 || has_untrusted_symlink_component(backup_path)
-                || paths_alias_on_disk(backup_dir, st.source_db_path)
-                || paths_alias_on_disk(backup_path, st.source_db_path)
+                || path_family_aliases_source_family(backup_dir, st.source_db_path)
+                || path_family_aliases_source_family(backup_path, st.source_db_path)
             {
                 fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "staging backup path '$backup_path' traverses a symlink or aliases source SQLite database"
+                    reason: "staging backup path '$backup_path' traverses a symlink or aliases live source SQLite database family"
                 }
             }
             if check_staging_dir_unowned_contents(staging_id, staging_dir, backup_path) is .Some(refusal) {
@@ -758,14 +840,16 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Verify source file is non-empty, carries SQLite 3 magic, and read pre-backup watermark + content digest.
-            let wm_before = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path) {
+            // Verify source file is non-empty, carries SQLite 3 magic, and read pre-backup
+            // watermark + full main/WAL content digest in ONE fork()-isolated child call!
+            let wm_before_full = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(st.source_db_path) {
                 .Ok(w) => w
                 .Err(.NotFound { detail, .. }) => fail btm.core.AdapterError.NotFound { resource: detail }
                 .Err(.Corrupt { detail, .. }) => return btm.core.CaptureOutcome.CorruptSource { reason: detail }
                 .Err(err) => fail map_ffi_error("capture.read_watermark_before", err)
             }
-            let digest_before = compute_source_file_fingerprint(st.source_db_path)?
+            let wm_before = wm_before_full.watermark.clone()
+            let digest_before = format_source_content_digest(wm_before_full)
 
             // Verify source DB watermark & content digest did NOT advance between quiescence freeze and capture.
             if verify_freeze_to_capture_watermark(st, req, wm_before, digest_before)? is .Some(refusal) {
@@ -894,8 +978,9 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Detect any writer that committed during sqlite3_backup_step (with zero open SQLite handles!).
-            let wm_after = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path) {
+            // Detect any writer that committed during sqlite3_backup_step in ONE fork()-isolated
+            // child call (with zero open SQLite handles AND zero in-process raw file reads!).
+            let wm_after_full = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(st.source_db_path) {
                 .Ok(w) => w
                 .Err(.NotFound { detail, .. }) => {
                     cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
@@ -910,13 +995,8 @@ pub layer DbAdapter.Sqlite(
                     fail map_ffi_error("capture.read_watermark_after", err)
                 }
             }
-            let digest_after = match try compute_source_file_fingerprint(st.source_db_path) {
-                .Ok(d) => d
-                .Err(err) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
-                    fail err.clone()
-                }
-            }
+            let wm_after = wm_after_full.watermark.clone()
+            let digest_after = format_source_content_digest(wm_after_full)
             if wm_after != wm_before || digest_after != digest_before {
                 cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
@@ -1166,11 +1246,11 @@ pub layer DbAdapter.Sqlite(
                 || is_symlink_path("${dest_path}-wal")
                 || is_symlink_path("${dest_path}-shm")
                 || is_symlink_path("${dest_path}-journal")
-                || paths_alias_on_disk(dest_path, st.source_db_path)
+                || path_family_aliases_source_family(dest_path, st.source_db_path)
             {
                 return btm.core.RestoreOutcome.RefusedNotDisposable {
                     destination_identity: dest_id.clone()
-                    reason: "disposable restore path '$dest_path' traverses a symbolic link or aliases live source SQLite database"
+                    reason: "disposable restore path '$dest_path' traverses a symbolic link or aliases live source SQLite database family"
                 }
             }
 
@@ -1357,9 +1437,9 @@ pub layer DbAdapter.Sqlite(
 
             let marker_path = ownership_sidecar_path(dest_path)
             let final_schema_fp = if req.ownership_handoff is .Some(_) {
-                // Verified higher-generation handoff: re-verify live marker + (dev, ino) BEFORE
-                // touching the existing owned fork, replace atomically via rename FIRST, and ONLY
-                // AFTER rename succeeds clear prior owned WAL/SHM/journal sidecars!
+                // Non-destructive, recoverable higher-generation handoff:
+                // 1. Re-verify live marker + (dev, ino), read exact prior marker bytes, stat new_fid,
+                //    and refuse if the existing fork is actively in use (reader, writer, or WAL conn).
                 match try check_live_destination_occupancy(dest_id, dest_path, req.ownership_handoff) {
                     .Ok(.Some(refusal)) => {
                         let _ = try_remove_temp_file(tmp_path)
@@ -1371,6 +1451,26 @@ pub layer DbAdapter.Sqlite(
                         fail err.clone()
                     }
                 }
+                let prior_sidecar = match try read_ownership_sidecar(marker_path) {
+                    .Ok(sc) => sc
+                    .Err(_) => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                            destination_identity: dest_id.clone()
+                            reason: "live ownership sidecar marker became unreadable before handoff; preserving prior fork"
+                        }
+                    }
+                }
+                let prior_marker_bytes = match try std.sys.Fs.read(marker_path) {
+                    .Ok(b) => b
+                    .Err(err) => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.read_prior_marker"
+                            reason: "failed reading prior ownership marker bytes for rollback protection: $err"
+                        }
+                    }
+                }
                 let new_fid = match try stat_bound_file_id(tmp_path) {
                     .Ok(fid) => fid
                     .Err(err) => {
@@ -1378,26 +1478,154 @@ pub layer DbAdapter.Sqlite(
                         fail err.clone()
                     }
                 }
-                try {
-                    std.sys.Fs.rename(tmp_path, dest_path)?
-                } catch {
-                    err => {
+                match btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(dest_path, 0i32) {
+                    .Idle => ()
+                    .ActiveWriter { detail, .. } => {
                         let _ = try_remove_temp_file(tmp_path)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.commit_file"
-                            reason: "failed to promote disposable SQLite fork '$dest_path': $err"
+                        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            destination_identity: dest_id.clone()
+                            current_owner_id: prior_sidecar.ownership.owner.owner_id.clone()
+                            reason: "existing disposable SQLite fork '$dest_id' is actively in use (open reader, writer, or WAL connection); refusing higher-generation handoff: $detail"
+                        }
+                    }
+                    .Corrupt { detail, .. } | .NotFound { detail, .. } | .Error { detail, .. } => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                            destination_identity: dest_id.clone()
+                            reason: "existing disposable SQLite fork '$dest_id' failed pre-handoff exclusive-access check; preserving prior fork: $detail"
                         }
                     }
                 }
-                try {
-                    remove_sqlite_wal_sidecars(dest_path)?
-                } catch {
-                    err => fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.clear_handoff_sidecars"
-                        reason: "failed to remove prior clone WAL/SHM sidecars for '$dest_path': $err"
+
+                // 2. Create an exclusive sibling rollback backup directory and move prior dest_path
+                //    + any existing (-wal/-shm/-journal) companions into it, preserving exact prior
+                //    marker bytes and syncing parent_dir.
+                let rbk_seq = st.next_tmp_seq
+                st.next_tmp_seq = rbk_seq + 1
+                let rbk_dir = match try allocate_exclusive_rollback_dir(
+                    parent_dir,
+                    "btm-rbk",
+                    rbk_seq,
+                    st.source_db_path,
+                ) {
+                    .Ok(d) => d
+                    .Err(err) => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        fail err.clone()
                     }
                 }
-                write_ownership_sidecar_atomic(
+                let rbk_main = std.path.normalize("${rbk_dir}/main.sqlite")
+                let rbk_marker = std.path.normalize("${rbk_dir}/owner.json")
+                let rbk_ctx = HandoffRollbackCtx {
+                    dest_path: dest_path.clone()
+                    marker_path: marker_path.clone()
+                    parent_dir: parent_dir.clone()
+                    tmp_path: tmp_path.clone()
+                    rbk_dir: rbk_dir.clone()
+                    rbk_main: rbk_main.clone()
+                    rbk_marker: rbk_marker.clone()
+                    prior_marker_bytes: prior_marker_bytes.clone()
+                    moved_main: false
+                    moved_wal: false
+                    moved_shm: false
+                    moved_journal: false
+                    promoted_new: false
+                }
+                match try create_exclusive_file_bytes(rbk_marker, prior_marker_bytes) {
+                    .Ok(.Committed) => ()
+                    .Ok(.AlreadyExists) => {
+                        rollback_handoff(rbk_ctx)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.backup_prior_marker"
+                            reason: "unexpected file collision inside fresh handoff rollback directory '$rbk_dir'"
+                        }
+                    }
+                    .Err(err) => {
+                        rollback_handoff(rbk_ctx)
+                        fail err.clone()
+                    }
+                }
+                match try std.sys.Fs.rename(dest_path, rbk_main) {
+                    .Ok(_) => rbk_ctx.moved_main = true
+                    .Err(io_err) => {
+                        rollback_handoff(rbk_ctx)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.backup_prior_main"
+                            reason: "failed moving prior fork '$dest_path' into rollback backup dir: $io_err"
+                        }
+                    }
+                }
+                if path_present_or_dangling("${dest_path}-wal") {
+                    match try std.sys.Fs.rename("${dest_path}-wal", "${rbk_main}-wal") {
+                        .Ok(_) => rbk_ctx.moved_wal = true
+                        .Err(io_err) => {
+                            rollback_handoff(rbk_ctx)
+                            fail btm.core.AdapterError.TransientFailure {
+                                operation: "restore.backup_prior_wal"
+                                reason: "failed moving prior -wal companion for '$dest_path': $io_err"
+                            }
+                        }
+                    }
+                }
+                if path_present_or_dangling("${dest_path}-shm") {
+                    match try std.sys.Fs.rename("${dest_path}-shm", "${rbk_main}-shm") {
+                        .Ok(_) => rbk_ctx.moved_shm = true
+                        .Err(io_err) => {
+                            rollback_handoff(rbk_ctx)
+                            fail btm.core.AdapterError.TransientFailure {
+                                operation: "restore.backup_prior_shm"
+                                reason: "failed moving prior -shm companion for '$dest_path': $io_err"
+                            }
+                        }
+                    }
+                }
+                if path_present_or_dangling("${dest_path}-journal") {
+                    match try std.sys.Fs.rename("${dest_path}-journal", "${rbk_main}-journal") {
+                        .Ok(_) => rbk_ctx.moved_journal = true
+                        .Err(io_err) => {
+                            rollback_handoff(rbk_ctx)
+                            fail btm.core.AdapterError.TransientFailure {
+                                operation: "restore.backup_prior_journal"
+                                reason: "failed moving prior -journal companion for '$dest_path': $io_err"
+                            }
+                        }
+                    }
+                }
+                if (try sync_dir(rbk_dir)) is .Err(io_err) {
+                    rollback_handoff(rbk_ctx)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.sync_rollback_dir"
+                        reason: "failed syncing handoff rollback backup directory '$rbk_dir': $io_err"
+                    }
+                }
+                if (try sync_dir(parent_dir)) is .Err(io_err) {
+                    rollback_handoff(rbk_ctx)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.sync_parent_pre_promote"
+                        reason: "failed syncing parent directory '$parent_dir' before handoff promotion: $io_err"
+                    }
+                }
+
+                // 3. Promote tmp_path -> dest_path, write new ownership marker atomically, and run
+                //    final read-only integrity check; roll back prior fork + companions + marker on ANY failure!
+                match try std.sys.Fs.rename(tmp_path, dest_path) {
+                    .Ok(_) => rbk_ctx.promoted_new = true
+                    .Err(io_err) => {
+                        rollback_handoff(rbk_ctx)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.commit_file"
+                            reason: "failed to promote disposable SQLite fork '$dest_path': $io_err"
+                        }
+                    }
+                }
+                if (try sync_dir(parent_dir)) is .Err(io_err) {
+                    rollback_handoff(rbk_ctx)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.sync_parent_post_promote"
+                        reason: "failed syncing parent directory '$parent_dir' after handoff promotion: $io_err"
+                    }
+                }
+                if (try write_ownership_sidecar_atomic(
                     marker_path,
                     OwnershipSidecar {
                         version: OWNERSHIP_SIDECAR_VERSION
@@ -1408,14 +1636,29 @@ pub layer DbAdapter.Sqlite(
                         file_id: .Some(new_fid)
                         owned_staging_files: []
                     },
-                )?
+                )) is .Err(err) {
+                    rollback_handoff(rbk_ctx)
+                    fail err.clone()
+                }
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
+                    rollback_handoff(rbk_ctx)
                     return btm.core.RestoreOutcome.IntegrityFailed {
                         artifact_id: art.artifact_id.clone()
-                        reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check"
+                        reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check; rolled back prior fork intact"
                     }
                 }
+                if f_schema != art_schema {
+                    rollback_handoff(rbk_ctx)
+                    return btm.core.RestoreOutcome.IntegrityFailed {
+                        artifact_id: art.artifact_id.clone()
+                        reason: "promoted disposable SQLite fork schema diverged on final check; rolled back prior fork intact"
+                    }
+                }
+
+                // 4. Final integrity check passed: delete rollback backup directory & sync parent.
+                cleanup_handoff_rollback_dir(rbk_ctx)
+                let _ = sync_dir_best_effort(parent_dir)
                 f_schema
             } else {
                 // First-time restore: refuse orphaned companions, claim <dest>.btm-owner.json
@@ -1583,13 +1826,13 @@ pub layer DbAdapter.Sqlite(
                     reason: "disposable SQLite fork '${sentinel.fork_identity}' not found"
                 }
             }
-            if paths_alias_on_disk(st.source_db_path, fork_path) {
+            if path_family_aliases_source_family(fork_path, st.source_db_path) {
                 return btm.core.SentinelVerification {
                     sentinel_key: sentinel.sentinel_key.clone()
                     verified: false
                     observed_fork_identity: sentinel.fork_identity.clone()
                     source_untouched: false
-                    reason: "fork database path aliases source SQLite database"
+                    reason: "fork database path aliases live source SQLite database family"
                 }
             }
 
@@ -1666,27 +1909,31 @@ pub layer DbAdapter.Sqlite(
             }
 
             let marker_path = ownership_sidecar_path(target_path)
-            // Never permit deleting the live source SQLite database or following symlinks.
+            // Never permit deleting the live source SQLite database family or following symlinks.
             if rid == st.source_identity
                 || has_untrusted_symlink_component(target_path)
                 || has_untrusted_symlink_component(marker_path)
-                || paths_alias_on_disk(target_path, st.source_db_path)
+                || path_family_aliases_source_family(target_path, st.source_db_path)
             {
                 return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                     resource_identity: rid.clone()
-                    reason: "refusing to delete live source SQLite database or symbolic link"
+                    reason: "refusing to delete live source SQLite database family or symbolic link"
                 }
             }
 
             let marker_exists = path_exists_safe(marker_path)
             let target_exists = path_exists_safe(target_path)
+            let any_companion_present = !is_staging
+                && (path_present_or_dangling("${target_path}-wal")
+                    || path_present_or_dangling("${target_path}-shm")
+                    || path_present_or_dangling("${target_path}-journal"))
 
             if !marker_exists {
-                if target_exists {
-                    // Foreign/unowned file on disk with no ownership sidecar: refuse without touching!
+                if target_exists || is_symlink_path(target_path) || any_companion_present {
+                    // Foreign/unowned file or orphaned SQLite companion on disk with no ownership sidecar: refuse without touching!
                     return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                         resource_identity: rid.clone()
-                        reason: "target '$rid' exists without a Time Machine ownership marker; refusing to touch foreign file"
+                        reason: "target '$rid' or SQLite companion exists without a Time Machine ownership marker; refusing to touch foreign file"
                     }
                 }
                 if st.cleaned_history.contains(rid) {
@@ -1845,42 +2092,96 @@ pub layer DbAdapter.Sqlite(
             }
 
             // Disposable clone cleanup: re-verify live (dev, ino) matches sidecar BEFORE deleting!
-            if target_exists || is_symlink_path(target_path) {
-                let .Some(expected_fid) = sidecar.file_id else {
+            // If the main DB file is missing while ANY SQLite companion (-wal/-shm/-journal) remains,
+            // we cannot establish (dev, ino) ownership against sidecar.file_id -> fail closed and
+            // preserve both companions and marker! Only treat missing main DB as AlreadyCleaned when
+            // BOTH main DB and all companions are absent.
+            if !target_exists && !is_symlink_path(target_path) {
+                if any_companion_present {
                     return btm.core.CleanupOutcome.OwnershipLost {
                         record: btm.core.UnresolvedCleanupRecord {
                             resource_kind: sidecar.ownership.resource_kind
                             resource_identity: rid.clone()
                             owner: sidecar.ownership.owner.clone()
                             generation: sidecar.ownership.generation
-                            reason: "live ownership sidecar marker is missing recorded filesystem identity (dev/ino); refusing deletion"
+                            reason: "main SQLite fork file '$target_path' is missing while companion (-wal/-shm/-journal) remains; cannot verify (dev, ino) ownership, preserving companions and marker"
                             cause: .OwnershipLost { requires_operator_reclaim: true }
                         }
                     }
                 }
-                let fid_res = try stat_bound_file_id(target_path)
-                let .Ok(live_fid) = fid_res else {
-                    return btm.core.CleanupOutcome.OwnershipLost {
+                let marker_rm = try remove_file_if_exists(marker_path)
+                if marker_rm is .Err(io_err) {
+                    return btm.core.CleanupOutcome.TransientFailure {
                         record: btm.core.UnresolvedCleanupRecord {
                             resource_kind: sidecar.ownership.resource_kind
                             resource_identity: rid.clone()
                             owner: sidecar.ownership.owner.clone()
                             generation: sidecar.ownership.generation
-                            reason: "target SQLite file '$target_path' is unreadable or symlinked; refusing deletion"
-                            cause: .OwnershipLost { requires_operator_reclaim: true }
+                            reason: "transient filesystem error removing stale sidecar marker '$marker_path': $io_err"
+                            cause: .TransientFailure {
+                                retryable: true
+                                retry_count: req.attempt_number
+                            }
                         }
                     }
                 }
-                if live_fid != expected_fid {
-                    return btm.core.CleanupOutcome.OwnershipLost {
-                        record: btm.core.UnresolvedCleanupRecord {
-                            resource_kind: sidecar.ownership.resource_kind
-                            resource_identity: rid.clone()
-                            owner: sidecar.ownership.owner.clone()
-                            generation: sidecar.ownership.generation
-                            reason: "live database filesystem identity (dev/ino) drifted from ownership sidecar; refusing deletion to preserve replaced file"
-                            cause: .OwnershipLost { requires_operator_reclaim: true }
-                        }
+                let _ = st.fork_paths.remove(rid)
+                let _ = st.fork_source_baselines.remove(rid)
+                let _ = st.cleaned_history.insert(rid.clone())
+                return btm.core.CleanupOutcome.AlreadyCleaned {
+                    resource_identity: rid.clone()
+                }
+            }
+
+            let .Some(expected_fid) = sidecar.file_id else {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "live ownership sidecar marker is missing recorded filesystem identity (dev/ino); refusing deletion"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+            let fid_res = try stat_bound_file_id(target_path)
+            let .Ok(live_fid) = fid_res else {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "target SQLite file '$target_path' is unreadable or symlinked; refusing deletion"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+            if live_fid != expected_fid {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "live database filesystem identity (dev/ino) drifted from ownership sidecar; refusing deletion to preserve replaced file"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+            if is_symlink_path("${target_path}-wal")
+                || is_symlink_path("${target_path}-shm")
+                || is_symlink_path("${target_path}-journal")
+            {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "SQLite companion (-wal/-shm/-journal) for '$target_path' is a symbolic link; refusing deletion"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
                     }
                 }
             }

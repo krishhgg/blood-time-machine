@@ -2526,3 +2526,282 @@ test "sqlite adapter: full end-to-end WAL capture -> DiskStore atomic publish ->
         }
     }
 }
+
+// ============================================================================
+// 14. Codex Review Regressions:
+//     - Orphaned SQLite companion (-wal/-shm/-journal) refusal on new restore
+//     - Nullable PK diff accuracy (zero phantom updates, exact delete/update counts)
+//     - Failed capture empty staging dir cleanup allowing retry on same destination
+//     - Preserving canonical watermark ledger path across QuiescenceState restart
+// ============================================================================
+
+test "sqlite adapter: refuses orphaned companion files on restore, handles nullable PK diffs, cleans failed capture staging, and preserves canonical watermark path across restart" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-codex-reg-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("codex_src.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_root = tmp.join("forks")?
+        let rec_path = tmp.join("recovery_state.json")?
+        let source_id = "sqlite:local:codex_reg.db"
+        let owner = mk_owner("owner_cx", "run_cx_01", .Some("fk_cx_reg_01"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_codex_001")?
+
+        // Seed a DB containing a nullable non-INTEGER PRIMARY KEY table with two NULL-keyed rows!
+        {
+            let c = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWriteCreate, 100i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move c)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+                c,
+                "CREATE TABLE nullable_pk (k TEXT PRIMARY KEY, v TEXT NOT NULL); INSERT INTO nullable_pk VALUES (NULL, 'alpha'), (NULL, 'beta'), ('fixed', 'gamma');",
+            )?
+        }
+
+        let adapter_cfg_3 = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_root.clone()
+            current_generation: 3
+        }
+        let canonical_wm_path = adapter_cfg_3.resolved_watermark_path()
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(adapter_cfg_3)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let db_l = std.sync.Shared.share(st_h)
+        let f3 = mk_fence(source_id, 3, "holder_cx")
+
+        // A. Capture + restore + orphaned companion refusal + nullable PK diff accuracy.
+        provide { DbAdapter.Sqlite(move db_l) } {
+            // Unchanged DB diffed against itself MUST report 0 entries (no phantom update from duplicate NULL PKs!).
+            let self_diff = btm.core.DbAdapter.diff_state(source_id, source_id)?
+            assert self_diff.schema_equal && self_diff.entries.is_empty()
+
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:cx:base01", source_id, owner, 3)
+                fencing: f3.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected baseline capture")
+                return
+            }
+            let mat = materialize_staged_file(st_h, cp_id, artifact, "lease_cx_01", 3)?
+
+            // A1. Orphaned <dest>-wal (with NO main <dest> and NO ownership marker) MUST be refused!
+            let orphan_wal_fork_id = "sqlite:fork:cx_orphan_wal"
+            let orphan_wal_dest_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, orphan_wal_fork_id) }
+            std.sys.Fs.make_dir_all(forks_root)?
+            let foreign_wal_bytes = std.bytes.of_str("ORPHAN_FOREIGN_WAL_PAYLOAD")
+            std.sys.Fs.write("${orphan_wal_dest_path}-wal", foreign_wal_bytes)?
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, orphan_wal_fork_id, source_id, owner, 3)
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedDestinationOccupied { .. }
+            assert !std.sys.Fs.exists(orphan_wal_dest_path)?
+            assert std.sys.Fs.read("${orphan_wal_dest_path}-wal")? == foreign_wal_bytes
+
+            // A2. Orphaned <dest>-journal MUST ALSO be refused!
+            let orphan_j_fork_id = "sqlite:fork:cx_orphan_journal"
+            let orphan_j_dest_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, orphan_j_fork_id) }
+            let foreign_j_bytes = std.bytes.of_str("ORPHAN_FOREIGN_JOURNAL")
+            std.sys.Fs.write("${orphan_j_dest_path}-journal", foreign_j_bytes)?
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, orphan_j_fork_id, source_id, owner, 3)
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedDestinationOccupied { .. }
+            assert !std.sys.Fs.exists(orphan_j_dest_path)?
+            assert std.sys.Fs.read("${orphan_j_dest_path}-journal")? == foreign_j_bytes
+
+            // A3. Restore a clean fork, mutate one NULL-keyed row and delete the other NULL-keyed row -> exact diff!
+            let npk_fork_id = "sqlite:fork:cx_npk_diff"
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat
+                destination: mk_dest(.SqliteClone, npk_fork_id, source_id, owner, 3)
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint)
+            })? is .Restored { .. }
+            let npk_fork_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, npk_fork_id) }
+            assert btm.core.DbAdapter.diff_state(source_id, npk_fork_id)?.entries.is_empty()
+            {
+                let fc = btm.adapter.sqlite_ffi.SqliteEngine.open(npk_fork_path, .ReadWrite, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fc)
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(fc, "UPDATE nullable_pk SET v = 'alpha_mod' WHERE v = 'alpha'; DELETE FROM nullable_pk WHERE v = 'beta';")?
+            }
+            let npk_diff = btm.core.DbAdapter.diff_state(source_id, npk_fork_id)?
+            assert find_diff_entry(npk_diff.entries, "nullable_pk") == .Some(btm.core.DbDiffEntry {
+                table_name: "nullable_pk"
+                rows_added: 0
+                rows_updated: 1
+                rows_deleted: 1
+                schema_changed: false
+            })
+
+            // B. Failed capture (corrupt body passing header magic -> fails PRAGMA integrity_check AFTER
+            //    make_dir_all(backup_dir)) MUST clean up the newly created empty staging dir so retrying
+            //    the EXACT same staging_destination succeeds once source is healthy!
+            let saved_src_bytes = std.sys.Fs.read(src_path)?
+            let corrupt_src = saved_src_bytes.clone()
+            // Flip bytes inside B-tree page body (past 100-byte header) so header/watermark succeeds
+            // but online backup or PRAGMA integrity_check fails after staging_dir/db creation.
+            let body_off = corrupt_src.len() - 32
+            for i in 0..16 {
+                corrupt_src[body_off + i] = corrupt_src[body_off + i] ^ 255u8
+            }
+            std.sys.Fs.write(src_path, corrupt_src)?
+
+            let retry_stage_id = "stage:cx:retry_same_dest"
+            let retry_stage_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, retry_stage_id) }
+            assert !std.sys.Fs.exists(retry_stage_dir)?
+            let failed_cap = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, retry_stage_id, source_id, owner, 3)
+                fencing: f3.clone()
+                require_quiesced: false
+            })?
+            assert failed_cap is .CorruptSource { .. }
+            // Failed capture MUST NOT leave an orphaned empty staging directory behind!
+            assert !std.sys.Fs.exists(retry_stage_dir)?
+
+            // Restore healthy source DB and retry the EXACT SAME staging destination -> succeeds!
+            std.sys.Fs.write(src_path, saved_src_bytes)?
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, retry_stage_id, source_id, owner, 3)
+                fencing: f3.clone()
+                require_quiesced: false
+            })? is .Captured { .. }
+        }
+
+        // C. Restarting QuiescenceState via from_persisted_file MUST preserve the adapter's canonical
+        //    watermark ledger path (<staging_root>/.btm-freeze-watermarks.json), NOT switch to
+        //    <recovery_state_path>.watermarks.json!
+        let tok_pre_crash: btm.core.QuiescenceRecoveryToken = {
+            let q_pre = std.sync.Shared.new_mutex(QuiescenceState.new(
+                QuiescenceConfig.for_adapter("part_cx_restart", adapter_cfg_3, .Some(rec_path.clone())),
+            )?)
+            defer std.sync.Shared.release_mutex(move q_pre)
+            let q_pre_l = std.sync.Shared.share(q_pre)
+            provide { QuiescenceParticipant.Sqlite(move q_pre_l) } {
+                let intent_pre = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_cx_pre_01"
+                    barrier_id: "bar_cx_pre_01"
+                    participant_id: "part_cx_restart"
+                    participant_kind: .Database
+                    target_identity: source_id.clone()
+                    fencing_generation: 3
+                    holder_id: "holder_cx"
+                    created_at_ms: 1735230000000
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_cx_pre_01"
+                    participant_id: "part_cx_restart"
+                    fencing: f3.clone()
+                    persisted_intent: intent_pre
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected pre-crash freeze")
+                    return
+                }
+                tok
+            }
+        }
+
+        // Reload QuiescenceState solely via from_persisted_file(rec_path, src_path, 4) and
+        // pair with a reconstructed default AdapterConfig at generation 4!
+        let reloaded_q_state = QuiescenceState.from_persisted_file(rec_path, src_path, 4)?
+        assert reloaded_q_state.watermark_path == .Some(canonical_wm_path.clone())
+
+        let adapter_cfg_4 = AdapterConfig {
+            current_generation: 4
+            ..adapter_cfg_3
+        }
+        let st_h4 = std.sync.Shared.new_mutex(AdapterState.new(adapter_cfg_4)?)
+        defer std.sync.Shared.release_mutex(move st_h4)
+        let q_h4 = std.sync.Shared.new_mutex(reloaded_q_state)
+        defer std.sync.Shared.release_mutex(move q_h4)
+
+        let db_l4 = std.sync.Shared.share(st_h4)
+        let q_l4 = std.sync.Shared.share(q_h4)
+        let f4 = mk_fence(source_id, 4, "holder_cx_post")
+
+        provide {
+            DbAdapter.Sqlite(move db_l4),
+            QuiescenceParticipant.Sqlite(move q_l4),
+        } {
+            // Reconcile the pre-crash token at gen 4.
+            assert btm.core.QuiescenceParticipant.reconcile_after_restart(tok_pre_crash, f4)? is .Resumed { .. }
+
+            // Freeze again after restart -> writes to canonical_wm_path, so require_quiesced=true capture SUCCEEDS!
+            let intent_post = btm.core.QuiescenceIntentRecord {
+                intent_id: "intent_cx_post_01"
+                barrier_id: "bar_cx_post_01"
+                participant_id: "part_cx_restart"
+                participant_kind: .Database
+                target_identity: source_id.clone()
+                fencing_generation: 4
+                holder_id: "holder_cx_post"
+                created_at_ms: 1735230001000
+                intent_digest: ""
+            }.with_computed_digest()
+            let .Frozen { recovery_token: tok_post } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_cx_post_01"
+                participant_id: "part_cx_restart"
+                fencing: f4.clone()
+                persisted_intent: intent_post
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected post-restart freeze")
+                return
+            }
+            let plan_post = btm.core.QuiescencePlan.build(
+                "bar_cx_post_01",
+                [btm.core.BarrierParticipantDescriptor {
+                    participant_id: "part_cx_restart"
+                    kind: .Database
+                    target_identity: source_id.clone()
+                }],
+            )?
+            let proof_post = plan_post.verify_complete_acquisition([tok_post.clone()])?
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:cx:post_restart_ok", source_id, owner, 4)
+                fencing: f4.clone()
+                require_quiesced: true
+                quiescence_proof: .Some(proof_post.clone())
+            })? is .Captured { .. }
+
+            // Also verify post-restart freeze STILL catches a post-freeze write via the shared canonical ledger!
+            {
+                let sneaky = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 100i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sneaky)
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sneaky, "INSERT INTO nullable_pk VALUES ('after_restart', 'mut');")?
+            }
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:cx:post_restart_refuse", source_id, owner, 4)
+                fencing: f4.clone()
+                require_quiesced: true
+                quiescence_proof: .Some(proof_post)
+            })? is .RefusedActiveWriters { .. }
+            assert btm.core.QuiescenceParticipant.resume(tok_post, f4)? is .Resumed { .. }
+        }
+    }
+}

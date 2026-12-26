@@ -338,7 +338,7 @@ BtmSqliteOpenResult btm_sqlite_open(
             sqlite3_finalize(stmt);
         }
         if ((prep_rc & 0xFF) == SQLITE_CANTOPEN || ext_rc == SQLITE_READONLY_RECOVERY) {
-            /* WAL-mode database with no live -shm on disk: reopen RW + strict query_only=ON. */
+            /* WAL-mode database with no live -shm on disk: reopen RW + NO_CKPT_ON_CLOSE + query_only=ON. */
             close_db_safely(db);
             db = NULL;
             rc = sqlite3_open_v2(cpath, &db, SQLITE_OPEN_READWRITE, NULL);
@@ -352,6 +352,16 @@ BtmSqliteOpenResult btm_sqlite_open(
                 free(cpath);
                 return res;
             }
+            int ckpt_cfg_rc = sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL);
+            if (ckpt_cfg_rc != SQLITE_OK) {
+                res.rc = ckpt_cfg_rc;
+                res.extended_rc = sqlite3_extended_errcode(db);
+                res.err_buf = buf_from_cstr("failed to disable WAL checkpoint-on-close for read-only connection");
+                close_db_safely(db);
+                free(cpath);
+                return res;
+            }
+            sqlite3_wal_autocheckpoint(db, 0);
             sqlite3_busy_timeout(db, timeout);
             char *errmsg = NULL;
             int qo_rc = sqlite3_exec(db, "PRAGMA query_only = ON;", NULL, NULL, &errmsg);
@@ -386,6 +396,33 @@ int32_t btm_sqlite_close(uint64_t conn_handle) {
  * Active-Writer Probe (BEGIN IMMEDIATE / ROLLBACK on a SEPARATE connection)
  * ============================================================================ */
 
+/* Returns 1 iff a non-empty hot SQLite rollback journal (<path>-journal starting with the
+ * 8-byte rollback journal header magic) exists on disk, so probing refuses without triggering
+ * mutating hot-journal recovery on the live source database. */
+static int has_hot_rollback_journal(const char *cpath, size_t path_len) {
+    static const uint8_t JOURNAL_MAGIC[8] = {
+        0xd9u, 0xd5u, 0x05u, 0xf9u, 0x20u, 0xa1u, 0x63u, 0xd7u
+    };
+    if (path_len > SIZE_MAX - 9u) {
+        return 0;
+    }
+    char *jpath = (char *)malloc(path_len + 9u);
+    if (jpath == NULL) {
+        return 0;
+    }
+    memcpy(jpath, cpath, path_len);
+    memcpy(jpath + path_len, "-journal", 9u);
+    FILE *jfp = fopen(jpath, "rb");
+    free(jpath);
+    if (jfp == NULL) {
+        return 0;
+    }
+    uint8_t magic[8];
+    size_t n = fread(magic, 1, sizeof(magic), jfp);
+    fclose(jfp);
+    return (n == sizeof(magic) && memcmp(magic, JOURNAL_MAGIC, sizeof(magic)) == 0) ? 1 : 0;
+}
+
 BtmSqliteProbeResult btm_sqlite_probe_writer(
     const uint8_t *path,
     size_t path_len,
@@ -400,6 +437,17 @@ BtmSqliteProbeResult btm_sqlite_probe_writer(
         res.rc = SQLITE_MISUSE;
         res.extended_rc = SQLITE_MISUSE;
         res.err_buf = buf_from_cstr("invalid or empty SQLite path");
+        return res;
+    }
+
+    /* Detect a hot rollback journal strictly read-only BEFORE opening RW so probing never
+     * triggers mutating hot-journal rollback recovery on a crashed live source database. */
+    if (has_hot_rollback_journal(cpath, path_len)) {
+        free(cpath);
+        res.status = BTM_SQLITE_PROBE_ACTIVE_WRITER;
+        res.rc = SQLITE_BUSY;
+        res.extended_rc = SQLITE_BUSY;
+        res.err_buf = buf_from_cstr("hot rollback journal present on source database; refusing mutating recovery during probe");
         return res;
     }
 
@@ -422,6 +470,18 @@ BtmSqliteProbeResult btm_sqlite_probe_writer(
         return res;
     }
 
+    /* Prevent checkpoint-on-close and auto-checkpoint so probing a WAL database with
+     * uncheckpointed frames (e.g., after writer crash) NEVER checkpoints or mutates source files. */
+    int ckpt_cfg_rc = sqlite3_db_config(db, SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, 1, NULL);
+    if (ckpt_cfg_rc != SQLITE_OK) {
+        res.status = BTM_SQLITE_PROBE_ERROR;
+        res.rc = ckpt_cfg_rc;
+        res.extended_rc = sqlite3_extended_errcode(db);
+        res.err_buf = buf_from_cstr("failed to disable WAL checkpoint-on-close on writer probe connection");
+        close_db_safely(db);
+        return res;
+    }
+    sqlite3_wal_autocheckpoint(db, 0);
     sqlite3_busy_timeout(db, busy_timeout_ms < 0 ? 0 : busy_timeout_ms);
 
     char *errmsg = NULL;
@@ -1053,14 +1113,66 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         }
     }
 
-    int use_rowid = (pk_count == 0);
+    /* Detect an unshadowed SQLite rowid alias (_rowid_, rowid, oid) so BOTH keyless tables AND
+     * rowid tables with nullable non-INTEGER PRIMARY KEY columns receive unique, stable keys. */
+    static const char *ROWID_ALIASES[3] = { "_rowid_", "rowid", "oid" };
+    const char *rowid_alias = NULL;
+    for (size_t a = 0; a < 3; a++) {
+        int shadowed = 0;
+        for (size_t i = 0; i < col_count; i++) {
+            const char *ca = ROWID_ALIASES[a];
+            const char *cb = cols[i].name;
+            while (*ca != '\0' && *cb != '\0') {
+                unsigned char ua = (unsigned char)*ca++;
+                unsigned char ub = (unsigned char)*cb++;
+                if (ua >= 'A' && ua <= 'Z') ua = (unsigned char)(ua + 32u);
+                if (ub >= 'A' && ub <= 'Z') ub = (unsigned char)(ub + 32u);
+                if (ua != ub) {
+                    ca = NULL;
+                    break;
+                }
+            }
+            if (ca != NULL && *ca == '\0' && *cb == '\0') {
+                shadowed = 1;
+                break;
+            }
+        }
+        if (shadowed) {
+            continue;
+        }
+        BtmDynBuf probe_sql;
+        dyn_init(&probe_sql);
+        dyn_push_cstr(&probe_sql, "SELECT ");
+        dyn_push_cstr(&probe_sql, ROWID_ALIASES[a]);
+        dyn_push_cstr(&probe_sql, " FROM ");
+        dyn_push_sql_ident(&probe_sql, ctable);
+        dyn_push_cstr(&probe_sql, " LIMIT 0;");
+        dyn_push_byte(&probe_sql, '\0');
+        if (!probe_sql.oom) {
+            sqlite3_stmt *probe_stmt = NULL;
+            if (sqlite3_prepare_v2(db, (const char *)probe_sql.data, -1, &probe_stmt, NULL) == SQLITE_OK) {
+                sqlite3_finalize(probe_stmt);
+                rowid_alias = ROWID_ALIASES[a];
+                dyn_free(&probe_sql);
+                break;
+            }
+        }
+        dyn_free(&probe_sql);
+    }
+
+    int use_rowid_only = (pk_count == 0);
+    int select_rowid = (rowid_alias != NULL);
+    if (use_rowid_only && !select_rowid) {
+        /* Fallback: order by all columns if every rowid alias is shadowed on a keyless table. */
+        use_rowid_only = 0;
+    }
 
     /* 3. Build deterministic PK-ordered SELECT statement. */
     BtmDynBuf sel_sql;
     dyn_init(&sel_sql);
     dyn_push_cstr(&sel_sql, "SELECT ");
-    if (use_rowid) {
-        dyn_push_cstr(&sel_sql, "_rowid_");
+    if (select_rowid) {
+        dyn_push_cstr(&sel_sql, rowid_alias);
         for (size_t i = 0; i < col_count; i++) {
             dyn_push_cstr(&sel_sql, ", ");
             dyn_push_sql_ident(&sel_sql, cols[i].name);
@@ -1076,14 +1188,29 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
     dyn_push_cstr(&sel_sql, " FROM ");
     dyn_push_sql_ident(&sel_sql, ctable);
     dyn_push_cstr(&sel_sql, " ORDER BY ");
-    if (use_rowid) {
-        dyn_push_cstr(&sel_sql, "_rowid_ ASC;");
-    } else {
+    if (use_rowid_only) {
+        dyn_push_cstr(&sel_sql, rowid_alias);
+        dyn_push_cstr(&sel_sql, " ASC;");
+    } else if (pk_count > 0) {
         for (size_t i = 0; i < pk_count; i++) {
             if (i > 0) {
                 dyn_push_cstr(&sel_sql, ", ");
             }
             dyn_push_sql_ident(&sel_sql, cols[pk_indices[i]].name);
+            dyn_push_cstr(&sel_sql, " ASC");
+        }
+        if (select_rowid) {
+            dyn_push_cstr(&sel_sql, ", ");
+            dyn_push_cstr(&sel_sql, rowid_alias);
+            dyn_push_cstr(&sel_sql, " ASC");
+        }
+        dyn_push_byte(&sel_sql, ';');
+    } else {
+        for (size_t i = 0; i < col_count; i++) {
+            if (i > 0) {
+                dyn_push_cstr(&sel_sql, ", ");
+            }
+            dyn_push_sql_ident(&sel_sql, cols[i].name);
             dyn_push_cstr(&sel_sql, " ASC");
         }
         dyn_push_byte(&sel_sql, ';');
@@ -1118,14 +1245,17 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
     dyn_init(&out);
     dyn_push_byte(&out, '[');
     int first_row = 1;
-    int col_offset = use_rowid ? 1 : 0;
+    int col_offset = select_rowid ? 1 : 0;
 
     BtmDynBuf cell_buf;
     dyn_init(&cell_buf);
     BtmDynBuf pk_buf;
     dyn_init(&pk_buf);
+    BtmDynBuf prev_pk_buf;
+    dyn_init(&prev_pk_buf);
     BtmDynBuf row_buf;
     dyn_init(&row_buf);
+    uint64_t dup_pk_seq = 0;
 
     for (;;) {
         rc = sqlite3_step(sel_stmt);
@@ -1135,22 +1265,65 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             }
             first_row = 0;
 
-            /* Build canonical PK tuple JSON string. */
+            /* Build canonical PK tuple JSON string. For nullable PK tuples in rowid tables,
+             * append "R:<rowid>" so multiple NULL-containing PK rows never collide. */
             pk_buf.len = 0;
             dyn_push_byte(&pk_buf, '[');
-            if (use_rowid) {
+            if (use_rowid_only) {
                 cell_buf.len = 0;
                 push_typed_column_value(&cell_buf, sel_stmt, 0);
                 dyn_push_json_str(&pk_buf, cell_buf.data, cell_buf.len);
-            } else {
+            } else if (pk_count > 0) {
+                int pk_has_null = 0;
                 for (size_t i = 0; i < pk_count; i++) {
                     if (i > 0) {
                         dyn_push_byte(&pk_buf, ',');
                     }
+                    int stmt_col = pk_indices[i] + col_offset;
+                    if (sqlite3_column_type(sel_stmt, stmt_col) == SQLITE_NULL) {
+                        pk_has_null = 1;
+                    }
                     cell_buf.len = 0;
-                    push_typed_column_value(&cell_buf, sel_stmt, pk_indices[i]);
+                    push_typed_column_value(&cell_buf, sel_stmt, stmt_col);
                     dyn_push_json_str(&pk_buf, cell_buf.data, cell_buf.len);
                 }
+                if (pk_has_null && select_rowid) {
+                    char rbuf[48];
+                    int rn = snprintf(rbuf, sizeof(rbuf), "R:%" PRId64, (int64_t)sqlite3_column_int64(sel_stmt, 0));
+                    if (rn > 0) {
+                        dyn_push_byte(&pk_buf, ',');
+                        dyn_push_json_str(&pk_buf, (const uint8_t *)rbuf, (size_t)rn);
+                    }
+                }
+            } else {
+                for (size_t i = 0; i < col_count; i++) {
+                    if (i > 0) {
+                        dyn_push_byte(&pk_buf, ',');
+                    }
+                    cell_buf.len = 0;
+                    push_typed_column_value(&cell_buf, sel_stmt, (int)i + col_offset);
+                    dyn_push_json_str(&pk_buf, cell_buf.data, cell_buf.len);
+                }
+            }
+
+            /* Defense-in-depth: if every rowid alias was shadowed and identical keys occur
+             * consecutively, disambiguate multiplicity so rows_to_pk_map never collapses them. */
+            if (!select_rowid
+                && prev_pk_buf.len == pk_buf.len
+                && pk_buf.len > 0
+                && memcmp(prev_pk_buf.data, pk_buf.data, pk_buf.len) == 0)
+            {
+                dup_pk_seq++;
+                char dbuf[48];
+                int dn = snprintf(dbuf, sizeof(dbuf), "D:%" PRIu64, dup_pk_seq);
+                if (dn > 0) {
+                    dyn_push_byte(&pk_buf, ',');
+                    dyn_push_json_str(&pk_buf, (const uint8_t *)dbuf, (size_t)dn);
+                }
+            } else {
+                prev_pk_buf.len = 0;
+                dyn_push_bytes(&prev_pk_buf, pk_buf.data, pk_buf.len);
+                dup_pk_seq = 0;
             }
             dyn_push_byte(&pk_buf, ']');
 
@@ -1182,6 +1355,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             sqlite3_finalize(sel_stmt);
             dyn_free(&cell_buf);
             dyn_free(&pk_buf);
+            dyn_free(&prev_pk_buf);
             dyn_free(&row_buf);
             dyn_free(&out);
             free(pk_indices);
@@ -1194,6 +1368,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
     sqlite3_finalize(sel_stmt);
     dyn_free(&cell_buf);
     dyn_free(&pk_buf);
+    dyn_free(&prev_pk_buf);
     dyn_free(&row_buf);
     free(pk_indices);
     free_col_infos(cols, col_count);

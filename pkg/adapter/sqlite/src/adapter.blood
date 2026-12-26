@@ -1,0 +1,1340 @@
+namespace btm.adapter.sqlite
+
+priv fn release_adapter_mutex(
+    move s: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv struct DiffTarget {
+    identity: str
+    path: str
+}
+
+priv fn map_ffi_error(op: str, err: btm.adapter.sqlite_ffi.SqliteError) -> btm.core.AdapterError {
+    match err {
+        .NotFound { detail, .. } => btm.core.AdapterError.NotFound { resource: detail.clone() }
+        .Corrupt { detail, .. } | .IntegrityFailed { detail } => btm.core.AdapterError.CorruptArtifact {
+            artifact_id: op.clone()
+            reason: detail.clone()
+        }
+        .Busy { detail, .. } => btm.core.AdapterError.TransientFailure {
+            operation: op.clone()
+            reason: detail.clone()
+        }
+        .BackupIncomplete { detail, .. } => btm.core.AdapterError.TransientFailure {
+            operation: op.clone()
+            reason: detail.clone()
+        }
+        .DecodeFailed { detail } | .SqliteFailed { detail, .. } => btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "$op: $detail"
+        }
+    }
+}
+
+priv fn read_db_schema_ro(
+    db_path: str,
+    strict_readonly: bool,
+) -> (Vec<btm.adapter.sqlite_ffi.SchemaObject>, str)
+    needs { btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { btm.adapter.sqlite_ffi.SqliteError }
+{
+    let mode = if strict_readonly {
+        btm.adapter.sqlite_ffi.OpenMode.ReadOnly
+    } else {
+        btm.adapter.sqlite_ffi.OpenMode.ReadOnlyWalSafe
+    }
+    let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(db_path, mode, 50i32)?
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+    let schema = btm.adapter.sqlite_ffi.SqliteEngine.extract_schema(conn)?
+    let fp = compute_schema_fingerprint(schema)
+    (schema, fp)
+}
+
+priv fn check_integrity_and_schema_ro(
+    db_path: str,
+    strict_readonly: bool,
+) -> (str, str)
+    needs { btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { btm.adapter.sqlite_ffi.SqliteError }
+{
+    let mode = if strict_readonly {
+        btm.adapter.sqlite_ffi.OpenMode.ReadOnly
+    } else {
+        btm.adapter.sqlite_ffi.OpenMode.ReadOnlyWalSafe
+    }
+    let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(db_path, mode, 50i32)?
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+    let integrity_txt = btm.adapter.sqlite_ffi.SqliteEngine.integrity_check_raw_text(conn)?
+    if integrity_txt != "ok" {
+        let msg = if integrity_txt.is_empty() {
+            "PRAGMA integrity_check returned empty result"
+        } else {
+            integrity_txt
+        }
+        fail btm.adapter.sqlite_ffi.SqliteError.IntegrityFailed { detail: msg }
+    }
+    let schema = btm.adapter.sqlite_ffi.SqliteEngine.extract_schema(conn)?
+    let fp = compute_schema_fingerprint(schema)
+    ("ok", fp)
+}
+
+/// Checks live on-disk occupancy and `<dest>.btm-owner.json` ownership rules before restoring.
+/// Refuses foreign files (existing DB without valid marker), refuses `ownership_lost == true`
+/// even under higher-generation handoff, and requires verified strictly-higher-generation
+/// `OwnershipHandoff` for occupied destinations.
+priv fn check_live_destination_occupancy(
+    dest_id: str,
+    dest_path: str,
+    ownership_handoff: Option<btm.core.OwnershipHandoff>,
+) -> Option<btm.core.RestoreOutcome>
+    needs { std.sys.Fs }
+    fails { btm.core.AdapterError }
+{
+    let marker_path = ownership_sidecar_path(dest_path)
+    let dest_exists = path_exists_safe(dest_path)
+    let marker_exists = path_exists_safe(marker_path)
+
+    if marker_exists {
+        let sidecar_res = try read_ownership_sidecar(marker_path)
+        let .Ok(sidecar) = sidecar_res else {
+            return .Some(btm.core.RestoreOutcome.RefusedOwnershipLost {
+                destination_identity: dest_id.clone()
+                reason: "live ownership sidecar marker is corrupt or unreadable; refusing overwrite to preserve resource"
+            })
+        }
+        if sidecar.ownership_lost {
+            return .Some(btm.core.RestoreOutcome.RefusedOwnershipLost {
+                destination_identity: dest_id.clone()
+                reason: "live ownership sidecar marker has ownership_lost=true; refusing overwrite or handoff"
+            })
+        }
+        let .Some(handoff) = ownership_handoff else {
+            return .Some(btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: sidecar.ownership.owner.owner_id.clone()
+                reason: "destination already occupied; explicit OwnershipHandoff with strictly higher generation required"
+            })
+        }
+        if !sidecar.ownership.matches(handoff.previous_ownership) {
+            return .Some(btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: sidecar.ownership.owner.owner_id.clone()
+                reason: "ownership_handoff.previous_ownership does not match live sidecar ownership marker"
+            })
+        }
+        if handoff.new_ownership.generation <= sidecar.ownership.generation {
+            fail btm.core.AdapterError.StaleGeneration {
+                target_identity: dest_id.clone()
+                expected: sidecar.ownership.generation + 1
+                actual: handoff.new_ownership.generation
+            }
+        }
+        return .None
+    }
+
+    if dest_exists {
+        return .Some(btm.core.RestoreOutcome.RefusedDestinationOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: "foreign"
+            reason: "destination file exists on disk without a Time Machine ownership marker; refusing to overwrite foreign file"
+        })
+    }
+
+    if ownership_handoff is .Some(_) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "ownership_handoff requires an existing occupied destination"
+        }
+    }
+    .None
+}
+
+/// Loads and SHA-256-verifies published backup bytes strictly from `MaterializedArtifact`
+/// (NEVER consulting adapter staging directories).
+priv fn load_materialized_sqlite_bytes(
+    st: AdapterState,
+    mat: btm.core.MaterializedArtifact,
+    expected_cp_id: bdev.contract.CheckpointId,
+) -> (Option<Vec<u8>>, Option<btm.core.RestoreOutcome>) needs { std.sys.Fs } {
+    let art = mat.artifact
+    if mat.checkpoint_id != expected_cp_id {
+        return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art.artifact_id.clone()
+            reason: "materialized checkpoint_id does not match restore request checkpoint_id"
+        }))
+    }
+    match mat.source {
+        .PublishedBytes { bytes } => {
+            if bytes.is_empty() {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "materialized SQLite backup payload is empty"
+                }))
+            }
+            if bytes.len() != art.size_bytes {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "materialized SQLite payload size ${bytes.len()} does not match artifact.size_bytes ${art.size_bytes}"
+                }))
+            }
+            if btm.core.sha256_hex_digest(bytes) != art.digest {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "materialized SQLite payload SHA-256 does not match artifact.digest"
+                }))
+            }
+            (.Some(bytes.clone()), .None)
+        }
+        .PublishedStorePath { store_root_id, relative_path, content_digest, size_bytes } => {
+            if !btm.core.is_safe_relative_artifact_path(relative_path) {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "PublishedStorePath relative_path is unsafe"
+                }))
+            }
+            let .Some(root_dir) = st.published_store_roots.lookup(store_root_id) else {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "published store root '$store_root_id' is not registered on SQLite adapter"
+                }))
+            }
+            let full_path = std.path.normalize("${root_dir}/${relative_path}")
+            let read_res = try std.sys.Fs.read(full_path)
+            let .Ok(bytes) = read_res else {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "failed to read published SQLite artifact at '$full_path'"
+                }))
+            }
+            if bytes.is_empty() || bytes.len() != size_bytes || bytes.len() != art.size_bytes {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "published store SQLite file size does not match artifact metadata"
+                }))
+            }
+            let computed = btm.core.sha256_hex_digest(bytes)
+            if computed != content_digest || computed != art.digest {
+                return (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "published store SQLite file SHA-256 does not match artifact digest"
+                }))
+            }
+            (.Some(bytes), .None)
+        }
+        .PostgresImmutableTemplate { .. } => {
+            (.None, .Some(btm.core.RestoreOutcome.IntegrityFailed {
+                artifact_id: art.artifact_id.clone()
+                reason: "SQLite restore cannot consume PostgresImmutableTemplate materialized source"
+            }))
+        }
+    }
+}
+
+priv fn build_table_schema_bundles(
+    schema: Vec<btm.adapter.sqlite_ffi.SchemaObject>,
+) -> (Map<str, Vec<btm.adapter.sqlite_ffi.SchemaObject>>, Map<str, btm.adapter.sqlite_ffi.SchemaObject>) {
+    let by_table: Map<str, Vec<btm.adapter.sqlite_ffi.SchemaObject>> = Map.new()
+    let views: Map<str, btm.adapter.sqlite_ffi.SchemaObject> = Map.new()
+    for obj in schema {
+        if obj.object_type == "view" {
+            views.insert(obj.name.clone(), obj.clone())
+        } else {
+            let list = by_table.lookup(obj.tbl_name) ?? []
+            list.push(obj.clone())
+            by_table.insert(obj.tbl_name.clone(), list)
+        }
+    }
+    (by_table, views)
+}
+
+priv fn rows_to_pk_map(rows: Vec<btm.adapter.sqlite_ffi.TableRowSnapshot>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for r in rows {
+        out.insert(r.pk.clone(), r.row_repr.clone())
+    }
+    out
+}
+
+priv fn compute_sqlite_diff(
+    left: DiffTarget,
+    right: DiffTarget,
+) -> btm.core.DbDiffSummary
+    needs { btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { btm.core.AdapterError }
+{
+    let left_conn = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.open(left.path, .ReadOnlyWalSafe, 50i32)?
+    } catch {
+        err => fail map_ffi_error("diff_state.open_left", err)
+    }
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move left_conn)
+
+    let right_conn = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.open(right.path, .ReadOnlyWalSafe, 50i32)?
+    } catch {
+        err => fail map_ffi_error("diff_state.open_right", err)
+    }
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move right_conn)
+
+    let left_schema = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.extract_schema(left_conn)?
+    } catch {
+        err => fail map_ffi_error("diff_state.schema_left", err)
+    }
+    let right_schema = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.extract_schema(right_conn)?
+    } catch {
+        err => fail map_ffi_error("diff_state.schema_right", err)
+    }
+    let left_fp = compute_schema_fingerprint(left_schema)
+    let right_fp = compute_schema_fingerprint(right_schema)
+    let schema_equal = left_fp == right_fp
+
+    let (left_by_tbl, left_views) = build_table_schema_bundles(left_schema)
+    let (right_by_tbl, right_views) = build_table_schema_bundles(right_schema)
+
+    let left_tables = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.list_user_tables(left_conn)?
+    } catch {
+        err => fail map_ffi_error("diff_state.tables_left", err)
+    }
+    let right_tables = try {
+        btm.adapter.sqlite_ffi.SqliteEngine.list_user_tables(right_conn)?
+    } catch {
+        err => fail map_ffi_error("diff_state.tables_right", err)
+    }
+
+    let left_tset: Set<str> = Set.new()
+    let right_tset: Set<str> = Set.new()
+    let all_tables: Vec<str> = []
+    let seen_tables: Set<str> = Set.new()
+    for t in left_tables {
+        let _ = left_tset.insert(t.clone())
+        if seen_tables.insert(t.clone()) {
+            all_tables.push(t.clone())
+        }
+    }
+    for t in right_tables {
+        let _ = right_tset.insert(t.clone())
+        if seen_tables.insert(t.clone()) {
+            all_tables.push(t.clone())
+        }
+    }
+    all_tables.sort()
+
+    let entries: Vec<btm.core.DbDiffEntry> = []
+    for tname in all_tables {
+        let in_left = left_tset.contains(tname)
+        let in_right = right_tset.contains(tname)
+        let l_bundle = left_by_tbl.lookup(tname) ?? []
+        let r_bundle = right_by_tbl.lookup(tname) ?? []
+        let tbl_schema_changed = l_bundle != r_bundle
+
+        let added: u64 = 0
+        let updated: u64 = 0
+        let deleted: u64 = 0
+
+        if in_left && in_right {
+            let l_rows = try {
+                btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(left_conn, tname)?
+            } catch {
+                err => fail map_ffi_error("diff_state.rows_left", err)
+            }
+            let r_rows = try {
+                btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(right_conn, tname)?
+            } catch {
+                err => fail map_ffi_error("diff_state.rows_right", err)
+            }
+            let l_map = rows_to_pk_map(l_rows)
+            let r_map = rows_to_pk_map(r_rows)
+            for rr in r_rows {
+                if l_map.lookup(rr.pk) is .Some(lv) {
+                    if lv != rr.row_repr {
+                        updated += 1
+                    }
+                } else {
+                    added += 1
+                }
+            }
+            for lr in l_rows {
+                if !r_map.contains(lr.pk) {
+                    deleted += 1
+                }
+            }
+        } else if in_right {
+            let r_rows = try {
+                btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(right_conn, tname)?
+            } catch {
+                err => fail map_ffi_error("diff_state.rows_right_new", err)
+            }
+            added = r_rows.len()
+        } else if in_left {
+            let l_rows = try {
+                btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(left_conn, tname)?
+            } catch {
+                err => fail map_ffi_error("diff_state.rows_left_dropped", err)
+            }
+            deleted = l_rows.len()
+        }
+
+        if added > 0 || updated > 0 || deleted > 0 || tbl_schema_changed {
+            entries.push(btm.core.DbDiffEntry {
+                table_name: tname.clone()
+                rows_added: added
+                rows_updated: updated
+                rows_deleted: deleted
+                schema_changed: tbl_schema_changed
+            })
+        }
+    }
+
+    // Also surface standalone view additions, removals, or DDL changes independently of tables.
+    let all_views: Vec<str> = []
+    let seen_views: Set<str> = Set.new()
+    for vn in left_views.keys_view() {
+        if seen_views.insert(vn.clone()) {
+            all_views.push(vn.clone())
+        }
+    }
+    for vn in right_views.keys_view() {
+        if seen_views.insert(vn.clone()) {
+            all_views.push(vn.clone())
+        }
+    }
+    all_views.sort()
+    for vn in all_views {
+        if left_views.lookup(vn) != right_views.lookup(vn) {
+            entries.push(btm.core.DbDiffEntry {
+                table_name: vn.clone()
+                rows_added: 0
+                rows_updated: 0
+                rows_deleted: 0
+                schema_changed: true
+            })
+        }
+    }
+
+    btm.core.DbDiffSummary {
+        left_identity: left.identity.clone()
+        right_identity: right.identity.clone()
+        schema_equal
+        entries
+    }
+}
+
+/// Safe real SQLite 3 implementation of `btm.core.DbAdapter`.
+/// All FFI calls remain isolated inside `btm.adapter.sqlite_ffi`; `btm.core` stays zero-FFI.
+pub layer DbAdapter.Sqlite(
+    move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+): btm.core.DbAdapter needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    defer release_adapter_mutex(move state)
+
+    fn describe(identity: str) -> btm.core.DbDescriptor fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let .Some(db_path) = resolve_existing_db_path(st, identity) else {
+                fail btm.core.AdapterError.NotFound { resource: identity.clone() }
+            }
+            if !path_exists_safe(db_path) {
+                fail btm.core.AdapterError.NotFound { resource: identity.clone() }
+            }
+            let (_, schema_fp) = try {
+                read_db_schema_ro(db_path, false)?
+            } catch {
+                err => fail map_ffi_error("describe", err)
+            }
+            let active_conns: u64 = match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(db_path, 0i32) {
+                .ActiveWriter { .. } => 1
+                _ => 0
+            }
+            btm.core.DbDescriptor {
+                engine: .Sqlite
+                identity: identity.clone()
+                schema_fingerprint: schema_fp
+                supports_template_clone: false
+                active_connection_count: active_conns
+            }
+        }
+    }
+
+    fn is_ready(identity: str) -> btm.core.ReadinessCheck fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let .Some(db_path) = resolve_existing_db_path(st, identity) else {
+                return btm.core.ReadinessCheck {
+                    target_identity: identity.clone()
+                    ready: false
+                    schema_fingerprint: btm.core.sha256_str_digest("missing")
+                    detail: "SQLite database target '$identity' not found"
+                }
+            }
+            if !path_exists_safe(db_path) {
+                return btm.core.ReadinessCheck {
+                    target_identity: identity.clone()
+                    ready: false
+                    schema_fingerprint: btm.core.sha256_str_digest("missing")
+                    detail: "SQLite database file not found on disk"
+                }
+            }
+            match try check_integrity_and_schema_ro(db_path, false) {
+                .Ok((_, schema_fp)) => btm.core.ReadinessCheck {
+                    target_identity: identity.clone()
+                    ready: true
+                    schema_fingerprint: schema_fp
+                    detail: "SQLite database passed PRAGMA integrity_check"
+                }
+                .Err(err) => btm.core.ReadinessCheck {
+                    target_identity: identity.clone()
+                    ready: false
+                    schema_fingerprint: btm.core.sha256_str_digest("corrupt")
+                    detail: "SQLite readiness check failed: $err"
+                }
+            }
+        }
+    }
+
+    fn check_quiesce_readiness(
+        source_identity: str,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.DbQuiesceReadiness fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            fencing.verify_against(st.source_identity, st.current_generation)?
+            if source_identity != st.source_identity {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "check_quiesce_readiness source '$source_identity' does not match adapter source '${st.source_identity}'"
+                }
+            }
+            match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
+                .Idle => btm.core.DbQuiesceReadiness.ReadyToFreeze
+                .ActiveWriter { detail, .. } => btm.core.DbQuiesceReadiness.RefusedActiveWriters {
+                    count: 1
+                    reason: "active SQLite writer detected via separate-connection probe: $detail"
+                }
+                .Corrupt { detail, .. } => btm.core.DbQuiesceReadiness.Unavailable {
+                    reason: "source SQLite database failed preflight: $detail"
+                }
+                .NotFound { detail, .. } | .Error { detail, .. } => btm.core.DbQuiesceReadiness.Unavailable {
+                    reason: "source SQLite database unavailable: $detail"
+                }
+            }
+        }
+    }
+
+    fn capture(req: btm.core.CaptureRequest) -> btm.core.CaptureOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            btm.core.validate_adapter_capture_binding(
+                st.source_identity,
+                req.source_identity,
+                req.staging_destination,
+                req.fencing,
+                st.current_generation,
+                [.StagingDir],
+            )?
+
+            let staging_id = req.staging_destination.destination_identity
+            let staging_dir = resolve_staging_dir_path(st, staging_id)
+            if paths_alias_on_disk(staging_dir, st.source_db_path) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging destination path aliases source SQLite database"
+                }
+            }
+
+            let stage_marker_path = ownership_sidecar_path(staging_dir)
+            if is_symlink_path(staging_dir) || is_symlink_path(stage_marker_path) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "refusing symbolic link at staging destination '$staging_id'"
+                }
+            }
+            if path_exists_safe(stage_marker_path) {
+                let occ_owner = match try read_ownership_sidecar(stage_marker_path) {
+                    .Ok(sc) => sc.ownership.owner.owner_id
+                    .Err(_) => "unknown"
+                }
+                return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                    destination_identity: staging_id.clone()
+                    current_owner_id: occ_owner
+                    reason: "staging destination '$staging_id' already occupied"
+                }
+            }
+
+            // 1. Separate-connection active-writer probe BEFORE opening backup reader.
+            match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
+                .Idle => ()
+                .ActiveWriter { detail, .. } => {
+                    return btm.core.CaptureOutcome.RefusedActiveWriters {
+                        active_writer_count: 1
+                        reason: "active SQLite writer detected on separate connection: $detail"
+                    }
+                }
+                .Corrupt { detail, .. } => {
+                    return btm.core.CaptureOutcome.CorruptSource {
+                        reason: "source SQLite database is corrupt: $detail"
+                    }
+                }
+                .NotFound { detail, .. } => {
+                    fail btm.core.AdapterError.NotFound { resource: detail }
+                }
+                .Error { detail, .. } => {
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "SQLite writer probe failed: $detail"
+                    }
+                }
+            }
+
+            // Verify source file is non-empty and carries SQLite 3 header magic.
+            let src_bytes_probe = try {
+                std.sys.Fs.read(st.source_db_path)?
+            } catch {
+                err => fail btm.core.AdapterError.NotFound {
+                    resource: "source DB '${st.source_db_path}': $err"
+                }
+            }
+            if !has_sqlite3_header_magic(src_bytes_probe) {
+                return btm.core.CaptureOutcome.CorruptSource {
+                    reason: "source SQLite file is empty, truncated, or missing SQLite 3 header magic"
+                }
+            }
+
+            // 2. Prepare staging directory and disposable backup destination path.
+            let seq = st.next_art_seq
+            st.next_art_seq = seq + 1
+            let rel = "db/sqlite_backup_$seq.sqlite"
+            let backup_dir = std.path.normalize("${staging_dir}/db")
+            let backup_path = std.path.normalize("${staging_dir}/$rel")
+            if paths_alias_on_disk(backup_path, st.source_db_path) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging backup file path aliases source SQLite database"
+                }
+            }
+            try {
+                std.sys.Fs.make_dir_all(backup_dir)?
+            } catch {
+                err => fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.make_staging_dir"
+                    reason: "failed to create staging directory '$backup_dir': $err"
+                }
+            }
+            // Remove any leftover file at backup_path before backup_init.
+            let _ = try_remove_temp_file(backup_path)
+            let _ = try_remove_temp_file("${backup_path}-wal")
+            let _ = try_remove_temp_file("${backup_path}-shm")
+            let _ = try_remove_temp_file("${backup_path}-journal")
+
+            // 3. Online Backup API with bounded retries, requiring BOTH step_rc == SQLITE_DONE
+            //    AND finish_rc == SQLITE_OK and EXACTLY ONE sqlite3_backup_finish.
+            let backup_report = {
+                let src_conn = try {
+                    btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
+                } catch {
+                    err => {
+                        let _ = try_remove_temp_file(backup_path)
+                        fail map_ffi_error("capture.open_source", err)
+                    }
+                }
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move src_conn)
+
+                let dst_conn = try {
+                    btm.adapter.sqlite_ffi.SqliteEngine.open(backup_path, .ReadWriteCreate, 50i32)?
+                } catch {
+                    err => {
+                        let _ = try_remove_temp_file(backup_path)
+                        fail map_ffi_error("capture.open_dest", err)
+                    }
+                }
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move dst_conn)
+
+                btm.adapter.sqlite_ffi.SqliteEngine.backup_connections(
+                    src_conn,
+                    dst_conn,
+                    st.backup_pages_per_step,
+                    st.backup_max_retries,
+                    st.backup_retry_sleep_ms,
+                )
+            }
+
+            if !backup_report.is_complete_success() {
+                let _ = try_remove_temp_file(backup_path)
+                let _ = try_remove_temp_file("${backup_path}-wal")
+                let _ = try_remove_temp_file("${backup_path}-shm")
+                let _ = try_remove_temp_file("${backup_path}-journal")
+                let step_primary = backup_report.step_rc & 255i32
+                let fin_primary = backup_report.finish_rc & 255i32
+                if step_primary == btm.adapter.sqlite_ffi.SQLITE_BUSY
+                    || step_primary == btm.adapter.sqlite_ffi.SQLITE_LOCKED
+                    || fin_primary == btm.adapter.sqlite_ffi.SQLITE_BUSY
+                    || fin_primary == btm.adapter.sqlite_ffi.SQLITE_LOCKED
+                {
+                    return btm.core.CaptureOutcome.RefusedActiveWriters {
+                        active_writer_count: 1
+                        reason: "SQLite Online Backup interrupted by active writer (step_rc=${backup_report.step_rc}, finish_rc=${backup_report.finish_rc}): ${backup_report.detail}"
+                    }
+                }
+                if step_primary == btm.adapter.sqlite_ffi.SQLITE_CORRUPT
+                    || step_primary == btm.adapter.sqlite_ffi.SQLITE_NOTADB
+                    || fin_primary == btm.adapter.sqlite_ffi.SQLITE_CORRUPT
+                    || fin_primary == btm.adapter.sqlite_ffi.SQLITE_NOTADB
+                {
+                    return btm.core.CaptureOutcome.CorruptSource {
+                        reason: "SQLite Online Backup detected corrupt source (step_rc=${backup_report.step_rc}, finish_rc=${backup_report.finish_rc}): ${backup_report.detail}"
+                    }
+                }
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.online_backup"
+                    reason: "SQLite Online Backup incomplete (init_ok=${backup_report.init_ok}, finish_calls=${backup_report.finish_calls}, step_rc=${backup_report.step_rc}, finish_rc=${backup_report.finish_rc}, normalize_rc=${backup_report.normalize_rc}): ${backup_report.detail}"
+                }
+            }
+
+            // 4. Strictly SQLITE_OPEN_READONLY PRAGMA integrity_check + canonical schema extraction
+            //    on the self-contained destination backup file.
+            let check_res = try check_integrity_and_schema_ro(backup_path, true)
+            let .Ok((_, schema_fp)) = check_res else {
+                let _ = try_remove_temp_file(backup_path)
+                return btm.core.CaptureOutcome.CorruptSource {
+                    reason: "captured SQLite backup failed PRAGMA integrity_check"
+                }
+            }
+
+            // 5. Compute real SHA-256 over the destination backup bytes.
+            let backup_bytes = try {
+                std.sys.Fs.read(backup_path)?
+            } catch {
+                err => {
+                    let _ = try_remove_temp_file(backup_path)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "capture.read_backup"
+                        reason: "failed to read captured backup '$backup_path': $err"
+                    }
+                }
+            }
+            if !has_sqlite3_header_magic(backup_bytes) {
+                let _ = try_remove_temp_file(backup_path)
+                return btm.core.CaptureOutcome.CorruptSource {
+                    reason: "captured SQLite backup file is empty or missing SQLite 3 header magic"
+                }
+            }
+            let sz = backup_bytes.len()
+            let digest = btm.core.sha256_hex_digest(backup_bytes)
+
+            // Persist staging ownership marker atomically.
+            write_ownership_sidecar_atomic(
+                stage_marker_path,
+                OwnershipSidecar {
+                    version: OWNERSHIP_SIDECAR_VERSION
+                    ownership: req.staging_destination.ownership.clone()
+                    ownership_lost: false
+                    cleanup_attempts: 0
+                },
+            )?
+            st.staged_dirs.insert(staging_id.clone(), staging_dir)
+            let _ = st.cleaned_history.remove(staging_id)
+
+            let art = btm.core.ArtifactEntry {
+                artifact_id: "art_sqlite_$seq"
+                kind: .SqliteBackup
+                logical_name: "sqlite-primary"
+                relative_path: rel.clone()
+                digest: digest.clone()
+                size_bytes: sz
+                required: true
+                verified: true
+                redacted: true
+                locator: .StagedBlob {
+                    staging_root_id: staging_id.clone()
+                    relative_path: rel
+                    content_digest: digest
+                    size_bytes: sz
+                }
+                schema_fingerprint: .Some(schema_fp.clone())
+            }
+            btm.core.CaptureOutcome.Captured {
+                artifact: art
+                schema_fingerprint: schema_fp
+            }
+        }
+    }
+
+    fn validate_artifact(
+        artifact: btm.core.ArtifactEntry,
+    ) -> btm.core.ArtifactValidation fails { btm.core.AdapterError } {
+        btm.core.validate_artifact_for_adapter(artifact, [.SqliteBackup])?
+        std.sync.Shared.with_mutex(state) { st =>
+            let .Some(expected_schema_fp) = artifact.schema_fingerprint else {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "artifact.schema_fingerprint"
+                    reason: "SqliteBackup artifact missing required schema_fingerprint"
+                }
+            }
+            let .StagedBlob { staging_root_id, relative_path, content_digest, size_bytes } = artifact.locator else {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "artifact.locator"
+                    reason: "SqliteBackup artifact requires ArtifactLocator.StagedBlob"
+                }
+            }
+            let staging_dir = resolve_staging_dir_path(st, staging_root_id)
+            let full_path = std.path.normalize("${staging_dir}/$relative_path")
+            let read_res = try std.sys.Fs.read(full_path)
+            let .Ok(bytes) = read_res else {
+                return btm.core.ArtifactValidation {
+                    artifact_id: artifact.artifact_id.clone()
+                    valid: false
+                    computed_digest: btm.core.sha256_str_digest("missing")
+                    schema_fingerprint: expected_schema_fp.clone()
+                    reason: "staged SQLite backup file not found at '$full_path'"
+                }
+            }
+
+            let computed = btm.core.sha256_hex_digest(bytes)
+            if bytes.is_empty() || bytes.len() != artifact.size_bytes || bytes.len() != size_bytes {
+                return btm.core.ArtifactValidation {
+                    artifact_id: artifact.artifact_id.clone()
+                    valid: false
+                    computed_digest: computed
+                    schema_fingerprint: expected_schema_fp.clone()
+                    reason: "SQLite backup size ${bytes.len()} does not match expected ${artifact.size_bytes} bytes"
+                }
+            }
+            if computed != artifact.digest || computed != content_digest {
+                return btm.core.ArtifactValidation {
+                    artifact_id: artifact.artifact_id.clone()
+                    valid: false
+                    computed_digest: computed
+                    schema_fingerprint: expected_schema_fp.clone()
+                    reason: "SQLite backup SHA-256 digest mismatch"
+                }
+            }
+            if !has_sqlite3_header_magic(bytes) {
+                return btm.core.ArtifactValidation {
+                    artifact_id: artifact.artifact_id.clone()
+                    valid: false
+                    computed_digest: computed
+                    schema_fingerprint: expected_schema_fp.clone()
+                    reason: "SQLite backup file missing valid SQLite 3 header magic"
+                }
+            }
+
+            // Open strictly SQLITE_OPEN_READONLY and verify PRAGMA integrity_check == "ok" + schema_fingerprint.
+            match try check_integrity_and_schema_ro(full_path, true) {
+                .Ok((_, actual_schema_fp)) => {
+                    if actual_schema_fp != expected_schema_fp {
+                        return btm.core.ArtifactValidation {
+                            artifact_id: artifact.artifact_id.clone()
+                            valid: false
+                            computed_digest: computed
+                            schema_fingerprint: actual_schema_fp
+                            reason: "SQLite backup schema_fingerprint does not match artifact metadata"
+                        }
+                    }
+                    btm.core.ArtifactValidation {
+                        artifact_id: artifact.artifact_id.clone()
+                        valid: true
+                        computed_digest: computed
+                        schema_fingerprint: actual_schema_fp
+                        reason: "SQLite backup SHA-256, PRAGMA integrity_check, and schema_fingerprint verified"
+                    }
+                }
+                .Err(err) => btm.core.ArtifactValidation {
+                    artifact_id: artifact.artifact_id.clone()
+                    valid: false
+                    computed_digest: computed
+                    schema_fingerprint: expected_schema_fp.clone()
+                    reason: "SQLite PRAGMA integrity_check failed: $err"
+                }
+            }
+        }
+    }
+
+    fn restore_to_disposable(
+        req: btm.core.RestoreRequest,
+    ) -> btm.core.RestoreOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            if btm.core.check_adapter_restore_preconditions(
+                st.source_identity,
+                req.expected_source_identity,
+                req.destination,
+                req.fencing,
+                st.current_generation,
+                [.SqliteClone],
+                req.ownership_handoff,
+            )? is .Some(refusal) {
+                return refusal
+            }
+            let art = req.materialized.artifact
+            btm.core.validate_artifact_for_adapter(art, [.SqliteBackup])?
+
+            let dest_id = req.destination.destination_identity
+            let dest_path = resolve_fork_file_path(st, dest_id)
+            let dest_marker_path = ownership_sidecar_path(dest_path)
+            if is_symlink_path(dest_path)
+                || is_symlink_path(dest_marker_path)
+                || paths_alias_on_disk(dest_path, st.source_db_path)
+            {
+                return btm.core.RestoreOutcome.RefusedNotDisposable {
+                    destination_identity: dest_id.clone()
+                    reason: "disposable restore path '$dest_path' is a symlink or aliases live source SQLite database"
+                }
+            }
+
+            // Re-verify live on-disk occupancy & sidecar ownership marker before touching disk.
+            if check_live_destination_occupancy(dest_id, dest_path, req.ownership_handoff)? is .Some(refusal) {
+                return refusal
+            }
+
+            let .Some(art_schema) = art.schema_fingerprint else {
+                return btm.core.RestoreOutcome.MissingSchemaEvidence {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "artifact missing required schema_fingerprint"
+                }
+            }
+            let .Some(want_schema) = req.expected_schema_fingerprint else {
+                return btm.core.RestoreOutcome.MissingSchemaEvidence {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "expected_schema_fingerprint must be supplied so schema drift cannot be bypassed"
+                }
+            }
+
+            // Read backup payload EXCLUSIVELY from req.materialized (never staging dir) and verify SHA-256.
+            let (maybe_bytes, maybe_fail) = load_materialized_sqlite_bytes(st, req.materialized, req.checkpoint_id)
+            if maybe_fail is .Some(f) {
+                return f
+            }
+            let .Some(backup_bytes) = maybe_bytes else {
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "missing materialized SQLite backup bytes"
+                }
+            }
+            if !has_sqlite3_header_magic(backup_bytes) {
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "materialized SQLite payload is truncated or missing SQLite 3 header magic"
+                }
+            }
+
+            // Ensure parent directory exists and write verified bytes into a disposable temp file first.
+            if (try std.path.parent(dest_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+                try {
+                    std.sys.Fs.make_dir_all(parent_dir)?
+                } catch {
+                    err => fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.make_dir"
+                        reason: "failed to create disposable fork directory '$parent_dir': $err"
+                    }
+                }
+            }
+            let tmp_seq = st.next_tmp_seq
+            st.next_tmp_seq = tmp_seq + 1
+            let tmp_path = "${dest_path}.btm-restore-tmp-$tmp_seq"
+            try {
+                std.sys.Fs.write(tmp_path, backup_bytes)?
+            } catch {
+                err => {
+                    let _ = try_remove_temp_file(tmp_path)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.write_tmp"
+                        reason: "failed to write disposable SQLite temp file '$tmp_path': $err"
+                    }
+                }
+            }
+
+            // Run strictly SQLITE_OPEN_READONLY PRAGMA integrity_check and canonical schema check on temp file.
+            let check_res = try check_integrity_and_schema_ro(tmp_path, true)
+            let .Ok((_, actual_schema_fp)) = check_res else {
+                let _ = try_remove_temp_file(tmp_path)
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "restored SQLite backup failed PRAGMA integrity_check"
+                }
+            }
+            if actual_schema_fp != art_schema {
+                let _ = try_remove_temp_file(tmp_path)
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "restored SQLite schema_fingerprint diverges from artifact metadata"
+                }
+            }
+
+            // Enforce allow_schema_migration == false default before promoting disposable file.
+            if want_schema != art_schema && !req.allow_schema_migration {
+                let _ = try_remove_temp_file(tmp_path)
+                return btm.core.RestoreOutcome.RefusedMigrationRequired {
+                    current_schema: want_schema.clone()
+                    artifact_schema: art_schema.clone()
+                    reason: "schema mismatch requires explicit allow_schema_migration: true"
+                }
+            }
+
+            // Record source baseline digest BEFORE writing optional sentinel or promoting fork.
+            let src_baseline = compute_source_file_fingerprint(st.source_db_path)?
+
+            // Write and verify optional IsolationSentinel strictly inside the disposable temp DB.
+            let sentinel_ok = false
+            if req.sentinel is .Some(s) {
+                if (try s.validate()).is_err()
+                    || s.source_identity != st.source_identity
+                    || s.fork_identity != dest_id
+                {
+                    let _ = try_remove_temp_file(tmp_path)
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: "sentinel validation or source/fork identity binding failed"
+                    }
+                }
+                let write_res = try {
+                    let wconn = btm.adapter.sqlite_ffi.SqliteEngine.open(tmp_path, .ReadWrite, 50i32)?
+                    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move wconn)
+                    btm.adapter.sqlite_ffi.SqliteEngine.write_sentinel(
+                        wconn,
+                        btm.adapter.sqlite_ffi.SentinelWrite {
+                            sentinel_key: s.sentinel_key.clone()
+                            expected_value: s.expected_value.clone()
+                            source_identity: s.source_identity.clone()
+                            fork_identity: s.fork_identity.clone()
+                        },
+                    )?
+                }
+                if write_res.is_err() {
+                    let _ = try_remove_temp_file(tmp_path)
+                    let _ = try_remove_temp_file("${tmp_path}-wal")
+                    let _ = try_remove_temp_file("${tmp_path}-shm")
+                    let _ = try_remove_temp_file("${tmp_path}-journal")
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: "failed to persist isolation sentinel into disposable SQLite fork"
+                    }
+                }
+                let verify_read = try {
+                    let rconn = btm.adapter.sqlite_ffi.SqliteEngine.open(tmp_path, .ReadOnly, 50i32)?
+                    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move rconn)
+                    btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(rconn, s.sentinel_key)?
+                }
+                let .Ok(.Some(rec)) = verify_read else {
+                    let _ = try_remove_temp_file(tmp_path)
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: "isolation sentinel could not be read back from disposable SQLite fork"
+                    }
+                }
+                if rec.value != s.expected_value
+                    || rec.source_identity != s.source_identity
+                    || rec.fork_identity != s.fork_identity
+                {
+                    let _ = try_remove_temp_file(tmp_path)
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: "read-back isolation sentinel record did not match expected values"
+                    }
+                }
+                sentinel_ok = true
+            }
+
+            // Clean any temp journal sidecars before promoting temp DB atomically to dest_path.
+            let _ = try_remove_temp_file("${tmp_path}-wal")
+            let _ = try_remove_temp_file("${tmp_path}-shm")
+            let _ = try_remove_temp_file("${tmp_path}-journal")
+
+            // If replacing an existing owned clone via verified OwnershipHandoff, clear old WAL/SHM sidecars.
+            if req.ownership_handoff is .Some(_) {
+                try {
+                    remove_sqlite_wal_sidecars(dest_path)?
+                } catch {
+                    err => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.clear_handoff_sidecars"
+                            reason: "failed to remove prior clone WAL/SHM sidecars for '$dest_path': $err"
+                        }
+                    }
+                }
+            }
+            try {
+                std.sys.Fs.rename(tmp_path, dest_path)?
+            } catch {
+                err => {
+                    let _ = try_remove_temp_file(tmp_path)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.commit_file"
+                        reason: "failed to promote disposable SQLite fork '$dest_path': $err"
+                    }
+                }
+            }
+
+            // Persist live <dest>.btm-owner.json sidecar ownership marker atomically.
+            let marker_path = ownership_sidecar_path(dest_path)
+            write_ownership_sidecar_atomic(
+                marker_path,
+                OwnershipSidecar {
+                    version: OWNERSHIP_SIDECAR_VERSION
+                    ownership: req.destination.ownership.clone()
+                    ownership_lost: false
+                    cleanup_attempts: 0
+                },
+            )?
+
+            // Verify post-commit readiness on the final disposable file.
+            let ready_res = try check_integrity_and_schema_ro(dest_path, true)
+            let .Ok((_, final_schema_fp)) = ready_res else {
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check"
+                }
+            }
+
+            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                st.current_generation = req.fencing.generation
+            }
+            st.fork_paths.insert(dest_id.clone(), dest_path)
+            st.fork_source_baselines.insert(dest_id.clone(), src_baseline)
+            let _ = st.cleaned_history.remove(dest_id)
+
+            btm.core.RestoreOutcome.Restored {
+                destination_identity: dest_id.clone()
+                readiness: btm.core.ReadinessCheck {
+                    target_identity: dest_id.clone()
+                    ready: true
+                    schema_fingerprint: final_schema_fp
+                    detail: "disposable SQLite clone restored from published artifact, integrity-checked, and ownership-marked"
+                }
+                sentinel_verified: sentinel_ok
+            }
+        }
+    }
+
+    fn verify_isolation_sentinel(
+        sentinel: btm.core.IsolationSentinel,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.SentinelVerification fails { btm.core.AdapterError } {
+        sentinel.validate()?
+        std.sync.Shared.with_mutex(state) { st =>
+            fencing.verify_against(st.source_identity, st.current_generation)?
+            let src_now_res = try compute_source_file_fingerprint(st.source_db_path)
+            let baseline_match = match (src_now_res, st.fork_source_baselines.lookup(sentinel.fork_identity)) {
+                (.Ok(now_fp), .Some(base_fp)) => now_fp == base_fp
+                (.Ok(_), .None) => true
+                _ => false
+            }
+
+            // Verify source DB itself does NOT contain the sentinel row.
+            let src_sent_res = try {
+                let sconn = btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sconn)
+                btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(sconn, sentinel.sentinel_key)?
+            }
+            let source_has_sentinel = match src_sent_res {
+                .Ok(.Some(_)) => true
+                .Ok(.None) => false
+                .Err(_) => true
+            }
+            let source_untouched = baseline_match && !source_has_sentinel
+
+            if sentinel.source_identity != st.source_identity {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched
+                    reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source '${st.source_identity}'"
+                }
+            }
+            let .Some(fork_path) = resolve_existing_db_path(st, sentinel.fork_identity) else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched
+                    reason: "disposable SQLite fork '${sentinel.fork_identity}' not found"
+                }
+            }
+            if paths_alias_on_disk(st.source_db_path, fork_path) {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "fork database path aliases source SQLite database"
+                }
+            }
+
+            let fork_sent_res = try {
+                let fconn = btm.adapter.sqlite_ffi.SqliteEngine.open(fork_path, .ReadOnlyWalSafe, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fconn)
+                btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(fconn, sentinel.sentinel_key)?
+            }
+            let .Ok(.Some(rec)) = fork_sent_res else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched
+                    reason: "isolation sentinel row missing or unreadable in disposable SQLite fork"
+                }
+            }
+            let row_matches = rec.value == sentinel.expected_value
+                && rec.source_identity == sentinel.source_identity
+                && rec.fork_identity == sentinel.fork_identity
+            let verified = row_matches && source_untouched
+            btm.core.SentinelVerification {
+                sentinel_key: sentinel.sentinel_key.clone()
+                verified
+                observed_fork_identity: rec.fork_identity
+                source_untouched
+                reason: if verified {
+                    "SQLite isolation sentinel verified in disposable fork and source DB stayed untouched"
+                } else if !row_matches {
+                    "SQLite isolation sentinel value or identity mismatch in disposable fork"
+                } else {
+                    "source SQLite database was modified or received sentinel row"
+                }
+            }
+        }
+    }
+
+    fn diff_state(
+        left_identity: str,
+        right_identity: str,
+    ) -> btm.core.DbDiffSummary fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let .Some(left_path) = resolve_existing_db_path(st, left_identity) else {
+                fail btm.core.AdapterError.NotFound { resource: left_identity.clone() }
+            }
+            let .Some(right_path) = resolve_existing_db_path(st, right_identity) else {
+                fail btm.core.AdapterError.NotFound { resource: right_identity.clone() }
+            }
+            if !path_exists_safe(left_path) {
+                fail btm.core.AdapterError.NotFound { resource: left_identity.clone() }
+            }
+            if !path_exists_safe(right_path) {
+                fail btm.core.AdapterError.NotFound { resource: right_identity.clone() }
+            }
+            compute_sqlite_diff(
+                DiffTarget { identity: left_identity.clone(), path: left_path },
+                DiffTarget { identity: right_identity.clone(), path: right_path },
+            )?
+        }
+    }
+
+    fn cleanup_owned(
+        req: btm.core.CleanupRequest,
+    ) -> btm.core.CleanupOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            req.fencing.verify_against(st.source_identity, st.current_generation)?
+            let rid = req.ownership.resource_identity
+            let is_staging = req.ownership.resource_kind is .StagingDir
+            let target_path = if is_staging {
+                resolve_staging_dir_path(st, rid)
+            } else {
+                resolve_fork_file_path(st, rid)
+            }
+
+            let marker_path = ownership_sidecar_path(target_path)
+            // Never permit deleting the live source SQLite database or following symlinks.
+            if rid == st.source_identity
+                || is_symlink_path(target_path)
+                || is_symlink_path(marker_path)
+                || paths_alias_on_disk(target_path, st.source_db_path)
+            {
+                return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                    resource_identity: rid.clone()
+                    reason: "refusing to delete live source SQLite database or symbolic link"
+                }
+            }
+
+            let marker_exists = path_exists_safe(marker_path)
+            let target_exists = path_exists_safe(target_path)
+
+            if !marker_exists {
+                if target_exists {
+                    // Foreign/unowned file on disk with no ownership sidecar: refuse without touching!
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "target '$rid' exists without a Time Machine ownership marker; refusing to touch foreign file"
+                    }
+                }
+                if st.cleaned_history.contains(rid) {
+                    return btm.core.CleanupOutcome.AlreadyCleaned {
+                        resource_identity: rid.clone()
+                    }
+                }
+                return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                    resource_identity: rid.clone()
+                    reason: "resource '$rid' has no live Time Machine ownership marker"
+                }
+            }
+
+            // Re-verify live on-disk sidecar marker (owner_id, resource_identity, generation, ownership_lost == false).
+            let sidecar_res = try read_ownership_sidecar(marker_path)
+            let .Ok(sidecar) = sidecar_res else {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: req.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: req.ownership.owner.clone()
+                        generation: req.ownership.generation
+                        reason: "live ownership sidecar marker is corrupt; preserving resource for operator reclaim"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+
+            if sidecar.ownership_lost {
+                return btm.core.CleanupOutcome.OwnershipLost {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "live sidecar ownership marker reports ownership_lost=true; preserving resource for operator reclaim"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+
+            if !sidecar.ownership.matches(req.ownership) {
+                return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                    resource_identity: rid.clone()
+                    reason: "live sidecar ownership marker does not match presented owner_id, resource_identity, kind, or generation; preserving file"
+                }
+            }
+
+            // Delete target DB (+ -wal/-shm/-journal) or staging directory BEFORE deleting marker LAST.
+            let del_res = try {
+                if is_staging {
+                    if std.sys.Fs.exists(target_path)? {
+                        std.sys.Fs.remove_tree(target_path)?
+                    }
+                } else {
+                    remove_file_if_exists(target_path)?
+                    remove_sqlite_wal_sidecars(target_path)?
+                }
+                remove_file_if_exists(marker_path)?
+            }
+            if del_res is .Err(io_err) {
+                return btm.core.CleanupOutcome.TransientFailure {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: sidecar.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "transient filesystem error during owned SQLite cleanup: $io_err"
+                        cause: .TransientFailure {
+                            retryable: true
+                            retry_count: req.attempt_number
+                        }
+                    }
+                }
+            }
+
+            if is_staging {
+                let _ = st.staged_dirs.remove(rid)
+            } else {
+                let _ = st.fork_paths.remove(rid)
+                let _ = st.fork_source_baselines.remove(rid)
+            }
+            let _ = st.cleaned_history.insert(rid.clone())
+            btm.core.CleanupOutcome.Cleaned {
+                resource_identity: rid.clone()
+            }
+        }
+    }
+}

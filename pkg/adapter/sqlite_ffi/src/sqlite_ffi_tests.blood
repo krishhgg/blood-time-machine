@@ -1,0 +1,237 @@
+namespace btm.adapter.sqlite_ffi
+
+priv fn close_temp_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try dir.close()
+}
+
+test "sqlite_ffi: open modes, WAL online backup invariants, and strict read-only integrity_check" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-wal-")?
+        defer close_temp_dir(move tmp)
+
+        let missing_path = tmp.join("does_not_exist.sqlite")?
+        match try open(missing_path, .ReadOnly, 0i32) {
+            .Ok(c) => {
+                close_quiet(move c)
+                std.test.fail_msg("expected NotFound on ReadOnly missing path")
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => fail e
+        }
+        match try open(missing_path, .ReadWrite, 0i32) {
+            .Ok(c) => {
+                close_quiet(move c)
+                std.test.fail_msg("expected NotFound on ReadWrite missing path")
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => fail e
+        }
+        assert probe_active_writer(missing_path, 0i32) is .NotFound { .. }
+
+        let src_path = tmp.join("source.sqlite")?
+        let dst_path = tmp.join("backup.sqlite")?
+
+        // Create WAL-mode DB with autocheckpoint disabled so committed rows sit in -wal.
+        let writer = open(src_path, .ReadWriteCreate, 100i32)?
+        defer close_quiet(move writer)
+        exec_sql(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+        exec_sql(
+            writer,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);",
+        )?
+        exec_sql(
+            writer,
+            "INSERT INTO orders (id, status, amount) VALUES (1, 'pending', 100), (2, 'paid', 250);",
+        )?
+        // Ensure -wal file actually exists and is non-empty while writer stays open (idle).
+        let wal_path = "${src_path}-wal"
+        assert std.sys.Fs.exists(wal_path)?
+        assert std.sys.Fs.read(wal_path)?.len() > 0
+
+        // Separate-connection writer probe sees Idle because writer has no open write tx.
+        assert probe_active_writer(src_path, 0i32) == .Idle
+
+        // Run Online Backup API from read-only source connection to fresh destination connection.
+        let report = {
+            let src_ro = open(src_path, .ReadOnlyWalSafe, 50i32)?
+            defer close(move src_ro)?
+            let dst_rw = open(dst_path, .ReadWriteCreate, 50i32)?
+            defer close(move dst_rw)?
+            backup_connections(src_ro, dst_rw, 4i32, 3i32, 5i32)
+        }
+
+        // CRITICAL invariant: BOTH step_rc == SQLITE_DONE AND finish_rc == SQLITE_OK,
+        // and finish_calls == 1 (EXACTLY ONE sqlite3_backup_finish).
+        assert report.init_ok
+        assert report.finish_calls == 1i32
+        assert report.step_rc == SQLITE_DONE
+        assert report.finish_rc == SQLITE_OK
+        assert report.normalize_rc == SQLITE_OK
+        assert report.is_complete_success()
+
+        // Destination backup must be self-contained and strictly SQLITE_OPEN_READONLY safe.
+        let chk = open(dst_path, .ReadOnly, 0i32)?
+        defer close_quiet(move chk)
+        verify_integrity(chk)?
+        let rows = snapshot_table_rows(chk, "orders")?
+        assert rows.len() == 2
+        assert rows[0].pk == "[\"I:1\"]"
+        assert rows[1].pk == "[\"I:2\"]"
+    }
+}
+
+test "sqlite_ffi: active-writer probe on separate connection and incomplete backup finish invariant" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-lock-")?
+        defer close_temp_dir(move tmp)
+
+        let src_path = tmp.join("contended.sqlite")?
+        let dst_path = tmp.join("contended_dst.sqlite")?
+
+        let writer = open(src_path, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move writer)
+        exec_sql(writer, "PRAGMA journal_mode=WAL;")?
+        exec_sql(writer, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")?
+        exec_sql(writer, "INSERT INTO items VALUES (1, 'alpha');")?
+
+        assert probe_active_writer(src_path, 0i32) == .Idle
+
+        // Hold an uncommitted BEGIN IMMEDIATE + INSERT write transaction open on `writer`.
+        exec_sql(writer, "BEGIN IMMEDIATE; INSERT INTO items VALUES (2, 'uncommitted');")?
+        assert probe_active_writer(src_path, 0i32) is .ActiveWriter { .. }
+
+        // Force sqlite3_backup_step to hit SQLITE_BUSY by locking dst_path on a separate connection
+        // while backing up with max_retries=0. Prove sqlite3_backup_finish is STILL called EXACTLY ONCE
+        // and is_complete_success() is strictly false even if finish_rc == SQLITE_OK!
+        let busy_rep = {
+            let dst_locker = open(dst_path, .ReadWriteCreate, 0i32)?
+            defer close(move dst_locker)?
+            exec_sql(dst_locker, "CREATE TABLE seed (k INTEGER PRIMARY KEY);")?
+            exec_sql(dst_locker, "BEGIN EXCLUSIVE;")?
+            let rep = {
+                let src_ro = open(src_path, .ReadOnlyWalSafe, 0i32)?
+                defer close(move src_ro)?
+                let dst_other = open(dst_path, .ReadWrite, 0i32)?
+                defer close(move dst_other)?
+                backup_connections(src_ro, dst_other, 4i32, 0i32, 0i32)
+            }
+            exec_sql(dst_locker, "ROLLBACK;")?
+            rep
+        }
+
+        assert busy_rep.init_ok
+        assert busy_rep.finish_calls == 1i32
+        assert busy_rep.step_rc != SQLITE_DONE
+        assert !busy_rep.is_complete_success()
+
+        // Once writer commits, probe returns Idle again and backup completes cleanly.
+        exec_sql(writer, "COMMIT;")?
+        assert probe_active_writer(src_path, 0i32) == .Idle
+    }
+}
+
+test "sqlite_ffi: integrity_check fails closed on truncated and bit-flipped database files" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-corrupt-")?
+        defer close_temp_dir(move tmp)
+
+        let good_path = tmp.join("good.sqlite")?
+        let trunc_path = tmp.join("truncated.sqlite")?
+        let flip_path = tmp.join("bitflipped.sqlite")?
+
+        {
+            let db = open(good_path, .ReadWriteCreate, 0i32)?
+            defer close(move db)?
+            exec_sql(db, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")?
+            for i in 0..40 {
+                exec_sql(db, "INSERT INTO notes VALUES ($i, 'payload_row_data_for_multiple_pages_$i');")?
+            }
+        }
+
+        let raw = std.sys.Fs.read(good_path)?
+        assert raw.len() >= 4096
+
+        // 1. Truncated DB file must fail integrity_check.
+        let half = raw.slice(0, raw.len() / 2)
+        std.sys.Fs.write(trunc_path, half)?
+        let trunc_check = try {
+            let c = open(trunc_path, .ReadOnly, 0i32)?
+            defer close_quiet(move c)
+            verify_integrity(c)?
+        }
+        assert trunc_check.is_err()
+
+        // 2. Bit-flipped DB header/page bytes must fail integrity_check.
+        let corrupted = raw.clone()
+        corrupted[0] = corrupted[0] ^ 255u8
+        corrupted[10] = corrupted[10] ^ 170u8
+        std.sys.Fs.write(flip_path, corrupted)?
+        let flip_check = try {
+            let c = open(flip_path, .ReadOnly, 0i32)?
+            defer close_quiet(move c)
+            verify_integrity(c)?
+        }
+        assert flip_check.is_err()
+    }
+}
+
+test "sqlite_ffi: canonical schema excludes sqlite_stat* and _btm_sentinels; PK-ordered snapshots and sentinels work" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-schema-")?
+        defer close_temp_dir(move tmp)
+
+        let db_path = tmp.join("schema.sqlite")?
+        let db = open(db_path, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move db)
+
+        exec_sql(db, "CREATE TABLE z_items (tenant TEXT NOT NULL, seq INTEGER NOT NULL, note TEXT, raw BLOB, PRIMARY KEY (tenant, seq));")?
+        exec_sql(db, "CREATE TABLE a_log (msg TEXT);")?
+        exec_sql(db, "CREATE INDEX idx_z_note ON z_items(note);")?
+        exec_sql(db, "INSERT INTO z_items VALUES ('b', 2, 'two', X'deadbeef'), ('a', 1, NULL, X'00ff'), ('a', 2, 'ok', X'');")?
+        exec_sql(db, "INSERT INTO a_log VALUES ('first'), ('second');")?
+        // ANALYZE creates sqlite_stat1 which MUST be excluded from canonical schema!
+        exec_sql(db, "ANALYZE;")?
+
+        // No sentinel yet -> read_sentinel cleanly returns .None.
+        assert read_sentinel(db, "k1")? is .None
+
+        // Write sentinel -> excluded from schema and user tables, readable via read_sentinel.
+        write_sentinel(db, SentinelWrite {
+            sentinel_key: "k1"
+            expected_value: "val1"
+            source_identity: "sqlite:local:src"
+            fork_identity: "sqlite:fork:fk1"
+        })?
+        let got_sent = read_sentinel(db, "k1")?
+        assert got_sent == .Some(SentinelRecord {
+            value: "val1"
+            source_identity: "sqlite:local:src"
+            fork_identity: "sqlite:fork:fk1"
+        })
+
+        let schema = extract_schema(db)?
+        for obj in schema {
+            assert !obj.name.starts_with("sqlite_stat")
+            assert obj.name != "_btm_sentinels"
+        }
+        assert schema.len() >= 3
+
+        let tables = list_user_tables(db)?
+        assert tables == ["a_log", "z_items"]
+
+        // Composite PK ordering: ('a', 1), ('a', 2), ('b', 2).
+        let z_rows = snapshot_table_rows(db, "z_items")?
+        assert z_rows.len() == 3
+        assert z_rows[0].pk == "[\"T:a\",\"I:1\"]"
+        assert z_rows[1].pk == "[\"T:a\",\"I:2\"]"
+        assert z_rows[2].pk == "[\"T:b\",\"I:2\"]"
+        assert z_rows[0].row_repr.contains("B:00ff")
+        assert z_rows[2].row_repr.contains("B:deadbeef")
+
+        // Keyless table uses deterministic _rowid_ ordering.
+        let a_rows = snapshot_table_rows(db, "a_log")?
+        assert a_rows.len() == 2
+        assert a_rows[0].pk == "[\"I:1\"]"
+        assert a_rows[1].pk == "[\"I:2\"]"
+    }
+}

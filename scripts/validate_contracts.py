@@ -123,6 +123,14 @@ def validate_against_schema(
                     f"string length {len(instance)} < minLength {schema['minLength']}",
                 )
             )
+        if "maxLength" in schema and len(instance) > schema["maxLength"]:
+            errors.append(
+                SchemaError(
+                    path,
+                    "maxLength",
+                    f"string length {len(instance)} > maxLength {schema['maxLength']}",
+                )
+            )
         if "pattern" in schema:
             pat = schema["pattern"]
             # Python's `$` matches before a trailing newline; ECMA-262 JSON Schema does not.
@@ -271,15 +279,42 @@ def classify_error(err: SchemaError) -> str:
         return "status_ok_mismatch"
     if err.path == "$.verdict" and err.keyword == "required":
         return "missing_verification_verdict"
-    if err.path.startswith("$.correlation_ids.") and err.keyword == "pattern":
+    if err.path.startswith("$.correlation_ids.") and err.keyword in {
+        "pattern",
+        "not",
+        "minLength",
+        "maxLength",
+    }:
         return "invalid_id"
     if err.path.endswith(".provisional") and err.keyword == "const":
         return "non_provisional_sibling_provider"
+    if err.path in {
+        "$.correlation_only",
+        "$.forward_to_non_allowlisted_origins",
+        "$.include_credentials",
+    } and err.keyword == "const":
+        return "trust_policy_violation"
+    if err.path.startswith("$.allowlisted_origins[") and err.keyword in {
+        "pattern",
+        "not",
+        "minLength",
+        "maxLength",
+    }:
+        return "trust_policy_violation"
     if err.keyword == "required":
         return "missing_required_field"
     if err.keyword == "additionalProperties":
         return "unknown_field"
-    if err.keyword in {"minimum", "maximum", "minLength", "pattern", "type", "enum"}:
+    if err.keyword in {
+        "minimum",
+        "maximum",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "type",
+        "enum",
+        "not",
+    }:
         return "invalid_field"
     return err.keyword
 
@@ -290,12 +325,16 @@ def load_schema() -> dict[str, Any]:
 
 
 def validate_target(instance: Any, target: str, root_schema: dict[str, Any]) -> list[SchemaError]:
-    if target == "Envelope":
-        subschema = {"$ref": "#/$defs/Envelope"}
-    elif target == "MutationApproval":
-        subschema = {"$ref": "#/$defs/MutationApproval"}
-    else:
+    allowed_targets = {
+        "Envelope",
+        "MutationApproval",
+        "RunScope",
+        "CarrierConflict",
+        "CarrierTrustPolicy",
+    }
+    if target not in allowed_targets:
         raise ValueError(f"unsupported schema target: {target!r}")
+    subschema = {"$ref": f"#/$defs/{target}"}
     return validate_against_schema(instance, subschema, root_schema)
 
 
@@ -314,6 +353,157 @@ def _optional_jsonschema_check(
     }
     validator = jsonschema.Draft202012Validator(subschema)
     return True, validator.is_valid(instance)
+
+
+def _envelope_with_ids(correlation_ids: dict[str, Any], command: str = "fork") -> dict[str, Any]:
+    env: dict[str, Any] = {
+        "contract": "blood-suite/v1",
+        "schema_version": "1.0.0",
+        "product": "time-machine",
+        "command": command,
+        "status": "ok",
+        "ok": True,
+        "correlation_ids": correlation_ids,
+    }
+    if command == "verify":
+        env["verdict"] = "pass"
+    return env
+
+
+def check_id_grammar_boundaries(root_schema: dict[str, Any]) -> tuple[int, int, int]:
+    """Verify every agreed wire ID boundary in both stdlib validator and jsonschema."""
+    opaque_fields = ("project_id", "worktree_id", "preview_id", "run_id", "request_id")
+    valid_opaque_values = [
+        "a",
+        "Z",
+        "0",
+        "a" + "._~-09Az" * 15 + "a123456",  # exact length 128
+        "AbC",
+        "abc",
+        "req_001",
+        "run_replay_002",
+        "prv_demo_01",
+        "proj.demo~01-a_b",
+    ]
+    assert len(valid_opaque_values[3]) == 128
+
+    invalid_opaque_values = [
+        "",
+        "a" * 129,
+        ".leading_dot",
+        "_leading_underscore",
+        "~leading_tilde",
+        "-leading_hyphen",
+        "has space",
+        " leading",
+        "trailing ",
+        "猫",
+        "proj_猫",
+        "has\ttab",
+        "has\x00nul",
+        "has\x07bell",
+        "has\x1funit",
+        "has\x7fdel",
+        "trailing_newline\n",
+        "a\n",
+        "localhost:3000",
+    ]
+
+    cases: list[tuple[str, dict[str, Any], bool, str | None]] = []
+
+    # Optional project_id & standalone operation
+    cases.append(("standalone_no_sibling_ids", _envelope_with_ids({}), True, None))
+    cases.append(
+        ("optional_project_id_only", _envelope_with_ids({"project_id": "proj_standalone-01"}), True, None)
+    )
+
+    # Opaque ID boundaries across all 5 sibling-owned fields
+    for field in opaque_fields:
+        for idx, val in enumerate(valid_opaque_values):
+            cases.append((f"{field}_valid_{idx}", _envelope_with_ids({field: val}), True, None))
+        for idx, val in enumerate(invalid_opaque_values):
+            cases.append((f"{field}_invalid_{idx}", _envelope_with_ids({field: val}), False, "invalid_id"))
+
+    # Case preservation check: AbC and abc are both valid and distinct
+    env_upper = _envelope_with_ids({"project_id": "AbC"})
+    env_lower = _envelope_with_ids({"project_id": "abc"})
+    if env_upper["correlation_ids"]["project_id"] == env_lower["correlation_ids"]["project_id"]:
+        raise AssertionError("opaque ID case preservation check failed")
+
+    # W3C trace_id boundaries
+    for idx, val in enumerate(
+        [
+            "4bf92f3577b34da6a3ce929d0e0e4736",
+            "00000000000000000000000000000001",
+            "ffffffffffffffffffffffffffffffff",
+        ]
+    ):
+        cases.append((f"trace_id_valid_{idx}", _envelope_with_ids({"trace_id": val}), True, None))
+
+    for idx, val in enumerate(
+        [
+            "00000000000000000000000000000000",
+            "4BF92F3577B34DA6A3CE929D0E0E4736",
+            "4bf92f3577b34da6a3ce929d0e0e473F",
+            "tr_span_0000001",
+            "4bf92f3577b34da6a3ce929d0e0e473",  # 31 chars
+            "4bf92f3577b34da6a3ce929d0e0e47360",  # 33 chars
+            "4bf92f3577b34da6a3ce929d0e0e473g",  # non-hex
+            "4bf92f3577b34da6a3ce929d0e0e4736\n",  # trailing newline
+            "4bf92f3577b34da6a3ce929d0e0e473\n",  # 31 hex + newline
+            " 4bf92f3577b34da6a3ce929d0e0e4736",
+            "",
+        ]
+    ):
+        cases.append((f"trace_id_invalid_{idx}", _envelope_with_ids({"trace_id": val}), False, "invalid_id"))
+
+    # Strict Time Machine canonical authority (no sibling prefix rewriting)
+    tm_rejects = [
+        ("checkpoint_devtools_ckpt", {"checkpoint_id": "ckpt_pre_submit_01"}, "save"),
+        ("checkpoint_localhost_chk", {"checkpoint_id": "chk_demo_01"}, "save"),
+        ("scenario_devtools_scen", {"scenario_id": "scen_checkout_01"}, "save"),
+        ("fork_devtools_fork", {"fork_id": "fork_candidate_01"}, "fork"),
+        ("verification_devtools_verif", {"verification_id": "verif_replay_01"}, "verify"),
+        ("cross_field_cp_in_vr", {"verification_id": "cp_baseline_0001"}, "verify"),
+        ("canonical_trailing_newline", {"checkpoint_id": "cp_baseline_0001\n"}, "save"),
+    ]
+    for label, ids, cmd in tm_rejects:
+        cases.append((label, _envelope_with_ids(ids, command=cmd), False, "invalid_id"))
+
+    checked = 0
+    jsonschema_checked = 0
+    failures = 0
+
+    for label, payload, expect_valid, expected_err in cases:
+        errs = validate_target(payload, "Envelope", root_schema)
+        is_valid = len(errs) == 0
+        used_lib, lib_valid = _optional_jsonschema_check(payload, "Envelope", root_schema)
+        if used_lib:
+            jsonschema_checked += 1
+            if lib_valid != is_valid:
+                print(
+                    f"FAIL: boundary {label}: stdlib ({is_valid}) disagreed with jsonschema ({lib_valid})",
+                    file=sys.stderr,
+                )
+                failures += 1
+        if expect_valid and not is_valid:
+            print(f"FAIL: boundary {label} unexpectedly failed: {errs}", file=sys.stderr)
+            failures += 1
+        elif not expect_valid:
+            if is_valid:
+                print(f"FAIL: boundary {label} unexpectedly passed", file=sys.stderr)
+                failures += 1
+            else:
+                reasons = {classify_error(e) for e in errs}
+                if expected_err and expected_err not in reasons:
+                    print(
+                        f"FAIL: boundary {label} failed with {sorted(reasons)}, expected {expected_err!r}",
+                        file=sys.stderr,
+                    )
+                    failures += 1
+        checked += 1
+
+    return checked, jsonschema_checked, failures
 
 
 def check_all_fixtures() -> int:
@@ -386,6 +576,43 @@ def check_all_fixtures() -> int:
                                 file=sys.stderr,
                             )
                             failures += 1
+                    if "reciprocal_cross_project_linkage" in rel:
+                        ids = data["correlation_ids"]
+                        providers = {
+                            p["provider_name"]: p for p in data.get("sibling_providers", [])
+                        }
+                        if (
+                            ids.get("project_id") != "proj_demo.app-01"
+                            or ids.get("preview_id") != "prv_demo_01"
+                            or ids.get("run_id") != "run_replay_002"
+                            or ids.get("request_id") != "req_001"
+                            or providers.get("blood-devtools", {}).get("provider_version") != "1.0.0-rc1"
+                            or providers.get("blood-devtools", {}).get("provisional") is not True
+                            or "049b936979eab33459af3f11a2e12b24efe734e0"
+                            not in providers.get("blood-devtools", {}).get("fixture_provenance", "")
+                            or providers.get("blood-localhost", {}).get("provider_version")
+                            != "blood-localhost/v1"
+                            or providers.get("blood-localhost", {}).get("provisional") is not True
+                            or "a1df0f934c74647e060dd116dafa54af3bf1663c"
+                            not in providers.get("blood-localhost", {}).get("fixture_provenance", "")
+                        ):
+                            print(
+                                f"FAIL: {rel} missing expected reciprocal linkage IDs or pinned provenance",
+                                file=sys.stderr,
+                            )
+                            failures += 1
+                    if "opaque_id_boundaries" in rel:
+                        ids = data["correlation_ids"]
+                        if (
+                            len(ids.get("project_id", "")) != 1
+                            or len(ids.get("worktree_id", "")) != 128
+                            or ids.get("preview_id") == ids.get("run_id")
+                        ):
+                            print(
+                                f"FAIL: {rel} failed opaque boundary length or case-preservation checks",
+                                file=sys.stderr,
+                            )
+                            failures += 1
                 valid_checked += 1
         else:
             if is_valid:
@@ -402,13 +629,20 @@ def check_all_fixtures() -> int:
                 else:
                     invalid_checked += 1
 
+    boundary_checked, boundary_js_checked, boundary_failures = check_id_grammar_boundaries(root_schema)
+    failures += boundary_failures
+
     if failures:
         print(f"FAIL: contract validation encountered {failures} error(s)", file=sys.stderr)
         return 1
 
-    extra = f" (cross-checked {jsonschema_checked} with jsonschema)" if jsonschema_checked else ""
+    extra = (
+        f" (cross-checked {jsonschema_checked} fixtures + {boundary_js_checked} boundary cases with jsonschema)"
+        if jsonschema_checked
+        else ""
+    )
     print(
-        f"OK: validated {valid_checked} positive and {invalid_checked} negative contract fixtures against {SCHEMA_PATH.name}{extra}"
+        f"OK: validated {valid_checked} positive and {invalid_checked} negative contract fixtures plus {boundary_checked} ID grammar boundary cases against {SCHEMA_PATH.name}{extra}"
     )
     return 0
 

@@ -138,6 +138,16 @@ pub struct WriteWatermark {
     pub wal_last_cksum2: u32
 }
 
+/// Combined fork-isolated write watermark and full SHA-256 content digests (`main` + optional `-wal`)
+/// computed in a single isolated child process so reading live SQLite files NEVER releases
+/// parent-process POSIX `fcntl` advisory locks held by same-process SQLite connections.
+@derive(Eq, Show)
+pub struct WriteWatermarkWithDigests {
+    pub watermark: WriteWatermark
+    pub main_sha256: str
+    pub wal_sha256: str
+}
+
 @repr(C) @derive(Copy)
 priv struct RawOpenResult {
     rc: i32
@@ -206,6 +216,8 @@ priv struct RawWatermarkResult {
     wal_commit_frames: u64
     wal_last_cksum1: u32
     wal_last_cksum2: u32
+    main_sha256_buf: u64
+    wal_sha256_buf: u64
     err_buf: u64
 }
 
@@ -220,6 +232,7 @@ pub shareable extern service SqliteShim {
     fn close_raw(conn_handle: u64) -> i32 = "btm_sqlite_close"
 
     fn probe_writer_raw(path: [u8], busy_timeout_ms: i32) -> RawProbeResult = "btm_sqlite_probe_writer"
+    fn probe_exclusive_raw(path: [u8], busy_timeout_ms: i32) -> RawProbeResult = "btm_sqlite_probe_exclusive"
 
     fn backup_conns_raw(
         src_handle: u64,
@@ -320,15 +333,7 @@ pub fn close_quiet(move conn: SqliteConn) needs { SqliteShim } {
     let _ = SqliteShim.close_raw(handle)
 }
 
-/// Probes whether a SQLite database currently has an active writer by opening a SEPARATE
-/// connection and executing `BEGIN IMMEDIATE;` followed immediately by `ROLLBACK;`.
-/// Never mutates rows or evicts connections.
-pub fn probe_active_writer(
-    path: str,
-    busy_timeout_ms: i32,
-) -> WriterProbeOutcome needs { SqliteShim } {
-    let path_bytes = std.bytes.of_str(path)
-    let raw = SqliteShim.probe_writer_raw(path_bytes, busy_timeout_ms)
+priv fn decode_probe_outcome(raw: RawProbeResult, active_fallback: str) -> WriterProbeOutcome needs { SqliteShim } {
     let detail = take_c_buf_str(raw.err_buf)
     if raw.status == 0i32 {
         return WriterProbeOutcome.Idle
@@ -337,7 +342,7 @@ pub fn probe_active_writer(
         return WriterProbeOutcome.ActiveWriter {
             rc: raw.rc
             extended_rc: raw.extended_rc
-            detail: if detail.is_empty() { "database write lock held by active writer" } else { detail }
+            detail: if detail.is_empty() { active_fallback.clone() } else { detail }
         }
     }
     if raw.status == 2i32 {
@@ -357,8 +362,32 @@ pub fn probe_active_writer(
     WriterProbeOutcome.Error {
         rc: raw.rc
         extended_rc: raw.extended_rc
-        detail: if detail.is_empty() { "SQLite writer probe error (rc=${raw.rc})" } else { detail }
+        detail: if detail.is_empty() { "SQLite probe error (rc=${raw.rc})" } else { detail }
     }
+}
+
+/// Probes whether a SQLite database currently has an active writer by opening a SEPARATE
+/// connection and executing `BEGIN IMMEDIATE;` followed immediately by `ROLLBACK;`.
+/// Never mutates rows, checkpoints WAL, recovers hot journals, or evicts connections.
+pub fn probe_active_writer(
+    path: str,
+    busy_timeout_ms: i32,
+) -> WriterProbeOutcome needs { SqliteShim } {
+    let path_bytes = std.bytes.of_str(path)
+    let raw = SqliteShim.probe_writer_raw(path_bytes, busy_timeout_ms)
+    decode_probe_outcome(raw, "database write lock held by active writer")
+}
+
+/// Probes whether a SQLite database is completely idle (no active readers, no active writers,
+/// and no open WAL connections) by opening a SEPARATE connection with `NO_CKPT_ON_CLOSE=1`
+/// and running `PRAGMA locking_mode = EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;`.
+pub fn probe_exclusive_access(
+    path: str,
+    busy_timeout_ms: i32,
+) -> WriterProbeOutcome needs { SqliteShim } {
+    let path_bytes = std.bytes.of_str(path)
+    let raw = SqliteShim.probe_exclusive_raw(path_bytes, busy_timeout_ms)
+    decode_probe_outcome(raw, "database is actively in use by an open reader, writer, or WAL connection")
 }
 
 /// Runs the SQLite Online Backup API from `src` to `dst` with bounded busy/locked retries,
@@ -533,33 +562,48 @@ pub fn exec_sql(
     }
 }
 
-/// Reads the SQLite main DB file change counter (header bytes 24..27) and companion WAL
-/// header/frame watermark strictly read-only without acquiring SQLite locks.
-pub fn read_write_watermark(
+/// Reads the SQLite main DB file change counter (header bytes 24..27), companion WAL
+/// header/frame watermark, and full main + `-wal` SHA-256 digests strictly read-only inside
+/// a `fork()`-isolated child process so parent-process SQLite POSIX locks are never disturbed.
+pub fn read_write_watermark_with_digests(
     path: str,
-) -> WriteWatermark needs { SqliteShim } fails { SqliteError } {
+) -> WriteWatermarkWithDigests needs { SqliteShim } fails { SqliteError } {
     let raw = SqliteShim.read_write_watermark_raw(std.bytes.of_str(path))
+    let main_sha256 = take_c_buf_str(raw.main_sha256_buf)
+    let wal_sha256 = take_c_buf_str(raw.wal_sha256_buf)
     let err = take_c_buf_str(raw.err_buf)
     if raw.rc != SQLITE_OK {
         let msg = if err.is_empty() { "read_write_watermark failed (rc=${raw.rc})" } else { err }
         fail classify_sqlite_error(raw.rc, raw.rc, move msg)
     }
-    WriteWatermark {
-        has_wal: raw.has_wal != 0i32
-        file_change_counter: raw.file_change_counter
-        db_page_count: raw.db_page_count
-        schema_cookie: raw.schema_cookie
-        version_valid_for: raw.version_valid_for
-        main_file_size: raw.main_file_size
-        wal_checkpoint_seq: raw.wal_checkpoint_seq
-        wal_salt1: raw.wal_salt1
-        wal_salt2: raw.wal_salt2
-        wal_file_size: raw.wal_file_size
-        wal_valid_frames: raw.wal_valid_frames
-        wal_commit_frames: raw.wal_commit_frames
-        wal_last_cksum1: raw.wal_last_cksum1
-        wal_last_cksum2: raw.wal_last_cksum2
+    WriteWatermarkWithDigests {
+        watermark: WriteWatermark {
+            has_wal: raw.has_wal != 0i32
+            file_change_counter: raw.file_change_counter
+            db_page_count: raw.db_page_count
+            schema_cookie: raw.schema_cookie
+            version_valid_for: raw.version_valid_for
+            main_file_size: raw.main_file_size
+            wal_checkpoint_seq: raw.wal_checkpoint_seq
+            wal_salt1: raw.wal_salt1
+            wal_salt2: raw.wal_salt2
+            wal_file_size: raw.wal_file_size
+            wal_valid_frames: raw.wal_valid_frames
+            wal_commit_frames: raw.wal_commit_frames
+            wal_last_cksum1: raw.wal_last_cksum1
+            wal_last_cksum2: raw.wal_last_cksum2
+        }
+        main_sha256
+        wal_sha256
     }
+}
+
+/// Reads the SQLite main DB file change counter (header bytes 24..27) and companion WAL
+/// header/frame watermark strictly read-only without acquiring or releasing SQLite POSIX locks.
+pub fn read_write_watermark(
+    path: str,
+) -> WriteWatermark needs { SqliteShim } fails { SqliteError } {
+    read_write_watermark_with_digests(path)?.watermark
 }
 
 /// Safe pure-Blood service facade over the narrow SQLite C shim (`SqliteShim`).
@@ -570,6 +614,7 @@ pub shareable service SqliteEngine {
     fn close(move conn: SqliteConn) fails { SqliteError }
     fn close_quiet(move conn: SqliteConn)
     fn probe_active_writer(path: str, busy_timeout_ms: i32) -> WriterProbeOutcome from {}
+    fn probe_exclusive_access(path: str, busy_timeout_ms: i32) -> WriterProbeOutcome from {}
     fn backup_connections(
         src: SqliteConn,
         dst: SqliteConn,
@@ -586,6 +631,7 @@ pub shareable service SqliteEngine {
     fn read_sentinel(conn: SqliteConn, sentinel_key: str) -> Option<SentinelRecord> from {} fails { SqliteError }
     fn exec_sql(conn: SqliteConn, sql: str) fails { SqliteError }
     fn read_write_watermark(path: str) -> WriteWatermark from {} fails { SqliteError }
+    fn read_write_watermark_with_digests(path: str) -> WriteWatermarkWithDigests from {} fails { SqliteError }
 }
 
 /// Live `libsqlite3` layer implementing `SqliteEngine` via `SqliteShim` (FFI isolated in this package).
@@ -604,6 +650,10 @@ pub layer SqliteEngine.Live: SqliteEngine needs { SqliteShim } {
 
     fn probe_active_writer(path: str, busy_timeout_ms: i32) -> WriterProbeOutcome {
         probe_active_writer(path, busy_timeout_ms)
+    }
+
+    fn probe_exclusive_access(path: str, busy_timeout_ms: i32) -> WriterProbeOutcome {
+        probe_exclusive_access(path, busy_timeout_ms)
     }
 
     fn backup_connections(
@@ -650,5 +700,9 @@ pub layer SqliteEngine.Live: SqliteEngine needs { SqliteShim } {
 
     fn read_write_watermark(path: str) -> WriteWatermark fails { SqliteError } {
         read_write_watermark(path)?
+    }
+
+    fn read_write_watermark_with_digests(path: str) -> WriteWatermarkWithDigests fails { SqliteError } {
+        read_write_watermark_with_digests(path)?
     }
 }

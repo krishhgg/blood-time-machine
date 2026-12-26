@@ -83,6 +83,8 @@ typedef struct BtmSqliteWatermarkResult {
     uint64_t wal_commit_frames;
     uint32_t wal_last_cksum1;
     uint32_t wal_last_cksum2;
+    uint64_t main_sha256_buf;
+    uint64_t wal_sha256_buf;
     uint64_t err_buf;
 } BtmSqliteWatermarkResult;
 
@@ -99,6 +101,12 @@ BtmSqliteOpenResult btm_sqlite_open(
 int32_t btm_sqlite_close(uint64_t conn_handle);
 
 BtmSqliteProbeResult btm_sqlite_probe_writer(
+    const uint8_t *path,
+    size_t path_len,
+    int32_t busy_timeout_ms
+);
+
+BtmSqliteProbeResult btm_sqlite_probe_exclusive(
     const uint8_t *path,
     size_t path_len,
     int32_t busy_timeout_ms

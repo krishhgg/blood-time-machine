@@ -100,18 +100,18 @@ Every run binds all artifacts to the same `(run_id, git_revision, binary_sha256)
 - `features/<feature-id>.json`: one entry per CLI invocation recording `case_id`, `feature_id`, `sub_feature`, `run_id`, `git_revision`, logical `binary_path`, `binary_sha256`, exact `argv`, separate `stdout` and `stderr`, raw byte lengths, `exit_code`, `timed_out`, independent schema validation outcome against `contracts/v1/bdev-contract.schema.json`, and before/after SHA-256 content fingerprints.
 - `exec/<case-id>.json`: per-command proof produced by `--mode exec` (with `expected_exit_code`, `exit_code`, `timed_out`, schema check, and fingerprints).
 - `cleanup.json`: confirmation that `<run-dir>` was removed and `<evidence-dir>` survived.
-- `summary.json` and `summary.md`: aggregate pass/fail counts, schema counts, non-mutation counts, stale/mismatched report checks, and hygiene audit. `overall_passed` is `true` only when Launch, Doctor, all three feature groups, all exec records, Cleanup, and hygiene pass for the same `(run_id, git_revision, binary_sha256)` with zero stale or mismatched reports.
+- `summary.json` and `summary.md`: aggregate pass/fail counts, schema counts, non-mutation counts, stale/mismatched report checks, pre-write hygiene block counts, and hygiene audit. `overall_passed` is `true` only when Launch, Doctor, all three feature groups, all exec records, Cleanup, and hygiene pass for the same `(run_id, git_revision, binary_sha256)` with zero stale/mismatched reports and zero run-bound `hygiene-block.json` entries.
 
 Proof standards:
 
 - Drive the real compiled binary through real CLI arguments, not unit-test doubles or internal functions.
 - Capture both the command (`argv`) and the observable result (separate `stdout`, `stderr`, `exit_code`, schema validation, and before/after SHA-256 content fingerprints).
 - Verify side effects directly on disk rather than trusting command labels or refusal text.
-- Sanitize and scan every serialized artifact in memory with `scripts/check_hygiene.py` rules before writing a single byte to disk. If an artifact contains a raw secret, private path, or forbidden filename, the pre-write gate blocks persistence of the raw bytes and writes only a minimal redacted failure record.
+- Sanitize and scan every individual raw string leaf (including embedded browser-storage JSON and credential-style arguments) AND the complete serialized artifact in memory with `scripts/check_hygiene.py` rules before writing a single byte to disk. If an artifact contains a raw leak or forbidden filename, the pre-write gate blocks persistence of the raw bytes, appends a run-bound entry to `hygiene-block.json` (which forces `overall_passed: false` through cleanup), and writes only a minimal redacted failure record.
 
 ## Cleanup
 
-Cleanup deletes `$RUN_DIR` (the compiled binary, disposable workspace, and isolated environment directories) and leaves `$EVIDENCE_DIR` intact. Before deleting `$RUN_DIR`, the helper walks `$RUN_DIR` without following symlinks and re-verifies that `.btm-verify-run.json` matches the directory's exact `(st_dev, st_ino)` identity and `run_id`.
+Cleanup deletes `$RUN_DIR` (the compiled binary, disposable workspace, and isolated environment directories) and leaves `$EVIDENCE_DIR` intact. Before deleting `$RUN_DIR`, the helper validates `.btm-verify-evidence.json` and `.btm-verify-run.json` without following symlinks and confirms both share the exact same `run_id` and `(st_dev, st_ino)` directory identity. If `$RUN_DIR` does not exist, cleanup succeeds idempotently only when a matching passing `cleanup.json` for that `run_id` already exists in `$EVIDENCE_DIR`.
 
 Run manual cleanup after step-by-step verification or after any failed attempt:
 
@@ -159,7 +159,7 @@ All verification helpers live under `.cursor/skills/verify-blood-time-machine/he
 
 2. `.cursor/skills/verify-blood-time-machine/helpers/test_cleanup_on_failure.py`
 
-   Nine-suite self-test (also wired into `.github/workflows/ci.yml`) proving workspace and dirty/untracked git working-tree fingerprinting, normal and simulated-failure cleanup, standalone launch-failure cleanup, atomic ownership and symlink guards, `--case` escape refusal, pre-write hygiene blocking across leak canaries, stale-report/cleanup/HEAD-drift binding, and timeout fingerprint preservation:
+   Executable self-test (also wired into `.github/workflows/ci.yml`) proving workspace and dirty/untracked git working-tree fingerprinting, normal and simulated-failure cleanup, standalone launch-failure cleanup, atomic ownership, run/evidence pairing and symlink guards, `--case` escape refusal, pre-write leaf/credential/browser-storage hygiene blocking, run-bound `hygiene-block.json` summary failure through cleanup, stale-report/cleanup/HEAD-drift binding, and timeout fingerprint preservation:
 
    ```sh
    .cursor/skills/verify-blood-time-machine/helpers/test_cleanup_on_failure.py

@@ -1,25 +1,7 @@
 #!/usr/bin/env python3
 """Comprehensive self-test proving isolation, ownership, pre-write hygiene, and cleanup.
 
-Exercises real disposable filesystem and git fixtures to verify:
-1. Workspace tree fingerprint sensitivity (same-length byte edit, permission edit, add/remove).
-2. Repository working-tree fingerprinting on a disposable git repo (same-length edit to an
-   already-dirty tracked file, same-length edit to an existing untracked file, mode change,
-   and symlink target hashing without leaking raw target paths).
-3. Normal `--mode all` lifecycle (120/120 cases, 82/82 schema checks, run_id/revision/SHA
-   binding, <run-dir> deleted, <evidence-dir> preserved and hygiene-clean).
-4. Simulated drive failure (`--mode all --simulate-drive-failure`) cleanup via try/finally.
-5. Standalone `--mode launch` build failure (partial <run-dir> cleaned up, sanitized failure
-   evidence preserved, build-diagnostic secret canary blocked before disk write).
-6. P0 #1 destructive adoption and symlink guards (malformed marker, foreign valid-looking
-   marker, symlinked run-dir, symlinked parent, symlinked marker).
-7. P0 #2 evidence escape and symlink guards (`--case ../escape`, `/tmp/escape`, `.hidden`,
-   symlinked evidence dir/subdirectories/files, unowned nonempty evidence dir, prior proof).
-8. P1 #3 pre-write hygiene gate blocking raw leaks BEFORE disk write across ad hoc argv,
-   stdout, stderr, build diagnostics, binary symlink targets, forbidden filenames, and summaries.
-9. P1 #5 + P2 #7 binding/integrity checks (stale report rejection, cleanup failure prevents
-   green summary, `--mode exec` `--expect-exit` and HEAD drift refusal, and subprocess timeout
-   fingerprint/evidence preservation).
+Registers every regression suite in SUITES so the executed count is derived dynamically.
 """
 
 from __future__ import annotations
@@ -27,11 +9,12 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import stat
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Callable
 
 
 HELPER_DIR = Path(__file__).resolve().parent
@@ -48,6 +31,13 @@ import check_hygiene  # noqa: E402
 import verify_cli  # noqa: E402
 
 
+@dataclass
+class TestContext:
+    base: Path
+    external_sentinel: Path
+    ok_evidence: Path | None = None
+
+
 def run_helper(args: list[str], env: dict[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, str(VERIFY_CLI), *args],
@@ -61,6 +51,16 @@ def run_helper(args: list[str], env: dict[str, str] | None = None) -> subprocess
 
 def sha256_file(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def snapshot_dir_hashes(directory: Path) -> dict[str, str]:
+    result: dict[str, str] = {}
+    if not directory.exists():
+        return result
+    for p in sorted(directory.rglob("*")):
+        if p.is_file() and not p.is_symlink():
+            result[p.relative_to(directory).as_posix()] = sha256_file(p)
+    return result
 
 
 def assert_no_canary_on_disk(directory: Path, canaries: list[str], label: str) -> None:
@@ -79,8 +79,8 @@ def assert_no_canary_on_disk(directory: Path, canaries: list[str], label: str) -
             raise AssertionError(f"{label}: hygiene finding on disk in {rel}: {findings}")
 
 
-def test_workspace_fingerprint_sensitivity(base: Path) -> None:
-    probe = base / "fingerprint-canary"
+def test_workspace_fingerprint_sensitivity(ctx: TestContext) -> None:
+    probe = ctx.base / "fingerprint-canary"
     probe.mkdir()
     sample = probe / "data.txt"
     sample.write_text("aaaa\n", encoding="utf-8")
@@ -106,8 +106,8 @@ def test_workspace_fingerprint_sensitivity(base: Path) -> None:
     assert verify_cli.diff_tree_entries(fp_add, fp_rm) == ["removed:extra.txt"]
 
 
-def test_working_tree_fingerprint_disposable_git_repo(base: Path) -> None:
-    repo = base / "disposable-git-repo"
+def test_working_tree_fingerprint_disposable_git_repo(ctx: TestContext) -> None:
+    repo = ctx.base / "disposable-git-repo"
     repo.mkdir()
     git_env = {
         **os.environ,
@@ -126,32 +126,26 @@ def test_working_tree_fingerprint_disposable_git_repo(base: Path) -> None:
     git("add", "tracked.txt")
     git("commit", "-m", "initial")
 
-    # 1. Already-dirty tracked file mutated with an equal-length edit.
+    # 1. Equal-length edit to already-dirty tracked file.
     tracked.write_text("dirty-aaa\n", encoding="utf-8")
     snap_dirty_1 = verify_cli.snapshot_repo_guard(None, repo_root=repo)
     tracked.write_text("dirty-aab\n", encoding="utf-8")
     snap_dirty_2 = verify_cli.snapshot_repo_guard(None, repo_root=repo)
-    assert snap_dirty_1["digest"] != snap_dirty_2["digest"], (
-        "working-tree fingerprint missed same-length edit to already-dirty tracked file"
-    )
+    assert snap_dirty_1["digest"] != snap_dirty_2["digest"]
 
-    # 2. Existing untracked file mutated with an equal-length edit.
+    # 2. Equal-length edit to existing untracked file.
     untracked = repo / "human_notes.txt"
     untracked.write_text("draft-111\n", encoding="utf-8")
     os.chmod(untracked, 0o644)
     snap_untracked_1 = verify_cli.snapshot_repo_guard(None, repo_root=repo)
     untracked.write_text("draft-222\n", encoding="utf-8")
     snap_untracked_2 = verify_cli.snapshot_repo_guard(None, repo_root=repo)
-    assert snap_untracked_1["digest"] != snap_untracked_2["digest"], (
-        "working-tree fingerprint missed same-length edit to existing untracked file"
-    )
+    assert snap_untracked_1["digest"] != snap_untracked_2["digest"]
 
     # 3. Permission-only edit on untracked file.
     os.chmod(untracked, 0o600)
     snap_mode = verify_cli.snapshot_repo_guard(None, repo_root=repo)
-    assert snap_untracked_2["digest"] != snap_mode["digest"], (
-        "working-tree fingerprint missed permission change on untracked file"
-    )
+    assert snap_untracked_2["digest"] != snap_mode["digest"]
 
     # 4. Symlinked repo-root bdev-tm target hashed without leaking raw target string.
     private_target = "/" + "Users" + "/alice/.env"
@@ -159,13 +153,13 @@ def test_working_tree_fingerprint_disposable_git_repo(base: Path) -> None:
     snap_link = verify_cli.snapshot_repo_guard(None, repo_root=repo)
     assert snap_mode["digest"] != snap_link["digest"]
     serialized = json.dumps(snap_link, sort_keys=True)
-    assert private_target not in serialized, "raw symlink target leaked into snapshot_repo_guard"
+    assert private_target not in serialized
     assert check_hygiene.scan_path_and_text("launch.json", serialized) == []
 
 
-def test_normal_and_simulated_failure_all(base: Path, external_sentinel: Path) -> Path:
-    ok_run = base / "run-ok"
-    ok_evidence = base / "evidence-ok"
+def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
+    ok_run = ctx.base / "run-ok"
+    ok_evidence = ctx.base / "evidence-ok"
     proc_ok = run_helper(
         [
             "--mode",
@@ -175,7 +169,7 @@ def test_normal_and_simulated_failure_all(base: Path, external_sentinel: Path) -
             "--evidence-dir",
             str(ok_evidence),
             "--sentinel-file",
-            str(external_sentinel),
+            str(ctx.external_sentinel),
         ]
     )
     assert proc_ok.returncode == 0, f"normal --mode all failed:\n{proc_ok.stdout}\n{proc_ok.stderr}"
@@ -201,7 +195,6 @@ def test_normal_and_simulated_failure_all(base: Path, external_sentinel: Path) -
     assert summary["totals"]["schema_checked"] == 82 and summary["totals"]["schema_passed"] == 82
     assert summary["totals"]["non_mutation_clean"] == 120
 
-    # Verify strict (run_id, git_revision, binary_sha256) binding across every JSON artifact.
     run_id = summary["run_id"]
     git_rev = summary["git_revision"]
     bin_sha = summary["binary_sha256"]
@@ -219,8 +212,8 @@ def test_normal_and_simulated_failure_all(base: Path, external_sentinel: Path) -
         assert doc["binary_sha256"] == bin_sha, f"{rel}: binary_sha256 mismatch"
 
     # Simulated failure path.
-    fail_run = base / "run-fail"
-    fail_evidence = base / "evidence-fail"
+    fail_run = ctx.base / "run-fail"
+    fail_evidence = ctx.base / "evidence-fail"
     proc_fail = run_helper(
         [
             "--mode",
@@ -230,22 +223,23 @@ def test_normal_and_simulated_failure_all(base: Path, external_sentinel: Path) -
             "--evidence-dir",
             str(fail_evidence),
             "--sentinel-file",
-            str(external_sentinel),
+            str(ctx.external_sentinel),
             "--simulate-drive-failure",
         ]
     )
-    assert proc_fail.returncode != 0, "simulated drive failure unexpectedly exited 0"
-    assert not fail_run.exists(), "simulated drive failure leaked <run-dir>"
+    assert proc_fail.returncode != 0
+    assert not fail_run.exists()
     fail_cleanup = json.loads((fail_evidence / "cleanup.json").read_text(encoding="utf-8"))
     fail_summary = json.loads((fail_evidence / "summary.json").read_text(encoding="utf-8"))
     assert fail_cleanup["reason"] == "on_failure" and fail_cleanup["run_dir_removed"] is True
+    assert fail_cleanup["ok"] is True and fail_cleanup["passed"] is True
     assert fail_summary["overall_passed"] is False and fail_summary["hygiene"]["passed"] is True
 
-    return ok_evidence
+    ctx.ok_evidence = ok_evidence
 
 
-def test_standalone_launch_build_failure_and_diag_hygiene(base: Path) -> None:
-    fake_bin = base / "fake-blood-bin"
+def test_standalone_launch_build_failure_and_diag_hygiene(ctx: TestContext) -> None:
+    fake_bin = ctx.base / "fake-blood-bin"
     fake_bin.mkdir()
     secret_canary = "ghp_" + "9876543210abcdef9876543210abcdef9876"
     path_canary = "/" + "Users" + "/victim/private/secret.blood"
@@ -260,8 +254,8 @@ def test_standalone_launch_build_failure_and_diag_hygiene(base: Path) -> None:
     os.chmod(shim, 0o755)
 
     env = {**os.environ, "PATH": f"{fake_bin}:{os.environ.get('PATH', '')}"}
-    fail_launch_run = base / "standalone-launch-fail-run"
-    fail_launch_ev = base / "standalone-launch-fail-ev"
+    fail_launch_run = ctx.base / "standalone-launch-fail-run"
+    fail_launch_ev = ctx.base / "standalone-launch-fail-ev"
     proc = run_helper(
         [
             "--mode",
@@ -273,19 +267,21 @@ def test_standalone_launch_build_failure_and_diag_hygiene(base: Path) -> None:
         ],
         env=env,
     )
-    assert proc.returncode != 0, "standalone failing launch unexpectedly exited 0"
-    assert not fail_launch_run.exists(), "standalone failing launch leaked partial <run-dir>"
-    assert (fail_launch_ev / "launch.json").is_file(), "standalone failing launch did not record launch.json"
-    assert (fail_launch_ev / "cleanup.json").is_file(), "standalone failing launch did not record cleanup.json"
-    assert (fail_launch_ev / "summary.json").is_file(), "standalone failing launch did not record summary.json"
+    assert proc.returncode != 0
+    assert not fail_launch_run.exists()
+    assert (fail_launch_ev / "launch.json").is_file()
+    assert (fail_launch_ev / "cleanup.json").is_file()
+    assert (fail_launch_ev / "summary.json").is_file()
+    assert (fail_launch_ev / "hygiene-block.json").is_file()
 
     launch_doc = json.loads((fail_launch_ev / "launch.json").read_text(encoding="utf-8"))
-    assert launch_doc["passed"] is False
-    assert launch_doc.get("redacted_due_to_hygiene_block") is True
+    assert launch_doc["passed"] is False and launch_doc.get("redacted_due_to_hygiene_block") is True
     assert_no_canary_on_disk(fail_launch_ev, [secret_canary, path_canary], "standalone-launch-fail")
 
 
-def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
+def test_p0_1_adoption_symlinks_and_manual_cleanup_pairing(ctx: TestContext) -> None:
+    base = ctx.base
+
     # 1. Malformed marker in nonempty unowned directory survives launch/all/cleanup intact.
     bad_dir = base / "unowned-malformed-marker"
     bad_dir.mkdir()
@@ -300,17 +296,18 @@ def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
         assert proc.returncode != 0, f"{mode} adopted malformed-marker dir"
         assert keep_a.read_text(encoding="utf-8") == "user data must survive\n"
 
-    # 2. Foreign valid-looking marker (even with matching marker_kind) survives launch/all/cleanup intact.
+    # 2. Foreign valid-looking marker (even with matching st_dev/st_ino!) survives launch/all/cleanup intact.
     foreign_dir = base / "unowned-foreign-marker"
     foreign_dir.mkdir()
     keep_b = foreign_dir / "precious.txt"
     keep_b.write_text("do not delete me\n", encoding="utf-8")
+    st_for = os.lstat(foreign_dir)
     foreign_marker = {
         "marker_kind": verify_cli.RUN_MARKER_KIND,
         "marker_version": verify_cli.RUN_MARKER_VERSION,
         "run_id": "run_" + "a" * 24,
-        "run_dir_dev": 999999999,
-        "run_dir_ino": 999999999,
+        "run_dir_dev": st_for.st_dev,
+        "run_dir_ino": st_for.st_ino,
         "state": "ready",
     }
     (foreign_dir / verify_cli.RUN_MARKER_FILENAME).write_text(json.dumps(foreign_marker), encoding="utf-8")
@@ -319,22 +316,10 @@ def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
         proc = run_helper(
             ["--mode", mode, "--run-dir", str(foreign_dir), "--evidence-dir", str(base / f"ev-for-{mode}")]
         )
-        assert proc.returncode != 0, f"{mode} adopted foreign-marker dir"
+        assert proc.returncode != 0, f"{mode} adopted matching-inode foreign-marker dir"
         assert keep_b.read_text(encoding="utf-8") == "do not delete me\n"
 
-    # Even if a foreign marker copied the exact (st_dev, st_ino) of a nonempty dir, launch/all must STILL refuse!
-    st_for = os.lstat(foreign_dir)
-    foreign_marker["run_dir_dev"] = st_for.st_dev
-    foreign_marker["run_dir_ino"] = st_for.st_ino
-    (foreign_dir / verify_cli.RUN_MARKER_FILENAME).write_text(json.dumps(foreign_marker), encoding="utf-8")
-    for mode in ("launch", "all"):
-        proc = run_helper(
-            ["--mode", mode, "--run-dir", str(foreign_dir), "--evidence-dir", str(base / f"ev-sameino-{mode}")]
-        )
-        assert proc.returncode != 0, f"{mode} adopted nonempty dir with matching-inode foreign marker"
-        assert keep_b.read_text(encoding="utf-8") == "do not delete me\n"
-
-    # 3. Symlinked --run-dir, symlinked parent of --run-dir, and symlinked marker.
+    # 3. Symlinked --run-dir, symlinked parent, and symlinked marker refused.
     victim = base / "victim-dir"
     victim.mkdir()
     victim_file = victim / "keep.txt"
@@ -346,7 +331,7 @@ def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
         proc = run_helper(
             ["--mode", mode, "--run-dir", str(run_link), "--evidence-dir", str(base / f"ev-link-{mode}")]
         )
-        assert proc.returncode != 0, f"{mode} accepted symlinked --run-dir"
+        assert proc.returncode != 0
         assert victim_file.read_text(encoding="utf-8") == "victim intact\n"
 
     parent_link = base / "symlink-parent"
@@ -354,10 +339,8 @@ def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
     proc_parent = run_helper(
         ["--mode", "launch", "--run-dir", str(parent_link / "child-run"), "--evidence-dir", str(base / "ev-parent")]
     )
-    assert proc_parent.returncode != 0, "launch accepted symlinked parent of --run-dir"
-    assert not (victim / "child-run").exists()
+    assert proc_parent.returncode != 0 and not (victim / "child-run").exists()
 
-    # Symlinked marker inside directory refused by cleanup.
     sym_marker_dir = base / "sym-marker-dir"
     sym_marker_dir.mkdir()
     keep_c = sym_marker_dir / "keep.txt"
@@ -381,12 +364,56 @@ def test_p0_1_adoption_and_symlink_guards(base: Path) -> None:
     proc_sym_clean = run_helper(
         ["--mode", "cleanup", "--run-dir", str(sym_marker_dir), "--evidence-dir", str(base / "ev-sym-clean")]
     )
-    assert proc_sym_clean.returncode != 0, "cleanup followed symlinked marker"
+    assert proc_sym_clean.returncode != 0
     assert keep_c.read_text(encoding="utf-8") == "marker symlink safe\n"
 
+    # 4. Crossed owned runs (Run A + Run B): cleanup(run_A, ev_B) must fail closed without
+    #    deleting Run A or mutating Evidence B.
+    run_a, ev_a = base / "pair-run-a", base / "pair-ev-a"
+    run_b, ev_b = base / "pair-run-b", base / "pair-ev-b"
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_a), "--evidence-dir", str(ev_a)]).returncode == 0
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_b), "--evidence-dir", str(ev_b)]).returncode == 0
+    try:
+        ev_b_before = snapshot_dir_hashes(ev_b)
+        proc_cross = run_helper(["--mode", "cleanup", "--run-dir", str(run_a), "--evidence-dir", str(ev_b)])
+        assert proc_cross.returncode != 0, "crossed cleanup(--run-dir A, --evidence-dir B) did not fail closed"
+        assert run_a.is_dir() and (run_a / "bin" / "bdev-tm").is_file(), "crossed cleanup deleted Run A!"
+        assert snapshot_dir_hashes(ev_b) == ev_b_before, "crossed cleanup mutated Evidence B!"
 
-def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Path) -> None:
-    # 1. Boundary checks: nested evidence-dir and in-repo run-dir rejected before disk writes.
+        # Matching-inode foreign marker ALSO rejected when paired with a real owned evidence dir (Run B).
+        proc_for_real_ev = run_helper(
+            ["--mode", "cleanup", "--run-dir", str(foreign_dir), "--evidence-dir", str(ev_b)]
+        )
+        assert proc_for_real_ev.returncode != 0
+        assert keep_b.read_text(encoding="utf-8") == "do not delete me\n"
+        assert snapshot_dir_hashes(ev_b) == ev_b_before
+
+        # 5. Missing/nonexistent --run-dir against active uncleaned evidence (ev_a) must fail closed
+        #    WITHOUT writing cleanup.json or mutating ev_a.
+        ev_a_before = snapshot_dir_hashes(ev_a)
+        proc_missing = run_helper(
+            ["--mode", "cleanup", "--run-dir", str(base / "does-not-exist-run"), "--evidence-dir", str(ev_a)]
+        )
+        assert proc_missing.returncode != 0, "cleanup accepted nonexistent --run-dir against active evidence"
+        assert not (ev_a / "cleanup.json").exists()
+        assert snapshot_dir_hashes(ev_a) == ev_a_before
+    finally:
+        assert run_helper(["--mode", "cleanup", "--run-dir", str(run_a), "--evidence-dir", str(ev_a)]).returncode == 0
+        assert run_helper(["--mode", "cleanup", "--run-dir", str(run_b), "--evidence-dir", str(ev_b)]).returncode == 0
+
+    assert not run_a.exists() and not run_b.exists()
+
+    # 6. Idempotent cleanup on an ALREADY-cleaned run with matching passing cleanup.json succeeds.
+    ev_a_after_clean = snapshot_dir_hashes(ev_a)
+    proc_idempotent = run_helper(["--mode", "cleanup", "--run-dir", str(run_a), "--evidence-dir", str(ev_a)])
+    assert proc_idempotent.returncode == 0, f"idempotent cleanup failed: {proc_idempotent.stderr}"
+    assert snapshot_dir_hashes(ev_a) == ev_a_after_clean
+
+
+def test_p0_2_evidence_escape_and_symlinks(ctx: TestContext) -> None:
+    base = ctx.base
+    assert ctx.ok_evidence is not None
+
     nested_run = base / "nested-run"
     proc_nested = run_helper(
         ["--mode", "launch", "--run-dir", str(nested_run), "--evidence-dir", str(nested_run / "evidence")]
@@ -399,7 +426,6 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
     )
     assert proc_in_repo.returncode != 0 and not in_repo_run.exists()
 
-    # 2. Pre-existing unowned nonempty --evidence-dir preserved untouched (and fresh run_dir cleaned up).
     foreign_ev = base / "foreign-evidence-dir"
     foreign_ev.mkdir()
     foreign_keep = foreign_ev / "unrelated.txt"
@@ -410,19 +436,17 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
     )
     assert proc_for_ev.returncode != 0
     assert foreign_keep.read_text(encoding="utf-8") == "unrelated user note\n"
-    assert not try_run.exists(), "failed launch against foreign evidence dir leaked <run-dir>"
+    assert not try_run.exists()
 
-    # 3. Prior owned evidence dir from an earlier run must not be overwritten by a new launch.
-    prior_summary_before = sha256_file(prior_owned_evidence / "summary.json")
+    prior_summary_before = sha256_file(ctx.ok_evidence / "summary.json")
     try_run_2 = base / "run-vs-prior-ev"
     proc_prior = run_helper(
-        ["--mode", "launch", "--run-dir", str(try_run_2), "--evidence-dir", str(prior_owned_evidence)]
+        ["--mode", "launch", "--run-dir", str(try_run_2), "--evidence-dir", str(ctx.ok_evidence)]
     )
     assert proc_prior.returncode != 0
-    assert sha256_file(prior_owned_evidence / "summary.json") == prior_summary_before
+    assert sha256_file(ctx.ok_evidence / "summary.json") == prior_summary_before
     assert not try_run_2.exists()
 
-    # Symlinked --evidence-dir itself must be rejected without touching victim target.
     victim_ev = base / "victim-evidence-dir"
     victim_ev.mkdir()
     victim_ev_file = victim_ev / "keep.txt"
@@ -436,13 +460,10 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
     assert proc_sym_ev.returncode != 0 and not run_vs_sym_ev.exists()
     assert victim_ev_file.read_text(encoding="utf-8") == "evidence victim intact\n"
 
-    # 4. Launch a real run to test --case path traversal and symlinked evidence descendants.
     run_dir = base / "run-exec-guards"
     ev_dir = base / "ev-exec-guards"
-    proc_launch = run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)])
-    assert proc_launch.returncode == 0, proc_launch.stderr
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
     try:
-        # --case traversal/absolute/hidden injections must fail without writing outside ev_dir.
         escape_target = base / "escape.json"
         for bad_case in ("../escape", "/tmp/btm-escape", ".hidden", "sub/nested", "a..b"):
             proc_bad = run_helper(
@@ -459,11 +480,10 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
                     "--version",
                 ]
             )
-            assert proc_bad.returncode != 0, f"--case {bad_case!r} was not rejected"
+            assert proc_bad.returncode != 0
         assert not escape_target.exists()
         assert not Path("/tmp/btm-escape.json").exists()
 
-        # Verify --expect-exit works (pass on 2, fail on 0 for `save --json`).
         proc_ex_ok = run_helper(
             [
                 "--mode",
@@ -506,11 +526,10 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
                 "--json",
             ]
         )
-        assert proc_ex_bad.returncode != 0, "--expect-exit 0 should have failed for exit-2 refusal"
+        assert proc_ex_bad.returncode != 0
         mismatch_doc = json.loads((ev_dir / "exec" / "save-expect-0-mismatch.json").read_text(encoding="utf-8"))
         assert mismatch_doc["passed"] is False and mismatch_doc["exit_code"] == 2
 
-        # Symlinked descendant inside --evidence-dir must be rejected without writing through it.
         victim_out = base / "symlink-victim-out.json"
         victim_out.write_text("untouched\n", encoding="utf-8")
         sym_file = ev_dir / "exec" / "sym-case.json"
@@ -529,11 +548,10 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
                 "--version",
             ]
         )
-        assert proc_sym_file.returncode != 0, "exec wrote through symlinked evidence file"
+        assert proc_sym_file.returncode != 0
         assert victim_out.read_text(encoding="utf-8") == "untouched\n"
         sym_file.unlink()
 
-        # Symlinked subdirectory inside --evidence-dir must be rejected.
         victim_subdir = base / "symlink-victim-subdir"
         victim_subdir.mkdir()
         (ev_dir / "exec" / "save-expect-2.json").unlink()
@@ -554,7 +572,7 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
                 "--version",
             ]
         )
-        assert proc_sym_dir.returncode != 0, "exec wrote through symlinked exec subdirectory"
+        assert proc_sym_dir.returncode != 0
         assert list(victim_subdir.iterdir()) == []
         (ev_dir / "exec").unlink()
     finally:
@@ -562,49 +580,91 @@ def test_p0_2_evidence_escape_and_symlinks(base: Path, prior_owned_evidence: Pat
     assert not run_dir.exists()
 
 
-def test_p1_3_pre_write_hygiene_canaries(base: Path) -> None:
-    # Build every canary dynamically so this source file itself contains zero leaks.
+def test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage(ctx: TestContext) -> None:
+    base = ctx.base
+
+    # Construct all canaries dynamically so this file itself contains zero leaks.
     gh_tok = "ghp_" + "1234567890abcdef1234567890abcdef1234"
     aws_tok = "AKIA" + "IOSFODNN7EXAMPLE"
     home_leak = "/" + "Users" + "/alice/private/key.txt"
     ts_leak = "box.tail4242." + "ts." + "net"
     db_leak = "postgres" + "://user:supersecret@db.example:5432/app"
-    canaries = [gh_tok, aws_tok, home_leak, ts_leak, db_leak]
+    pw_val = "s3cr3tPassValue99"
+    api_val = "myInternalKeyValue77"
+    tok_val = "opaqueSessionTok88"
+    browser_cookie_val = "sid_live_cookie_999"
+    browser_ls_val = "ls_auth_token_888"
+    browser_storage_payload = (
+        '{"coo'
+        + 'kies":[{"name":"sid","value":"'
+        + browser_cookie_val
+        + '","httpOnly":true}],'
+        + '"ori'
+        + 'gins":[{"origin":"https://app.example","local'
+        + 'Storage":[{"name":"auth","value":"'
+        + browser_ls_val
+        + '"}]}]}'
+    )
+    auth_hdr = "Auth" + "orization: Bea" + "rer " + tok_val
+    cookie_hdr = "Coo" + "kie: sid=" + browser_cookie_val
 
-    # 1. Real CLI ad-hoc argv canary via --mode exec must NEVER persist raw token to disk.
+    canaries = [
+        gh_tok,
+        aws_tok,
+        home_leak,
+        ts_leak,
+        db_leak,
+        pw_val,
+        api_val,
+        tok_val,
+        browser_cookie_val,
+        browser_ls_val,
+    ]
+
     run_dir = base / "run-hygiene-argv"
     ev_dir = base / "ev-hygiene-argv"
     assert run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
     try:
-        proc_leak = run_helper(
-            [
-                "--mode",
-                "exec",
-                "--run-dir",
-                str(run_dir),
-                "--evidence-dir",
-                str(ev_dir),
-                "--case",
-                "leaky-argv",
-                "--",
-                f"--{gh_tok}",
-            ]
-        )
-        assert proc_leak.returncode != 0, "ad-hoc leaky argv was not blocked by pre-write hygiene gate"
-        assert_no_canary_on_disk(ev_dir, canaries, "ad-hoc-argv")
-        blocked_doc = json.loads((ev_dir / "exec" / "leaky-argv.json").read_text(encoding="utf-8"))
-        assert blocked_doc["redacted_due_to_hygiene_block"] is True
-        assert "github_token" in blocked_doc["matched_rules"]
+        # 1. Real CLI ad-hoc argv leaks: token AND credential-style flags (--password=..., --api-key <val>, --token=...).
+        leaky_cli_cases = [
+            ("leaky-gh-token", [f"--{gh_tok}"], "github_token"),
+            ("leaky-password-eq", [f"--password={pw_val}"], "credential_cli_argument"),
+            ("leaky-apikey-sep", ["--api-key", api_val], "credential_cli_argument"),
+            ("leaky-token-eq", [f"--token={tok_val}"], "credential_cli_argument"),
+        ]
+        for case_name, argv, expected_rule in leaky_cli_cases:
+            proc_leak = run_helper(
+                [
+                    "--mode",
+                    "exec",
+                    "--run-dir",
+                    str(run_dir),
+                    "--evidence-dir",
+                    str(ev_dir),
+                    "--case",
+                    case_name,
+                    "--",
+                    *argv,
+                ]
+            )
+            assert proc_leak.returncode != 0, f"pre-write gate missed {case_name}"
+            doc = json.loads((ev_dir / "exec" / f"{case_name}.json").read_text(encoding="utf-8"))
+            assert doc["redacted_due_to_hygiene_block"] is True
+            assert expected_rule in doc["matched_rules"]
 
-        # 2. Direct pre-write gate checks for stdout, stderr, binary symlink target, forbidden filename, summary.
+        # 2. Direct pre-write leaf scans: embedded browser-storage JSON inside stdout (before outer JSON escaping!),
+        #    auth/cookie headers, password=... in stderr, binary symlink target, forbidden filenames, summary.
         launch_doc = json.loads((ev_dir / "launch.json").read_text(encoding="utf-8"))
         run_id = launch_doc["run_id"]
         git_rev = launch_doc["git_revision"]
         bin_sha = launch_doc["binary_sha256"]
 
         canary_payloads = [
-            (("exec", "canary-stdout.json"), {"stdout": f"leak {aws_tok}"}),
-            (("exec", "canary-stderr.json"), {"stderr": f"leak {db_leak}"}),
+            (("exec", "canary-browser-storage.json"), {"stdout": browser_storage_payload}),
+            (("exec", "canary-auth-header.json"), {"stdout": auth_hdr}),
+            (("exec", "canary-cookie-header.json"), {"stderr": cookie_hdr}),
+            (("exec", "canary-stderr-pw.json"), {"stderr": f"failed with pass" + f"word={pw_val} and {db_leak}"}),
+            (("exec", "canary-stdout-aws.json"), {"stdout": f"leak {aws_tok}"}),
             (("exec", "canary-symlink.json"), {"target": home_leak}),
             (("exec", ".env"), {"note": "forbidden filename"}),
             (("exec", "storageState.json"), {"note": "forbidden storage state filename"}),
@@ -627,7 +687,6 @@ def test_p1_3_pre_write_hygiene_canaries(base: Path) -> None:
         assert not (ev_dir / "exec" / ".env").exists()
         assert not (ev_dir / "exec" / "storageState.json").exists()
 
-        # Summary canary must be blocked before writing summary.json AND summary.md.
         summary_blocked = False
         try:
             verify_cli.render_summary(
@@ -640,21 +699,90 @@ def test_p1_3_pre_write_hygiene_canaries(base: Path) -> None:
             )
         except verify_cli.HygieneBlockError:
             summary_blocked = True
-        assert summary_blocked, "summary pre-write hygiene gate did not block leaky fatal_error"
+        assert summary_blocked
         assert_no_canary_on_disk(ev_dir, canaries, "pre-write-all-canaries")
     finally:
         run_helper(["--mode", "cleanup", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)])
     assert not run_dir.exists()
 
 
-def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evidence: Path) -> None:
-    # 1. Stale report binding and failed cleanup must prevent overall_passed=True.
+def test_p1_hygiene_block_fails_final_summary_through_cleanup(ctx: TestContext) -> None:
+    """Start from a fully passing 120/120 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
+    base = ctx.base
+    run_dir = base / "run-hb-summary"
+    ev_dir = base / "ev-hb-summary"
+
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert run_helper(["--mode", "doctor", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert (
+        run_helper(
+            ["--mode", "drive", "--feature", "all", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]
+        ).returncode
+        == 0
+    )
+
+    launch_doc = json.loads((ev_dir / "launch.json").read_text(encoding="utf-8"))
+    run_id = launch_doc["run_id"]
+    git_rev = launch_doc["git_revision"]
+    bin_sha = launch_doc["binary_sha256"]
+
+    # Trigger two separate hygiene blocks (forbidden filename + embedded browser-storage JSON).
+    blocked_1 = False
+    try:
+        verify_cli.persist_sanitized_json(
+            ev_dir,
+            ("exec", ".env"),
+            {"k": "v"},
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=git_rev,
+            binary_sha256=bin_sha,
+        )
+    except verify_cli.HygieneBlockError:
+        blocked_1 = True
+    assert blocked_1
+
+    storage_canary = '{"ori' + 'gins":[{"local' + 'Storage":[{"name":"s","value":"rawval123"}]}]}'
+    blocked_2 = False
+    try:
+        verify_cli.persist_sanitized_json(
+            ev_dir,
+            ("exec", "embedded-storage.json"),
+            {"stdout": storage_canary},
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=git_rev,
+            binary_sha256=bin_sha,
+        )
+    except verify_cli.HygieneBlockError:
+        blocked_2 = True
+    assert blocked_2
+
+    hb_doc = json.loads((ev_dir / "hygiene-block.json").read_text(encoding="utf-8"))
+    assert hb_doc["passed"] is False and hb_doc["block_count"] == 2 and len(hb_doc["blocks"]) == 2
+    assert_no_canary_on_disk(ev_dir, ["rawval123"], "hygiene-block-summary")
+
+    # Run cleanup (which re-renders summary.json and summary.md) and confirm BOTH stay FAILED.
+    assert run_helper(["--mode", "cleanup", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert not run_dir.exists()
+
+    summary_json = json.loads((ev_dir / "summary.json").read_text(encoding="utf-8"))
+    summary_md = (ev_dir / "summary.md").read_text(encoding="utf-8")
+    assert summary_json["overall_passed"] is False and summary_json["passed"] is False
+    assert summary_json["hygiene_block_count"] == 2
+    assert "- Result: FAIL" in summary_md
+    assert "- Pre-write hygiene blocks recorded: 2" in summary_md
+
+
+def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(ctx: TestContext) -> None:
+    base = ctx.base
+    assert ctx.ok_evidence is not None
+
     stale_ev = base / "ev-stale-check"
     run_placeholder = base / "run-placeholder-unused"
-    # Copy ok_evidence cleanly and claim with its own matching (st_dev, st_ino).
     stale_ev.mkdir()
-    for item in ok_evidence.rglob("*"):
-        rel = item.relative_to(ok_evidence)
+    for item in ctx.ok_evidence.rglob("*"):
+        rel = item.relative_to(ctx.ok_evidence)
         dest = stale_ev / rel
         if item.is_dir():
             dest.mkdir(parents=True, exist_ok=True)
@@ -667,7 +795,7 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
     ev_marker["evidence_dir_ino"] = ev_st.st_ino
     (stale_ev / verify_cli.EVIDENCE_MARKER_FILENAME).write_text(json.dumps(ev_marker), encoding="utf-8")
 
-    # 1a. Inject stale run_id into one feature report -> summary must reject it and mark overall_passed=False.
+    # 1a. Stale run_id in a feature report rejected.
     f_path = stale_ev / "features" / "cli-version-help-json.json"
     orig_feature = f_path.read_text(encoding="utf-8")
     stale_feature = json.loads(orig_feature)
@@ -676,17 +804,19 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
     s_stale = verify_cli.render_summary(stale_ev, run_dir=run_placeholder)
     assert s_stale["overall_passed"] is False and len(s_stale["mismatched_reports"]) == 1
 
-    # Restore valid feature, then mark cleanup.json passed=False -> overall_passed must be False.
+    # 1b. Failed cleanup.json prevents overall_passed=True.
     f_path.write_text(orig_feature, encoding="utf-8")
     c_path = stale_ev / "cleanup.json"
     c_doc = json.loads(c_path.read_text(encoding="utf-8"))
     c_doc["passed"] = False
+    c_doc["ok"] = False
     c_path.write_text(json.dumps(c_doc), encoding="utf-8")
     s_bad_cleanup = verify_cli.render_summary(stale_ev, run_dir=run_placeholder)
     assert s_bad_cleanup["overall_passed"] is False and s_bad_cleanup["cleanup_passed"] is False
 
-    # Restore valid cleanup, then remove one feature report -> missing feature must prevent overall_passed=True.
+    # 1c. Missing feature report prevents overall_passed=True.
     c_doc["passed"] = True
+    c_doc["ok"] = True
     c_path.write_text(json.dumps(c_doc), encoding="utf-8")
     f_path.unlink()
     s_missing_feat = verify_cli.render_summary(stale_ev, run_dir=run_placeholder)
@@ -701,7 +831,6 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
         marker_path = run_dir / verify_cli.RUN_MARKER_FILENAME
         orig_marker = json.loads(marker_path.read_text(encoding="utf-8"))
 
-        # Simulate HEAD drift by setting recorded git_revision to a different commit SHA.
         drifted = dict(orig_marker)
         drifted["git_revision"] = "0" * 40
         marker_path.write_text(json.dumps(drifted), encoding="utf-8")
@@ -719,10 +848,8 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
                 "--version",
             ]
         )
-        assert proc_drift.returncode != 0, "--mode exec did not fail closed on HEAD revision drift"
-        assert "HEAD changed" in proc_drift.stderr
+        assert proc_drift.returncode != 0 and "HEAD changed" in proc_drift.stderr
 
-        # Restore marker, replace disposable binary with a sleeping script, update marker SHA, test timeout.
         sleep_bin = run_dir / "bin" / "bdev-tm"
         sleep_bin.write_text("#!/bin/sh\nsleep 3\n", encoding="utf-8")
         os.chmod(sleep_bin, 0o755)
@@ -730,7 +857,6 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
         orig_marker["binary_sha256"] = new_sha
         marker_path.write_text(json.dumps(orig_marker), encoding="utf-8")
 
-        # Update launch.json binary_sha256 to match our disposable test binary for summary binding.
         launch_doc = json.loads((ev_dir / "launch.json").read_text(encoding="utf-8"))
         launch_doc["binary_sha256"] = new_sha
         (ev_dir / "launch.json").write_text(json.dumps(launch_doc), encoding="utf-8")
@@ -751,7 +877,7 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
                 "--version",
             ]
         )
-        assert proc_to_exec.returncode != 0, "timed-out exec unexpectedly exited 0"
+        assert proc_to_exec.returncode != 0
         to_exec_doc = json.loads((ev_dir / "exec" / "timeout-exec.json").read_text(encoding="utf-8"))
         assert to_exec_doc["timed_out"] is True and to_exec_doc["passed"] is False
         assert to_exec_doc["fingerprints"]["workspace_unchanged"] is True
@@ -772,7 +898,7 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
                 "0.2",
             ]
         )
-        assert proc_to_drive.returncode != 0, "timed-out drive unexpectedly exited 0"
+        assert proc_to_drive.returncode != 0
         to_feat_doc = json.loads((ev_dir / "features" / "cli-version-help-json.json").read_text(encoding="utf-8"))
         assert to_feat_doc["passed"] is False and to_feat_doc.get("aborted_on_timeout") is True
         assert len(to_feat_doc["cases"]) >= 1
@@ -783,24 +909,31 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base: Path, ok_evid
     assert not run_dir.exists()
 
 
+SUITES: list[tuple[str, Callable[[TestContext], None]]] = [
+    ("workspace-fingerprint-sensitivity", test_workspace_fingerprint_sensitivity),
+    ("working-tree-dirty-untracked-git-fixture", test_working_tree_fingerprint_disposable_git_repo),
+    ("normal-and-simulated-failure-all", test_normal_and_simulated_failure_all),
+    ("standalone-launch-failure-and-diag-hygiene", test_standalone_launch_build_failure_and_diag_hygiene),
+    ("p0-1-adoption-symlinks-and-cleanup-pairing", test_p0_1_adoption_symlinks_and_manual_cleanup_pairing),
+    ("p0-2-evidence-escape-symlinks-and-expect-exit", test_p0_2_evidence_escape_and_symlinks),
+    ("p1-3-pre-write-leaf-credential-and-storage-hygiene", test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage),
+    ("p1-hygiene-block-fails-summary-through-cleanup", test_p1_hygiene_block_fails_final_summary_through_cleanup),
+    ("p1-5-binding-cleanup-failure-head-drift-timeout", test_p1_5_binding_cleanup_failure_head_drift_and_timeout),
+]
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="btm-cleanup-proof-") as tmp:
         base = Path(tmp)
-
         repo_guard_before = verify_cli.snapshot_repo_guard(None)
 
         external_sentinel = base / "developer-sentinel.txt"
         external_sentinel.write_text("developer local edit must survive\n", encoding="utf-8")
         sentinel_sha_before = sha256_file(external_sentinel)
 
-        test_workspace_fingerprint_sensitivity(base)
-        test_working_tree_fingerprint_disposable_git_repo(base)
-        ok_evidence = test_normal_and_simulated_failure_all(base, external_sentinel)
-        test_standalone_launch_build_failure_and_diag_hygiene(base)
-        test_p0_1_adoption_and_symlink_guards(base)
-        test_p0_2_evidence_escape_and_symlinks(base, ok_evidence)
-        test_p1_3_pre_write_hygiene_canaries(base)
-        test_p1_5_binding_cleanup_failure_head_drift_and_timeout(base, ok_evidence)
+        ctx = TestContext(base=base, external_sentinel=external_sentinel)
+        for _suite_name, suite_fn in SUITES:
+            suite_fn(ctx)
 
         assert sha256_file(external_sentinel) == sentinel_sha_before, "external sentinel modified"
         repo_guard_after = verify_cli.snapshot_repo_guard(None)
@@ -808,11 +941,13 @@ def main() -> int:
             "repository working tree or repo-root binary changed during self-test"
         )
 
+    total = len(SUITES)
     print(
-        "OK: cleanup and isolation self-test passed all 9 regression suites "
+        f"OK: cleanup and isolation self-test passed all {total}/{total} registered regression suites "
         "(120/120 CLI cases, 82/82 schema checks, working-tree dirty/untracked fingerprinting, "
-        "atomic ownership & symlink guards, --case escape guards, pre-write hygiene canaries, "
-        "standalone launch failure cleanup, stale-report/cleanup/HEAD-drift binding, and timeout preservation)"
+        "atomic ownership/pairing/symlink guards, --case escape guards, pre-write leaf/credential/storage "
+        "hygiene canaries, hygiene-block summary failure through cleanup, standalone launch failure cleanup, "
+        "stale-report/cleanup/HEAD-drift binding, and timeout preservation)"
     )
     return 0
 

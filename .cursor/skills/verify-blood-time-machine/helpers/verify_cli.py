@@ -64,12 +64,47 @@ RUN_MARKER_VERSION = 2
 
 EVIDENCE_MARKER_FILENAME = ".btm-verify-evidence.json"
 EVIDENCE_MARKER_KIND = "blood-time-machine-verify-evidence"
-EVIDENCE_MARKER_VERSION = 1
+EVIDENCE_MARKER_VERSION = 2
 
 LOGICAL_BINARY_PATH = "<run-dir>/bin/bdev-tm"
 
 CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
 RUN_ID_RE = re.compile(r"^run_[0-9a-f]{24}\Z")
+
+CREDENTIAL_FLAG_NAMES_RE = re.compile(
+    r"^--(?:password|passwd|pass|token|secret|api[-_]?key|apikey|auth(?:[-_]?token)?|access[-_]?token|refresh[-_]?token|bearer|cookie|session[-_]?id)\Z",
+    re.IGNORECASE,
+)
+
+# Additional pre-write leak detectors evaluated on every individual raw string leaf
+# BEFORE outer JSON escaping (catching embedded JSON dumps and credential-style args).
+EXTRA_PREWRITE_HYGIENE_RULES: list[tuple[str, re.Pattern[str]]] = [
+    (
+        "credential_cli_argument",
+        re.compile(
+            r"(?i)(?:^|[\s'\"])(?:--(?:password|passwd|pass|token|secret|api[-_]?key|apikey|auth(?:[-_]?token)?|access[-_]?token|refresh[-_]?token|bearer|cookie|session[-_]?id)\s*(?:=|\s+)\S+|(?:password|passwd|secret|api[-_]?key|apikey|access[-_]?token|refresh[-_]?token|token)\s*=\s*\S+)"
+        ),
+    ),
+    (
+        "authorization_header",
+        re.compile(r"(?i)\bauthorization\s*:\s*\S+"),
+    ),
+    (
+        "bearer_token",
+        re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{6,}"),
+    ),
+    (
+        "cookie_header",
+        re.compile(r"(?i)\b(?:set-)?cookie\s*:\s*[^;\r\n=]{1,}=[^;\r\n]{1,}"),
+    ),
+    (
+        "browser_storage_json",
+        re.compile(
+            r'(?:"cookies"\s*:\s*\[\s*\{|"(?:origins|localStorage|sessionStorage)"\s*:\s*\[)',
+            re.DOTALL,
+        ),
+    ),
+]
 
 # Documented safe exclusion list for working-tree fingerprinting: excludes git
 # internals and compiler/tool build caches while hashing all tracked, modified,
@@ -519,8 +554,12 @@ def load_verified_run_marker(
         os.close(run_fd)
 
 
-def claim_fresh_evidence_dir(evidence_dir: Path, run_id: str) -> tuple[int, int]:
-    """Claim a fresh (missing or empty) --evidence-dir so prior proof and foreign files stay intact."""
+def claim_fresh_evidence_dir(
+    evidence_dir: Path,
+    run_id: str,
+    run_dir_identity: tuple[int, int],
+) -> tuple[int, int]:
+    """Claim a fresh (missing or empty) --evidence-dir paired to (run_id, run_dir_dev, run_dir_ino)."""
     checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
     _create_dir_chain_nofollow(checked.parent, "--evidence-dir parent")
 
@@ -541,6 +580,8 @@ def claim_fresh_evidence_dir(evidence_dir: Path, run_id: str) -> tuple[int, int]
             "marker_kind": EVIDENCE_MARKER_KIND,
             "marker_version": EVIDENCE_MARKER_VERSION,
             "run_id": run_id,
+            "run_dir_dev": run_dir_identity[0],
+            "run_dir_ino": run_dir_identity[1],
             "evidence_dir_dev": ev_st.st_dev,
             "evidence_dir_ino": ev_st.st_ino,
             "created_at": utc_now_iso(),
@@ -559,8 +600,9 @@ def load_verified_evidence_marker(
     evidence_dir: Path,
     *,
     expected_run_id: str | None = None,
+    expected_run_identity: tuple[int, int] | None = None,
 ) -> tuple[dict[str, Any], tuple[int, int]]:
-    """Verify --evidence-dir ownership, non-symlink tree, and allowed top-level entries."""
+    """Verify --evidence-dir ownership, run_dir pairing, non-symlink tree, and allowed entries."""
     checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
     assert_tree_has_no_symlinks(checked, "--evidence-dir")
     ev_fd, ev_st = _open_dir_nofollow(checked, "--evidence-dir")
@@ -577,11 +619,20 @@ def load_verified_evidence_marker(
         run_id = marker.get("run_id")
         if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
             raise VerificationError("Invalid run_id in evidence ownership marker")
+        if not isinstance(marker.get("run_dir_dev"), int) or not isinstance(marker.get("run_dir_ino"), int):
+            raise VerificationError("Missing run_dir device/inode pairing in evidence ownership marker")
         if marker.get("evidence_dir_dev") != identity[0] or marker.get("evidence_dir_ino") != identity[1]:
             raise VerificationError("Evidence ownership marker (st_dev, st_ino) does not match --evidence-dir")
         if expected_run_id is not None and run_id != expected_run_id:
             raise VerificationError(
                 "--evidence-dir belongs to a different run_id; refusing to mix or overwrite another run's proof"
+            )
+        if expected_run_identity is not None and (
+            marker["run_dir_dev"],
+            marker["run_dir_ino"],
+        ) != expected_run_identity:
+            raise VerificationError(
+                "--evidence-dir is paired with a different --run-dir identity; refusing crossed run/evidence pair"
             )
         entries = set(os.listdir(ev_fd))
         foreign = sorted(e for e in entries if e not in ALLOWED_EVIDENCE_TOP_LEVEL_ENTRIES and not e.startswith(".tmp-"))
@@ -639,8 +690,11 @@ def scan_serialized_in_memory(
     evidence_dir: Path,
     repo_root: Path = REPO_ROOT,
 ) -> list[tuple[str, str]]:
-    """Run check_hygiene rules plus raw local-path leak checks in memory before disk write."""
+    """Run check_hygiene rules, credential/storage rules, and local-path checks in memory."""
     findings = list(check_hygiene.scan_path_and_text(rel_path, serialized, source_label="pre-write"))
+    for rule_id, pattern in EXTRA_PREWRITE_HYGIENE_RULES:
+        if pattern.search(serialized):
+            findings.append((rule_id, f"[pre-write] {rel_path}: matched {rule_id}"))
     home_variants = {str(Path.home()), str(Path.home().resolve())}
     local_variants = {
         str(run_dir),
@@ -661,6 +715,92 @@ def scan_serialized_in_memory(
     return findings
 
 
+def scan_object_leaves_in_memory(
+    obj: Any,
+    rel_path: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> list[tuple[str, str]]:
+    """Recursively scan every individual raw string leaf (and argv flag/value pairs) BEFORE JSON escaping."""
+    findings: list[tuple[str, str]] = []
+
+    def walk(node: Any, key_name: str | None = None) -> None:
+        if isinstance(node, str):
+            findings.extend(scan_serialized_in_memory(rel_path, node, run_dir, evidence_dir, repo_root))
+            return
+        if isinstance(node, list):
+            if key_name == "argv":
+                for idx, item in enumerate(node):
+                    if isinstance(item, str) and CREDENTIAL_FLAG_NAMES_RE.fullmatch(item):
+                        if idx + 1 < len(node):
+                            findings.append(
+                                (
+                                    "credential_cli_argument",
+                                    f"[pre-write-leaf] {rel_path}: credential flag with value in argv",
+                                )
+                            )
+            for item in node:
+                walk(item)
+            return
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str):
+                    findings.extend(scan_serialized_in_memory(rel_path, k, run_dir, evidence_dir, repo_root))
+                walk(v, key_name=str(k))
+
+    walk(obj)
+    return findings
+
+
+def _append_hygiene_block_record(
+    evidence_dir: Path,
+    *,
+    run_dir: Path,
+    run_id: str | None,
+    git_revision: str | None,
+    binary_sha256: str | None,
+    blocked_artifact: str,
+    matched_rules: list[str],
+    repo_root: Path = REPO_ROOT,
+) -> None:
+    """Append a run-bound block entry into hygiene-block.json without erasing prior blocks."""
+    existing_blocks: list[dict[str, Any]] = []
+    hb_path = evidence_dir / "hygiene-block.json"
+    if hb_path.is_file() and not hb_path.is_symlink():
+        try:
+            prev = read_json(hb_path)
+            if isinstance(prev, dict) and prev.get("run_id") == run_id and isinstance(prev.get("blocks"), list):
+                existing_blocks = list(prev["blocks"])
+        except Exception:
+            existing_blocks = []
+
+    existing_blocks.append(
+        {
+            "timestamp": utc_now_iso(),
+            "run_id": run_id,
+            "git_revision": git_revision,
+            "binary_sha256": binary_sha256,
+            "blocked_artifact": blocked_artifact,
+            "matched_rules": matched_rules,
+        }
+    )
+    record = {
+        "timestamp": utc_now_iso(),
+        "run_id": run_id,
+        "git_revision": git_revision,
+        "binary_sha256": binary_sha256,
+        "passed": False,
+        "redacted_due_to_hygiene_block": True,
+        "block_count": len(existing_blocks),
+        "blocks": existing_blocks,
+    }
+    serialized = json.dumps(record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    if scan_serialized_in_memory("hygiene-block.json", serialized, run_dir, evidence_dir, repo_root):
+        raise HygieneBlockError(f"Pre-write hygiene gate blocked unsafe hygiene-block record (rules: {matched_rules})")
+    _safe_write_under_evidence(evidence_dir, ("hygiene-block.json",), serialized, expected_run_id=run_id)
+
+
 def persist_sanitized_json(
     evidence_dir: Path,
     rel_parts: tuple[str, ...],
@@ -672,30 +812,41 @@ def persist_sanitized_json(
     binary_sha256: str | None,
     repo_root: Path = REPO_ROOT,
 ) -> None:
-    """Sanitize and hygiene-scan JSON payload IN MEMORY before writing a single byte to disk."""
+    """Sanitize and hygiene-scan raw string leaves AND serialized JSON IN MEMORY before disk write."""
     rel_path = "/".join(rel_parts)
     sanitized = sanitize_value(payload, run_dir, evidence_dir, repo_root)
+    leaf_findings = scan_object_leaves_in_memory(sanitized, rel_path, run_dir, evidence_dir, repo_root)
     serialized = json.dumps(sanitized, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    findings = scan_serialized_in_memory(rel_path, serialized, run_dir, evidence_dir, repo_root)
+    outer_findings = scan_serialized_in_memory(rel_path, serialized, run_dir, evidence_dir, repo_root)
+    findings = [*leaf_findings, *outer_findings]
     if findings:
         matched_rules = sorted({rule for rule, _ in findings})
         path_only_findings = check_hygiene.scan_path_and_text(rel_path, "", source_label="path")
-        safe_dest = ("hygiene-block.json",) if path_only_findings else rel_parts
         safe_artifact_label = "<redacted-path>" if path_only_findings else rel_path
-        minimal_record = {
-            "timestamp": utc_now_iso(),
-            "run_id": run_id,
-            "git_revision": git_revision,
-            "binary_sha256": binary_sha256,
-            "passed": False,
-            "redacted_due_to_hygiene_block": True,
-            "blocked_artifact": safe_artifact_label,
-            "matched_rules": matched_rules,
-        }
-        minimal_serialized = json.dumps(minimal_record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-        if scan_serialized_in_memory("/".join(safe_dest), minimal_serialized, run_dir, evidence_dir, repo_root):
-            raise HygieneBlockError(f"Pre-write hygiene gate blocked unsafe artifact (rules: {matched_rules})")
-        _safe_write_under_evidence(evidence_dir, safe_dest, minimal_serialized, expected_run_id=run_id)
+        _append_hygiene_block_record(
+            evidence_dir,
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=git_revision,
+            binary_sha256=binary_sha256,
+            blocked_artifact=safe_artifact_label,
+            matched_rules=matched_rules,
+            repo_root=repo_root,
+        )
+        if not path_only_findings and rel_parts != ("hygiene-block.json",):
+            minimal_record = {
+                "timestamp": utc_now_iso(),
+                "run_id": run_id,
+                "git_revision": git_revision,
+                "binary_sha256": binary_sha256,
+                "passed": False,
+                "redacted_due_to_hygiene_block": True,
+                "blocked_artifact": safe_artifact_label,
+                "matched_rules": matched_rules,
+            }
+            minimal_serialized = json.dumps(minimal_record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+            if not scan_serialized_in_memory(rel_path, minimal_serialized, run_dir, evidence_dir, repo_root):
+                _safe_write_under_evidence(evidence_dir, rel_parts, minimal_serialized, expected_run_id=run_id)
         raise HygieneBlockError(
             f"Pre-write hygiene gate blocked raw leak before persisting {safe_artifact_label} (rules: {matched_rules})"
         )
@@ -720,6 +871,16 @@ def persist_sanitized_markdown(
     findings = scan_serialized_in_memory(rel_path, sanitized, run_dir, evidence_dir, repo_root)
     if findings:
         matched_rules = sorted({rule for rule, _ in findings})
+        _append_hygiene_block_record(
+            evidence_dir,
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=git_revision,
+            binary_sha256=binary_sha256,
+            blocked_artifact=rel_path,
+            matched_rules=matched_rules,
+            repo_root=repo_root,
+        )
         minimal_md = (
             "# Blood Time Machine CLI verification proof\n\n"
             "- Result: FAIL\n"
@@ -1133,7 +1294,7 @@ def mode_launch(
     # Claim both directories atomically before writing any build output.
     claimed_identity = claim_fresh_run_dir(run_dir, run_id)
     try:
-        claim_fresh_evidence_dir(evidence_dir, run_id)
+        claim_fresh_evidence_dir(evidence_dir, run_id, claimed_identity)
         evidence_claimed = True
 
         blood_bin = find_blood_executable()
@@ -1335,9 +1496,13 @@ def mode_doctor(
     timeout_sec: float = 15.0,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    marker, run_identity = load_verified_run_marker(run_dir, require_ready=True)
     run_id = marker["run_id"]
-    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    load_verified_evidence_marker(
+        evidence_dir,
+        expected_run_id=run_id,
+        expected_run_identity=run_identity,
+    )
     assert_tree_has_no_symlinks(run_dir, "--run-dir")
 
     binary_path = run_dir / marker["binary_rel_path"]
@@ -2166,6 +2331,11 @@ def render_summary(
     raw_launch = read_json(evidence_dir / "launch.json") if (evidence_dir / "launch.json").is_file() else None
     raw_doctor = read_json(evidence_dir / "doctor.json") if (evidence_dir / "doctor.json").is_file() else None
     raw_cleanup = read_json(evidence_dir / "cleanup.json") if (evidence_dir / "cleanup.json").is_file() else None
+    raw_hygiene_block = (
+        read_json(evidence_dir / "hygiene-block.json")
+        if (evidence_dir / "hygiene-block.json").is_file()
+        else None
+    )
 
     bound_revision = expected_revision or (raw_launch or raw_doctor or {}).get("git_revision") or git_info(repo_root)["revision"]
     bound_binary_sha = (
@@ -2184,6 +2354,22 @@ def render_summary(
     cleanup = _check_binding(
         raw_cleanup, "cleanup.json", bound_run_id, bound_revision, bound_binary_sha, mismatched_reports, allow_null_binary=True
     )
+    hygiene_block = _check_binding(
+        raw_hygiene_block,
+        "hygiene-block.json",
+        bound_run_id,
+        bound_revision,
+        bound_binary_sha,
+        mismatched_reports,
+        allow_null_binary=True,
+    )
+    hygiene_blocks: list[dict[str, Any]] = []
+    if hygiene_block is not None:
+        raw_blocks = hygiene_block.get("blocks")
+        if isinstance(raw_blocks, list):
+            hygiene_blocks = raw_blocks
+        else:
+            hygiene_blocks = [hygiene_block]
 
     feature_reports: list[dict[str, Any]] = []
     features_dir = evidence_dir / "features"
@@ -2260,10 +2446,12 @@ def render_summary(
         incomplete_reasons.append("one or more feature reports failed")
     if any(r.get("passed") is not True for r in exec_reports):
         incomplete_reasons.append("one or more exec reports failed")
-    if cleanup is None or cleanup.get("passed") is not True:
+    if cleanup is None or cleanup.get("passed") is not True or cleanup.get("ok") is not True:
         incomplete_reasons.append("cleanup missing or failed")
     if mismatched_reports:
         incomplete_reasons.append(f"{len(mismatched_reports)} stale or mismatched report(s)")
+    if hygiene_blocks or (hygiene_block is not None and hygiene_block.get("passed") is not True):
+        incomplete_reasons.append(f"{max(len(hygiene_blocks), 1)} pre-write hygiene block(s) recorded")
     if simulated_failure:
         incomplete_reasons.append("simulated failure triggered")
     if fatal_error:
@@ -2287,9 +2475,15 @@ def render_summary(
         "launch_passed": launch.get("passed") is True if launch is not None else False,
         "doctor_passed": doctor.get("passed") is True if doctor is not None else False,
         "cleanup_recorded": cleanup is not None,
-        "cleanup_passed": cleanup.get("passed") is True if cleanup is not None else False,
+        "cleanup_passed": (
+            cleanup.get("passed") is True and cleanup.get("ok") is True
+            if cleanup is not None
+            else False
+        ),
         "missing_features": missing_features,
         "mismatched_reports": mismatched_reports,
+        "hygiene_block_count": len(hygiene_blocks),
+        "hygiene_blocks": hygiene_blocks,
         "incomplete_reasons": incomplete_reasons,
         "features": [
             {
@@ -2351,6 +2545,7 @@ def render_summary(
             f"- JSON envelopes schema-validated: {schema_passed}/{schema_checked}",
             f"- Per-invocation SHA-256 non-mutation checks clean: {mutation_clean}/{mutation_checked}",
             f"- Mismatched or stale reports rejected: {len(mismatched_reports)}",
+            f"- Pre-write hygiene blocks recorded: {len(hygiene_blocks)}",
         ]
     )
     if incomplete_reasons:
@@ -2424,9 +2619,13 @@ def mode_drive(
     timeout_sec: float = 15.0,
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    marker, run_identity = load_verified_run_marker(run_dir, require_ready=True)
     run_id = marker["run_id"]
-    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    load_verified_evidence_marker(
+        evidence_dir,
+        expected_run_id=run_id,
+        expected_run_identity=run_identity,
+    )
     assert_tree_has_no_symlinks(run_dir, "--run-dir")
 
     binary_path = run_dir / marker["binary_rel_path"]
@@ -2522,9 +2721,13 @@ def mode_exec(
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     validated_case = validate_case_id(case_id)
-    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    marker, run_identity = load_verified_run_marker(run_dir, require_ready=True)
     run_id = marker["run_id"]
-    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    load_verified_evidence_marker(
+        evidence_dir,
+        expected_run_id=run_id,
+        expected_run_identity=run_identity,
+    )
     assert_tree_has_no_symlinks(run_dir, "--run-dir")
 
     binary_path = run_dir / marker["binary_rel_path"]
@@ -2655,73 +2858,121 @@ def mode_cleanup(
     repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     checked_run = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    checked_evidence = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
+
+    # Step 1: Validate evidence ownership and run pairing BEFORE touching or deleting --run-dir.
+    if not os.path.lexists(checked_evidence):
+        raise VerificationError(
+            "Refusing cleanup: --evidence-dir does not exist or lacks verified ownership marker"
+        )
+    ev_marker, _ = load_verified_evidence_marker(
+        checked_evidence,
+        expected_run_id=expected_run_id,
+        expected_run_identity=expected_identity,
+    )
+    paired_run_id = ev_marker["run_id"]
+    paired_run_identity = (ev_marker["run_dir_dev"], ev_marker["run_dir_ino"])
+
     existed_before = os.path.lexists(checked_run)
     marker: dict[str, Any] | None = None
 
     if existed_before:
+        # Step 2: Validate --run-dir matches exact paired (run_id, st_dev, st_ino) BEFORE deletion.
+        assert_tree_has_no_symlinks(checked_run, "--run-dir")
+        load_verified_run_marker(
+            checked_run,
+            require_ready=False,
+            expected_run_id=paired_run_id,
+            expected_identity=paired_run_identity,
+        )
         marker = _delete_verified_run_dir(
             checked_run,
-            expected_run_id=expected_run_id,
-            expected_identity=expected_identity,
+            expected_run_id=paired_run_id,
+            expected_identity=paired_run_identity,
         )
+    else:
+        # Missing --run-dir is only idempotent if a matching passing cleanup.json already exists.
+        ev_fd, _ = _open_dir_nofollow(checked_evidence, "--evidence-dir")
+        try:
+            try:
+                prev_cleanup = _read_regular_json_in_dir(ev_fd, "cleanup.json", "cleanup.json")
+            except VerificationError as exc:
+                raise VerificationError(
+                    "Refusing cleanup for nonexistent --run-dir without a prior matching cleanup.json"
+                ) from exc
+        finally:
+            os.close(ev_fd)
+
+        if not (
+            isinstance(prev_cleanup, dict)
+            and prev_cleanup.get("run_id") == paired_run_id
+            and prev_cleanup.get("passed") is True
+            and prev_cleanup.get("ok") is True
+            and prev_cleanup.get("run_dir_removed") is True
+        ):
+            raise VerificationError(
+                "Refusing cleanup for nonexistent --run-dir: existing cleanup.json is not a matching passing record"
+            )
+        print(
+            f"OK [cleanup:{reason}]: <run-dir> already cleaned for {paired_run_id}; "
+            "<evidence-dir> preserved (True)"
+        )
+        return prev_cleanup
 
     removed = not os.path.lexists(checked_run)
-    evidence_exists = evidence_dir.exists()
+    evidence_exists = checked_evidence.exists()
 
-    ev_marker: dict[str, Any] | None = None
-    if evidence_exists:
-        ev_marker, _ = load_verified_evidence_marker(
-            evidence_dir,
-            expected_run_id=(marker["run_id"] if marker else expected_run_id),
-        )
-
-    bound_run_id = (marker or {}).get("run_id") or expected_run_id or (ev_marker or {}).get("run_id")
-    launch_doc = read_json(evidence_dir / "launch.json") if (evidence_dir / "launch.json").is_file() else None
-    bound_revision = (marker or {}).get("git_revision") or (launch_doc or {}).get("git_revision") or git_info(repo_root)["revision"]
+    launch_doc = read_json(checked_evidence / "launch.json") if (checked_evidence / "launch.json").is_file() else None
+    bound_revision = (
+        (marker or {}).get("git_revision")
+        or (launch_doc or {}).get("git_revision")
+        or git_info(repo_root)["revision"]
+    )
     bound_binary_sha = (marker or {}).get("binary_sha256")
     if bound_binary_sha is None and launch_doc is not None:
         bound_binary_sha = launch_doc.get("binary_sha256")
 
+    cleanup_ok = removed and evidence_exists
     cleanup_report = {
         "phase": "cleanup",
         "timestamp": utc_now_iso(),
-        "run_id": bound_run_id,
+        "run_id": paired_run_id,
         "git_revision": bound_revision,
         "binary_sha256": bound_binary_sha,
         "reason": reason,
         "run_dir_existed_before": existed_before,
         "run_dir_removed": removed,
         "evidence_dir_preserved": evidence_exists,
-        "passed": removed and evidence_exists,
+        "ok": cleanup_ok,
+        "passed": cleanup_ok,
     }
 
-    if evidence_exists:
-        persist_sanitized_json(
-            evidence_dir,
-            ("cleanup.json",),
-            cleanup_report,
+    persist_sanitized_json(
+        checked_evidence,
+        ("cleanup.json",),
+        cleanup_report,
+        run_dir=run_dir,
+        run_id=paired_run_id,
+        git_revision=bound_revision,
+        binary_sha256=bound_binary_sha,
+        repo_root=repo_root,
+    )
+    if (checked_evidence / "summary.json").is_file():
+        prev_summary = read_json(checked_evidence / "summary.json")
+        render_summary(
+            checked_evidence,
             run_dir=run_dir,
-            run_id=bound_run_id,
-            git_revision=bound_revision,
-            binary_sha256=bound_binary_sha,
+            expected_run_id=paired_run_id,
+            expected_revision=bound_revision,
+            expected_binary_sha256=bound_binary_sha,
+            simulated_failure=prev_summary.get("simulated_failure"),
+            fatal_error=prev_summary.get("fatal_error"),
             repo_root=repo_root,
         )
-        if (evidence_dir / "summary.json").is_file():
-            prev_summary = read_json(evidence_dir / "summary.json")
-            render_summary(
-                evidence_dir,
-                run_dir=run_dir,
-                expected_run_id=bound_run_id,
-                expected_revision=bound_revision,
-                expected_binary_sha256=bound_binary_sha,
-                simulated_failure=prev_summary.get("simulated_failure"),
-                fatal_error=prev_summary.get("fatal_error"),
-                repo_root=repo_root,
-            )
 
     if not removed:
         raise VerificationError("Cleanup failed: --run-dir still exists")
-    if existed_before and not evidence_exists:
+    if not evidence_exists:
         raise VerificationError("Cleanup removed --run-dir, but --evidence-dir does not exist")
     print(
         f"OK [cleanup:{reason}]: <run-dir> removed (existed_before={existed_before}); "

@@ -25,7 +25,7 @@ This project is written in Anomaly's Blood language (`v0.0.23`).
 
 This repository uses project-local verification skills under `.cursor/skills/`:
 
-- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` (added once the runnable app lands).
+- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` and its `feature-map.md`.
 - Formal verification skill: `.cursor/skills/verify-formal-blood-time-machine/` (added for the checkpoint/undo/fork/apply safety state machine).
 
 Upkeep rules:

@@ -7,10 +7,11 @@ Implements the pstack verification lifecycle for the bdev-tm CLI:
              human edits, and clean up partial <run-dir> on build failure.
   - doctor:  Read-only readiness check verifying ownership, HEAD revision, binary
              SHA-256, version JSON contract conformance, and zero mutations.
-  - drive:   Exercise all mapped feature groups (140 cases across 4 groups: 120
-             CLI cases + 20 contract linkage parity cases; 90 positive JSON
-             schema checks) with duplicate-key-rejecting parsing, per-invocation
-             SHA-256 content fingerprinting, and pre-write hygiene gating.
+  - drive:   Exercise all mapped feature groups (143 cases across 4 groups: 120
+             CLI cases + 23 contract linkage parity cases; 90 positive JSON
+             schema checks) with strict RFC 8259 parsing (rejecting duplicate
+             keys and NaN/Infinity constants), per-invocation SHA-256 content
+             fingerprinting, and pre-write hygiene gating.
   - exec:    Run a single isolated bdev-tm command with HEAD verification,
              optional --expect-exit/--expect-json assertions, timeout capture,
              and strict single-component --case path validation.
@@ -392,8 +393,12 @@ def _read_regular_json_in_dir(dir_fd: int, filename: str, label: str) -> Any:
             raise VerificationError(f"{label} is not a regular file")
         with os.fdopen(fd, "r", encoding="utf-8") as fh:
             fd = -1
-            return json.load(fh)
-    except json.JSONDecodeError as exc:
+            return validate_contracts.loads_strict_json(fh.read())
+    except (
+        json.JSONDecodeError,
+        validate_contracts.DuplicateKeyError,
+        validate_contracts.NonStandardJsonConstantError,
+    ) as exc:
         raise VerificationError(f"Malformed JSON in {label}") from exc
     finally:
         if fd >= 0:
@@ -900,7 +905,7 @@ def persist_sanitized_markdown(
 
 
 def read_json(path: Path) -> Any:
-    return json.loads(path.read_text(encoding="utf-8"))
+    return validate_contracts.loads_strict_json(path.read_text(encoding="utf-8"))
 
 
 def verify_evidence_hygiene(evidence_dir: Path) -> dict[str, Any]:
@@ -1264,6 +1269,13 @@ def validate_json_envelope(raw_stdout: str, root_schema: dict[str, Any]) -> tupl
             "valid": False,
             "jsonschema_cross_checked": False,
             "errors": [f"duplicate JSON key: {exc}"],
+        }
+    except validate_contracts.NonStandardJsonConstantError as exc:
+        return None, {
+            "checked": True,
+            "valid": False,
+            "jsonschema_cross_checked": False,
+            "errors": [f"non-standard JSON constant: {exc}"],
         }
     except json.JSONDecodeError as exc:
         return None, {
@@ -2531,8 +2543,12 @@ def drive_feature_contract_linkage_parity(
         if ids.get("trace_id") != "4bf92f3577b34da6a3ce929d0e0e4736":
             errs.append("reciprocal fixture missing W3C 32-hex trace_id")
         providers = {p.get("provider_name"): p for p in parsed.get("sibling_providers") or []}
-        if providers.get("blood-devtools", {}).get("provider_version") != "1.0.0-rc1":
-            errs.append("reciprocal fixture missing blood-devtools 1.0.0-rc1 ref")
+        if (
+            providers.get("blood-devtools", {}).get("provider_version") != "1.0.0-rc1"
+            or validate_contracts.DEVTOOLS_RC1_PINNED_COMMIT
+            not in providers.get("blood-devtools", {}).get("fixture_provenance", "")
+        ):
+            errs.append("reciprocal fixture missing blood-devtools 1.0.0-rc1 pinned provenance ref")
         if providers.get("blood-localhost", {}).get("provider_version") != "blood-localhost/v1":
             errs.append("reciprocal fixture missing blood-localhost/v1 ref")
 
@@ -2607,6 +2623,9 @@ def drive_feature_contract_linkage_parity(
         ("reject-all-zero-trace", "w3c-trace-and-tr-retirement", "invalid/trace_id_all_zero.json"),
         ("reject-explicit-null-checkpoint", "duplicate-key-and-explicit-null-parity", "invalid/explicit_null_checkpoint_id.json"),
         ("reject-explicit-null-verdict", "duplicate-key-and-explicit-null-parity", "invalid/explicit_null_verdict.json"),
+        ("reject-non-standard-nan", "duplicate-key-and-explicit-null-parity", "invalid/non_standard_json_nan.json"),
+        ("reject-non-standard-infinity", "duplicate-key-and-explicit-null-parity", "invalid/non_standard_json_infinity.json"),
+        ("reject-non-standard-neg-infinity", "duplicate-key-and-explicit-null-parity", "invalid/non_standard_json_neg_infinity.json"),
     ]
     for case_id, sub_feature, rel in negative_fixture_specs:
         raw_text = (fixtures_dir / rel).read_text(encoding="utf-8")

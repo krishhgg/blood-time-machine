@@ -192,15 +192,15 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
     summary = json.loads((ok_evidence / "summary.json").read_text(encoding="utf-8"))
     assert summary["overall_passed"] is True and summary["passed"] is True
     assert summary["hygiene"]["passed"] is True and summary["hygiene"]["findings_count"] == 0
-    assert summary["totals"]["cases"] == 140 and summary["totals"]["passed"] == 140
+    assert summary["totals"]["cases"] == 143 and summary["totals"]["passed"] == 143
     assert summary["totals"]["schema_checked"] == 90 and summary["totals"]["schema_passed"] == 90
-    assert summary["totals"]["non_mutation_clean"] == 140
+    assert summary["totals"]["non_mutation_clean"] == 143
 
     by_feature = {entry["feature_id"]: entry for entry in summary["features"]}
     assert by_feature["cli-version-help-json"]["passed_cases"] == 20
     assert by_feature["cli-malformed-arguments"]["passed_cases"] == 45
     assert by_feature["cli-unsupported-commands"]["passed_cases"] == 55
-    assert by_feature["contract-linkage-parity"]["passed_cases"] == 20
+    assert by_feature["contract-linkage-parity"]["passed_cases"] == 23
 
     run_id = summary["run_id"]
     git_rev = summary["git_revision"]
@@ -715,7 +715,7 @@ def test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage(ctx: Test
 
 
 def test_p1_hygiene_block_fails_final_summary_through_cleanup(ctx: TestContext) -> None:
-    """Start from a fully passing 140/140 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
+    """Start from a fully passing 143/143 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
     base = ctx.base
     run_dir = base / "run-hb-summary"
     ev_dir = base / "ev-hb-summary"
@@ -954,7 +954,37 @@ def test_contract_parity_duplicate_key_and_explicit_null(_ctx: TestContext) -> N
         assert parsed is None and res["valid"] is False
         assert any("duplicate" in err.lower() for err in res["errors"]), res["errors"]
 
-    # 3. Explicit null on correlation IDs and verdict, retired tr_, and sibling prefixes rejected.
+    # 3. Non-standard JSON constants (NaN, Infinity, -Infinity) rejected in data and additive fields.
+    non_std_samples = [
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"version","status":"ok","ok":true,"correlation_ids":{},"data":{"x":NaN}}'
+        ),
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"version","status":"ok","ok":true,"correlation_ids":{},"additive":Infinity}'
+        ),
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"version","status":"ok","ok":true,"correlation_ids":{},"data":{"x":-Infinity}}'
+        ),
+    ]
+    for raw_bad in non_std_samples:
+        parsed, res = verify_cli.validate_json_envelope(raw_bad, root_schema)
+        assert parsed is None and res["valid"] is False
+        assert any("non-standard" in err.lower() for err in res["errors"]), res["errors"]
+
+    # 4. Null trust-policy booleans classify as invalid_field (matching Blood), never trust_policy_violation.
+    null_policy_raw = (
+        '{"correlation_only":null,"forward_to_non_allowlisted_origins":false,'
+        '"include_credentials":false,"allowlisted_origins":[]}'
+    )
+    _, pol_valid, pol_reasons, _, _ = verify_cli.validate_contracts._evaluate_raw_json_case(
+        null_policy_raw, "CarrierTrustPolicy", root_schema, "null-trust-policy-bool"
+    )
+    assert pol_valid is False and pol_reasons == {"invalid_field"}, pol_reasons
+
+    # 5. Explicit null on correlation IDs and verdict, retired tr_, and sibling prefixes rejected.
     for rel in (
         "invalid/explicit_null_checkpoint_id.json",
         "invalid/explicit_null_verdict.json",
@@ -1003,7 +1033,7 @@ def main() -> int:
     total = len(SUITES)
     print(
         f"OK: cleanup and isolation self-test passed all {total}/{total} registered regression suites "
-        "(140/140 cases: 120 CLI + 20 contract linkage parity, 90/90 positive schema checks, "
+        "(143/143 cases: 120 CLI + 23 contract linkage parity, 90/90 positive schema checks, "
         "working-tree dirty/untracked fingerprinting, atomic ownership/pairing/symlink guards, "
         "--case escape guards, pre-write leaf/credential/storage hygiene canaries, "
         "hygiene-block summary failure through cleanup, standalone launch failure cleanup, "

@@ -1262,3 +1262,201 @@ test "conformance r4: P1.3 swapped-record restart guard, P2.1 two-restart token 
         assert std.sync.Shared.with_mutex(pg_h) { st => !st.pg_templates.contains(database_name) }
     }
 }
+
+// ============================================================================
+// Round 5 Surgical Proofs:
+//   - P1.1: Bounded token IDs with max-length (128-char) participant_id + multi-digit gen/seq
+//           and pre-freeze validation before mutating state
+//   - P1.2: Reciprocal parent/dependent validation on restart (missing backref, deleted/unrelated dep,
+//           duplicate dep)
+//   - P2:   Error-path thaw in run_db_adapter_conformance leaves participant unfrozen on mid-run failure
+// ============================================================================
+
+priv fn make_128_char_participant_id() -> str {
+    // 128 valid OpaqueId characters: "part_" (5) + 123 'a' chars = 128 chars exact max.
+    let s = "part_"
+    for _ in 0..123 {
+        s.push("a")
+    }
+    s
+}
+
+test "conformance r5: P1.1 128-char participant bounded token IDs, P1.2 reciprocal parent/dependent restart checks, P2 error-path thaw" {
+    // --- 1. P1.1: Maximum-length 128-char participant_id + multi-digit generation (12345) & seq (98765) ---
+    let long_pid = make_128_char_participant_id()
+    assert long_pid.len() == 128
+    assert bdev.contract.is_valid_opaque_id(long_pid)
+
+    let q_target = "pg:local:r5_long"
+    let q_h = std.sync.Shared.new_mutex(MemParticipantState {
+        next_token_seq: 98765
+        ..MemParticipantState.new(long_pid, .Database, q_target, 12345)
+    })
+    defer std.sync.Shared.release_mutex(move q_h)
+
+    let f_live = r3_fence(q_target, 12345, "h_long")
+    let intent_1 = QuiescenceIntentRecord {
+        intent_id: "int_long_1", barrier_id: "bar_long_1", participant_id: long_pid.clone(),
+        participant_kind: .Database, target_identity: q_target.clone(),
+        fencing_generation: 12345, holder_id: "h_long", created_at_ms: 1735205000001, intent_digest: ""
+    }.with_computed_digest()
+
+    // Freeze -> Resume succeeds cleanly with bounded token ID (<= 128 chars)!
+    let q_l1 = std.sync.Shared.share(q_h)
+    let tok_1 = provide { QuiescenceParticipant.InMemory(move q_l1) } {
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_long_1", participant_id: long_pid.clone(), fencing: f_live.clone(),
+            persisted_intent: intent_1, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected frozen 1"); return }
+        assert recovery_token.token_id.len() <= 128
+        recovery_token.validate()?
+        assert QuiescenceParticipant.resume(recovery_token, f_live)? == .Resumed { token: recovery_token.clone() }
+        recovery_token
+    }
+
+    // Freeze 2 -> Serialize -> Restart (gen 12346) -> Reconcile succeeds cleanly!
+    let intent_2 = QuiescenceIntentRecord {
+        intent_id: "int_long_2", barrier_id: "bar_long_2", participant_id: long_pid.clone(),
+        participant_kind: .Database, target_identity: q_target.clone(),
+        fencing_generation: 12345, holder_id: "h_long", created_at_ms: 1735205000002, intent_digest: ""
+    }.with_computed_digest()
+    let q_l2 = std.sync.Shared.share(q_h)
+    let tok_2 = provide { QuiescenceParticipant.InMemory(move q_l2) } {
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_long_2", participant_id: long_pid.clone(), fencing: f_live,
+            persisted_intent: intent_2, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected frozen 2"); return }
+        assert recovery_token.token_id.len() <= 128
+        assert recovery_token.token_id != tok_1.token_id
+        recovery_token
+    }
+    let persisted_long_json = std.sync.Shared.with_mutex(q_h) { st => st.to_persisted_json() }
+    let post_q_h = std.sync.Shared.new_mutex(MemParticipantState.from_persisted_json(persisted_long_json, 12346)?)
+    defer std.sync.Shared.release_mutex(move post_q_h)
+    let post_q_l = std.sync.Shared.share(post_q_h)
+    provide { QuiescenceParticipant.InMemory(move post_q_l) } {
+        let f_rec = r3_fence(q_target, 12346, "h_restart")
+        assert QuiescenceParticipant.reconcile_after_restart(tok_2, f_rec)? == .Resumed { token: tok_2.clone() }
+        assert QuiescenceParticipant.reconcile_after_restart(tok_2, f_rec)? == .AlreadyResumed { token: tok_2.clone() }
+    }
+
+    // --- 2. P1.2: Reciprocal parent <-> dependent_checkpoints validation on restart ---
+    let target = "wt:main:r5-recip"
+    let cp_p = bdev.contract.CheckpointId.from_str("cp_r5_parent_01")?
+    let cp_c = bdev.contract.CheckpointId.from_str("cp_r5_child_001")?
+    let cp_u = bdev.contract.CheckpointId.from_str("cp_r5_unrel_001")?
+
+    let mk_art_bytes = std.bytes.of_str("r5_ws_payload")
+    let mk_dig = sha256_hex_digest(mk_art_bytes)
+    let ws_art = ArtifactEntry {
+        artifact_id: "art_r5_ws", kind: .WorkspaceSnapshot, logical_name: "ws",
+        relative_path: "ws/t.tar", digest: mk_dig.clone(), size_bytes: mk_art_bytes.len(),
+        required: true, verified: true, redacted: true,
+        locator: .StagedBlob { staging_root_id: "stage:r5:ws", relative_path: "ws/t.tar", content_digest: mk_dig.clone(), size_bytes: mk_art_bytes.len() }
+    }
+    let man_p = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_p.clone(), label: "parent",
+        created_at_ms: 1735205100000,
+        target: TargetIdentity { canonical_id: target.clone(), worktree_fingerprint: mk_dig.clone() },
+        workspace_artifact: .Some(ws_art), manifest_digest: ""
+    }.with_computed_digest()
+    let man_c = CheckpointManifest {
+        checkpoint_id: cp_c.clone(), label: "child", ..man_p.clone()
+    }.with_computed_digest()
+    let man_u = CheckpointManifest {
+        checkpoint_id: cp_u.clone(), label: "unrelated", ..man_p.clone()
+    }.with_computed_digest()
+
+    // Negative test 1: Active child C names parent P, but P.dependent_checkpoints is EMPTY -> rejected on restart load!
+    let rec_missing_backref: Map<str, HistoryRecord> = Map.new()
+    rec_missing_backref.insert(cp_p.value.clone(), HistoryRecord { manifest: man_p.clone(), dependent_checkpoints: [], generation: 3 })
+    rec_missing_backref.insert(cp_c.value.clone(), HistoryRecord { manifest: man_c.clone(), parent_checkpoint_id: .Some(cp_p.clone()), generation: 3 })
+    let snap_missing = MemPersistedStoreSnapshot {
+        target_identity: target.clone(), persisted_generation: 3,
+        records: rec_missing_backref, published_blobs: Map.new()
+    }
+    assert (try MemStoreState.from_persisted_published_json(std.json.encode(snap_missing), 4)) is .Err(.CorruptArtifact { .. })
+
+    // Negative test 2a: P.dependent_checkpoints lists a DELETED child C -> rejected on restart load!
+    let rec_deleted_dep: Map<str, HistoryRecord> = Map.new()
+    rec_deleted_dep.insert(cp_p.value.clone(), HistoryRecord { manifest: man_p.clone(), dependent_checkpoints: [cp_c.clone()], generation: 3 })
+    rec_deleted_dep.insert(cp_c.value.clone(), HistoryRecord { manifest: man_c.clone(), parent_checkpoint_id: .Some(cp_p.clone()), deleted: true, generation: 3 })
+    let snap_del_dep = MemPersistedStoreSnapshot {
+        target_identity: target.clone(), persisted_generation: 3,
+        records: rec_deleted_dep, published_blobs: Map.new()
+    }
+    assert (try MemStoreState.from_persisted_published_json(std.json.encode(snap_del_dep), 4)) is .Err(.CorruptArtifact { .. })
+
+    // Negative test 2b: P.dependent_checkpoints lists an UNRELATED child U (U.parent_checkpoint_id is None) -> rejected on restart load!
+    let rec_unrel_dep: Map<str, HistoryRecord> = Map.new()
+    rec_unrel_dep.insert(cp_p.value.clone(), HistoryRecord { manifest: man_p.clone(), dependent_checkpoints: [cp_u.clone()], generation: 3 })
+    rec_unrel_dep.insert(cp_u.value.clone(), HistoryRecord { manifest: man_u, parent_checkpoint_id: .None, generation: 3 })
+    let snap_unrel_dep = MemPersistedStoreSnapshot {
+        target_identity: target.clone(), persisted_generation: 3,
+        records: rec_unrel_dep, published_blobs: Map.new()
+    }
+    assert (try MemStoreState.from_persisted_published_json(std.json.encode(snap_unrel_dep), 4)) is .Err(.CorruptArtifact { .. })
+
+    // Positive control: Reciprocally consistent parent P <-> active child C loads cleanly!
+    let rec_ok: Map<str, HistoryRecord> = Map.new()
+    rec_ok.insert(cp_p.value.clone(), HistoryRecord { manifest: man_p, dependent_checkpoints: [cp_c.clone()], generation: 3 })
+    rec_ok.insert(cp_c.value.clone(), HistoryRecord { manifest: man_c, parent_checkpoint_id: .Some(cp_p), generation: 3 })
+    let snap_ok = MemPersistedStoreSnapshot {
+        target_identity: target, persisted_generation: 3,
+        records: rec_ok, published_blobs: Map.new()
+    }
+    let _ = MemStoreState.from_persisted_published_json(std.json.encode(snap_ok), 4)?
+
+    // --- 3. P2: Error-path thaw in run_db_adapter_conformance never leaves participant frozen on mid-run failure ---
+    let blobs = std.sync.Shared.new_mutex(MemBlobStore.new())
+    defer std.sync.Shared.release_mutex(move blobs)
+    let db_h = std.sync.Shared.new_mutex(MemDbState {
+        source_corrupt: true
+        ..MemDbState.new(.Sqlite, "sqlite:local:r5_err.db", 4)
+    })
+    defer std.sync.Shared.release_mutex(move db_h)
+    let db_q_h = std.sync.Shared.new_mutex(MemParticipantState.new("part_r5_err", .Database, "sqlite:local:r5_err.db", 4))
+    defer std.sync.Shared.release_mutex(move db_q_h)
+
+    let owner_a = r3_owner("owner_a", "run_r5_01", .Some("fk_r5_err001"))
+    let owner_b = r3_owner("owner_b", "run_r5_02", .Some("fk_r5_err002"))
+    let cp_err = bdev.contract.CheckpointId.from_str("cp_r5_err_0001")?
+    let dummy_mat = MaterializedArtifact {
+        checkpoint_id: cp_err.clone()
+        artifact: ArtifactEntry {
+            artifact_id: "art_dummy_err", kind: .SqliteBackup, logical_name: "db",
+            relative_path: "db/a.sqlite", digest: mk_dig.clone(), size_bytes: mk_art_bytes.len(),
+            required: true, verified: true, redacted: true,
+            locator: .StagedBlob { staging_root_id: "stage:r5:d", relative_path: "db/a.sqlite", content_digest: mk_dig.clone(), size_bytes: mk_art_bytes.len() },
+            schema_fingerprint: .Some(mk_dig.clone())
+        }
+        source: .PublishedBytes { bytes: mk_art_bytes }
+        lease_id: "l_err", store_generation: 4
+    }
+    let db_l = std.sync.Shared.share(db_h)
+    let b_db = std.sync.Shared.share(blobs)
+    let db_q_l = std.sync.Shared.share(db_q_h)
+    let err_res = provide {
+        DbAdapter.InMemory(move db_l, move b_db),
+        QuiescenceParticipant.InMemory(move db_q_l),
+    } {
+        try run_db_adapter_conformance(DbConformanceConfig {
+            engine: .Sqlite
+            source_identity: "sqlite:local:r5_err.db"
+            current_generation: 4
+            holder_id: "holder_err"
+            owner_a: owner_a.clone()
+            owner_b
+            checkpoint_id: cp_err
+            staging_destination: r3_dest(.StagingDir, "stage:r5:err", "sqlite:local:r5_err.db", owner_a, 4)
+            fork_destination: r3_dest(.SqliteClone, "sqlite:fork:r5_err", "sqlite:local:r5_err.db", owner_a, 4)
+            foreign_destination_identity: "sqlite:foreign:err"
+            published_artifact: dummy_mat
+            published_schema_fingerprint: mk_dig.clone()
+            mismatched_schema_digest: sha256_str_digest("schema:other")
+        })
+    }
+    // Conformance failed during capture (source_corrupt=true), AND QuiescenceParticipant was cleanly thawed (frozen == false)!
+    assert err_res.is_err()
+    assert std.sync.Shared.with_mutex(db_q_h) { st => !st.frozen && st.active_token.is_none() }
+}

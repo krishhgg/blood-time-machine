@@ -86,6 +86,64 @@ pub struct MemPersistedStoreSnapshot {
     pub published_blobs: Map<str, Map<str, Vec<u8>>>
 }
 
+/// Validates every persisted checkpoint map key against its manifest identity, canonical digest,
+/// attached leases, and dependent-checkpoint references before reopening store state after restart.
+pub fn MemPersistedStoreSnapshot.validate(snap: MemPersistedStoreSnapshot) fails { AdapterError } {
+    if !bdev.contract.is_valid_target_identity(snap.target_identity) {
+        fail AdapterError.InvalidInput {
+            field: "persisted_store.target_identity"
+            reason: "target_identity must be a valid target identity"
+        }
+    }
+    if snap.persisted_generation == 0 {
+        fail AdapterError.InvalidInput {
+            field: "persisted_store.persisted_generation"
+            reason: "persisted_generation must be >= 1"
+        }
+    }
+    for map_key in snap.records.keys_view() {
+        let .Some(rec) = snap.records.lookup(map_key) else { continue }
+        if rec.manifest.checkpoint_id.value != map_key {
+            fail AdapterError.CorruptArtifact {
+                artifact_id: map_key.clone()
+                reason: "persisted record map key '$map_key' does not match manifest.checkpoint_id '${rec.manifest.checkpoint_id.value}'"
+            }
+        }
+        rec.manifest.validate()?
+        if rec.manifest.compute_canonical_digest() != rec.manifest.manifest_digest {
+            fail AdapterError.CorruptArtifact {
+                artifact_id: map_key.clone()
+                reason: "persisted manifest digest mismatch for checkpoint '$map_key'"
+            }
+        }
+        for l in rec.active_leases {
+            l.validate()?
+            if l.checkpoint_id.value != map_key {
+                fail AdapterError.CorruptArtifact {
+                    artifact_id: map_key.clone()
+                    reason: "persisted lease '${l.lease_id}' names checkpoint '${l.checkpoint_id.value}', not '$map_key'"
+                }
+            }
+        }
+        if rec.parent_checkpoint_id is .Some(pid) {
+            if pid.value == map_key || !snap.records.contains(pid.value) {
+                fail AdapterError.CorruptArtifact {
+                    artifact_id: map_key.clone()
+                    reason: "persisted parent_checkpoint_id '${pid.value}' is self-referential or missing"
+                }
+            }
+        }
+        for dep in rec.dependent_checkpoints {
+            if dep.value == map_key || !snap.records.contains(dep.value) {
+                fail AdapterError.CorruptArtifact {
+                    artifact_id: map_key.clone()
+                    reason: "persisted dependent checkpoint '${dep.value}' is self-referential or missing"
+                }
+            }
+        }
+    }
+}
+
 pub fn MemStoreState.to_persisted_published_json(st: MemStoreState) -> str {
     std.json.encode(MemPersistedStoreSnapshot {
         target_identity: st.target_identity.clone()
@@ -96,7 +154,8 @@ pub fn MemStoreState.to_persisted_published_json(st: MemStoreState) -> str {
 }
 
 /// Constructs a brand-new post-restart `MemStoreState` SOLELY from serialized durable
-/// published records and blobs (zero staged entries, zero shared staging handles).
+/// published records and blobs (zero staged entries, zero shared staging handles), after
+/// validating map-key <-> manifest <-> lease <-> dependency consistency.
 pub fn MemStoreState.from_persisted_published_json(
     raw_json: str,
     new_generation: u64,
@@ -109,6 +168,7 @@ pub fn MemStoreState.from_persisted_published_json(
             reason: "failed to decode persisted store state: $err"
         }
     }
+    snap.validate()?
     if new_generation <= snap.persisted_generation {
         fail AdapterError.StaleGeneration {
             target_identity: snap.target_identity.clone()
@@ -128,6 +188,22 @@ pub fn MemStoreState.from_persisted_published_json(
         simulate_fail_before_publish: false
         simulate_publish_uncertain: false
     }
+}
+
+priv fn lookup_verified_record(
+    records: Map<str, HistoryRecord>,
+    id: bdev.contract.CheckpointId,
+) -> Option<HistoryRecord> fails { AdapterError } {
+    let .Some(rec) = records.lookup(id.value) else {
+        return .None
+    }
+    if rec.manifest.checkpoint_id != id {
+        fail AdapterError.CorruptArtifact {
+            artifact_id: id.value.clone()
+            reason: "stored record manifest.checkpoint_id '${rec.manifest.checkpoint_id.value}' diverges from requested key '${id.value}'"
+        }
+    }
+    .Some(rec)
 }
 
 priv fn release_store_mutex(move s: std.sync.Shared<std.sync.Mutex<MemStoreState>>) {
@@ -565,7 +641,7 @@ pub layer CheckpointStore.InMemory(
         req.validate()?
         std.sync.Shared.with_mutex(state) { st =>
             req.fencing.verify_against(st.target_identity, st.current_generation)?
-            let .Some(rec) = st.records.lookup(req.checkpoint_id.value) else {
+            let .Some(rec) = lookup_verified_record(st.records, req.checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: req.checkpoint_id.value.clone() }
             }
             if rec.durability_uncertain || rec.expired || rec.deleted {
@@ -574,7 +650,10 @@ pub layer CheckpointStore.InMemory(
                 }
             }
             let lease_active = for l in rec.active_leases {
-                if l.lease_id == req.lease_id && l.holder_id == req.holder_id {
+                if l.lease_id == req.lease_id
+                    && l.holder_id == req.holder_id
+                    && l.checkpoint_id == req.checkpoint_id
+                {
                     break true
                 }
             } else {
@@ -647,7 +726,7 @@ pub layer CheckpointStore.InMemory(
 
     fn get(id: bdev.contract.CheckpointId) -> Option<HistoryRecord> fails { AdapterError } {
         std.sync.Shared.with_mutex(state) { st =>
-            st.records.lookup(id.value)
+            lookup_verified_record(st.records, id)?
         }
     }
 
@@ -679,11 +758,11 @@ pub layer CheckpointStore.InMemory(
         lease: CheckpointLease,
         fencing: FencingToken,
     ) -> CheckpointLease fails { AdapterError } {
-        lease.validate()?
+        validate_lease_acquire(lease, fencing)?
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
             let key = lease.checkpoint_id.value
-            let .Some(rec) = st.records.lookup(key) else {
+            let .Some(rec) = lookup_verified_record(st.records, lease.checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: key.clone() }
             }
             if rec.durability_uncertain {
@@ -718,10 +797,11 @@ pub layer CheckpointStore.InMemory(
         holder_id: str,
         fencing: FencingToken,
     ) fails { AdapterError } {
+        validate_lease_release(checkpoint_id, lease_id, holder_id, fencing)?
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
             let key = checkpoint_id.value
-            let .Some(rec) = st.records.lookup(key) else {
+            let .Some(rec) = lookup_verified_record(st.records, checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: key.clone() }
             }
             let remaining: Vec<CheckpointLease> = []
@@ -748,7 +828,7 @@ pub layer CheckpointStore.InMemory(
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
             let key = checkpoint_id.value
-            let .Some(rec) = st.records.lookup(key) else {
+            let .Some(rec) = lookup_verified_record(st.records, checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: key.clone() }
             }
             if rec.durability_uncertain {
@@ -774,7 +854,7 @@ pub layer CheckpointStore.InMemory(
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
             let key = checkpoint_id.value
-            let .Some(rec) = st.records.lookup(key) else {
+            let .Some(rec) = lookup_verified_record(st.records, checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: key.clone() }
             }
             if rec.durability_uncertain {
@@ -806,7 +886,7 @@ pub layer CheckpointStore.InMemory(
         std.sync.Shared.with_mutex(state) { mut st =>
             fencing.verify_against(st.target_identity, st.current_generation)?
             let key = checkpoint_id.value
-            let .Some(rec) = st.records.lookup(key) else {
+            let .Some(rec) = lookup_verified_record(st.records, checkpoint_id)? else {
                 fail AdapterError.NotFound { resource: key.clone() }
             }
             if rec.durability_uncertain {
@@ -1249,34 +1329,36 @@ pub layer DbAdapter.InMemory(
         }
     }
 
-    fn preflight_quiesce(req: QuiescenceRequest) -> QuiescenceOutcome fails { AdapterError } {
-        req.validate()?
+    fn check_quiesce_readiness(
+        source_identity: str,
+        fencing: FencingToken,
+    ) -> DbQuiesceReadiness fails { AdapterError } {
         std.sync.Shared.with_mutex(state) { st =>
-            req.fencing.verify_against(st.source_identity, st.current_generation)?
+            fencing.verify_against(st.source_identity, st.current_generation)?
+            if source_identity != st.source_identity {
+                fail AdapterError.PreconditionFailed {
+                    reason: "check_quiesce_readiness source '$source_identity' does not match adapter source '${st.source_identity}'"
+                }
+            }
             if st.migration_in_progress {
-                return QuiescenceOutcome.RefusedMigrationInProgress {
-                    reason: "schema migration lock detected during preflight quiesce"
+                return DbQuiesceReadiness.RefusedMigrationInProgress {
+                    migration_id: "active_ddl_lock"
+                    reason: "schema migration lock detected during read-only quiesce preflight"
                 }
             }
             if st.active_writers > 0 {
-                return QuiescenceOutcome.RefusedActiveWork {
-                    active_count: st.active_writers
+                return DbQuiesceReadiness.RefusedActiveWriters {
+                    count: st.active_writers
                     reason: "active database writers present"
                 }
             }
-            QuiescenceOutcome.Frozen {
-                recovery_token: QuiescenceRecoveryToken {
-                    token_id: "qtok_db_mem_01"
-                    barrier_id: req.barrier_id.clone()
-                    participant_id: req.participant_id.clone()
-                    participant_kind: .Database
-                    target_identity: st.source_identity.clone()
-                    persisted_intent_id: req.persisted_intent.intent_id.clone()
-                    persisted_intent_digest: req.persisted_intent.intent_digest.clone()
-                    fencing: req.fencing.clone()
-                    frozen_at_ms: 1735200002000
+            if st.unknown_connections > 0 {
+                return DbQuiesceReadiness.RefusedUnknownConnections {
+                    count: st.unknown_connections
+                    reason: "unknown database connections present; refusing to evict"
                 }
             }
+            DbQuiesceReadiness.ReadyToFreeze
         }
     }
 
@@ -1765,6 +1847,26 @@ pub layer DbAdapter.InMemory(
         req.validate()?
         std.sync.Shared.with_mutex(state) { mut st =>
             req.fencing.verify_against(st.source_identity, st.current_generation)?
+            // P2.3: For PostgreSQL templates, re-verify the LIVE template record's current owner,
+            // cluster identity, resource identity, and ownership_generation BEFORE trusting cached
+            // resource-map metadata or deleting the template.
+            if req.ownership.resource_kind is .PostgresTemplate {
+                let rid = req.ownership.resource_identity
+                if st.pg_template_by_resource.lookup(rid) is .Some(tpl_name) {
+                    if st.pg_templates.lookup(tpl_name) is .Some(live_tpl) {
+                        if live_tpl.cluster_identity != st.source_identity
+                            || live_tpl.resource_identity != rid
+                            || live_tpl.owner_role != req.ownership.owner.owner_id
+                            || live_tpl.ownership_generation != req.ownership.generation
+                        {
+                            return CleanupOutcome.RefusedForeignOrUnowned {
+                                resource_identity: rid.clone()
+                                reason: "live PostgreSQL template ownership or generation drifted from presented marker; preserving template"
+                            }
+                        }
+                    }
+                }
+            }
             let (outcome, next_res, next_hist) = run_mem_cleanup(st.resources, st.cleaned_history, req)
             if outcome is .Cleaned { resource_identity } {
                 if req.ownership.resource_kind is .PostgresTemplate {
@@ -2235,23 +2337,47 @@ priv fn release_ws_mutex(move s: std.sync.Shared<std.sync.Mutex<MemWorkspaceStat
     std.sync.Shared.release_mutex(move s)
 }
 
+@derive(Eq, Show, std.Json)
+priv struct CanonicalWorkspaceFileEntry {
+    path: str
+    content: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CanonicalWorkspaceContentInput {
+    version: u32
+    files: Vec<CanonicalWorkspaceFileEntry>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct CanonicalUndoPlanInput {
+    version: u32
+    checkpoint_id: str
+    worktree_id: str
+    target_identity: str
+    generation: u64
+    content_fingerprint: str
+    files_to_revert: Vec<str>
+    preserved_human_files: Vec<str>
+}
+
 priv fn compute_workspace_content_fp(st: MemWorkspaceState) -> str {
-    let content_raw: str = ""
     let keys: Vec<str> = []
     for k in st.tracked_files.keys_view() {
         keys.push(k.clone())
     }
     keys.sort()
+    let files: Vec<CanonicalWorkspaceFileEntry> = Vec.with_capacity(keys.len())
     for k in keys {
         let v = st.tracked_files.lookup(k) ?? ""
-        content_raw.push("$k=$v\n")
+        files.push(CanonicalWorkspaceFileEntry { path: k.clone(), content: v })
     }
-    sha256_str_digest(content_raw)
+    sha256_str_digest(std.json.encode(CanonicalWorkspaceContentInput { version: 1, files }))
 }
 
-/// Computes canonical SHA-256 `plan_digest` bound to `(checkpoint_id, worktree_id,
-/// target_identity, generation, content_fingerprint, files_to_revert, preserved_human_files)`
-/// so an approval for checkpoint A or worktree 1 can never satisfy checkpoint B or worktree 2.
+/// Computes canonical SHA-256 `plan_digest` via typed `std.Json` encoding (never comma-delimited)
+/// bound to `(checkpoint_id, worktree_id, target_identity, generation, content_fingerprint,
+/// files_to_revert, preserved_human_files)`.
 priv fn compute_workspace_undo_digests(
     st: MemWorkspaceState,
     checkpoint_id: bdev.contract.CheckpointId,
@@ -2260,28 +2386,17 @@ priv fn compute_workspace_undo_digests(
     preserved_human_files: Vec<str>,
 ) -> (str, str) {
     let content_fp = compute_workspace_content_fp(st)
-    let buf = std.bytes.Bytes.new()
-    buf.push_str("btm-undo-plan-v1:")
-    buf.push_str(checkpoint_id.value)
-    buf.push_byte('|')
-    buf.push_str(worktree_id.value)
-    buf.push_byte('|')
-    buf.push_str(st.target_identity)
-    buf.push_byte('|')
-    buf.push_str("${st.current_generation}")
-    buf.push_byte('|')
-    buf.push_str(content_fp)
-    buf.push_str("|revert:")
-    for f in files_to_revert {
-        buf.push_str(f)
-        buf.push_byte(',')
-    }
-    buf.push_str("|preserve:")
-    for f in preserved_human_files {
-        buf.push_str(f)
-        buf.push_byte(',')
-    }
-    (sha256_hex_digest(buf.view_of()), content_fp)
+    let encoded = std.json.encode(CanonicalUndoPlanInput {
+        version: 1
+        checkpoint_id: checkpoint_id.value.clone()
+        worktree_id: worktree_id.value.clone()
+        target_identity: st.target_identity.clone()
+        generation: st.current_generation
+        content_fingerprint: content_fp.clone()
+        files_to_revert: files_to_revert.clone()
+        preserved_human_files: preserved_human_files.clone()
+    })
+    (sha256_str_digest(encoded), content_fp)
 }
 
 pub layer WorkspaceAdapter.InMemory(
@@ -2802,6 +2917,7 @@ pub fn MemParticipantState.to_persisted_json(st: MemParticipantState) -> str {
         participant_kind: st.kind
         target_identity: st.target_identity.clone()
         persisted_generation: st.current_generation
+        next_token_seq: st.next_token_seq
         frozen: st.frozen
         active_token: st.active_token.clone()
         last_resumed_token: st.last_resumed_token.clone()
@@ -2812,7 +2928,7 @@ pub fn MemParticipantState.to_persisted_json(st: MemParticipantState) -> str {
 
 /// Constructs a brand-new post-restart participant state SOLELY from serialized recovery JSON
 /// with a strictly-higher post-restart fencing generation (zero shared memory with pre-crash
-/// instance), after validating structural consistency via `PersistedParticipantRecoveryState.validate()`.
+/// instance), preserving monotonic `next_token_seq` after validating structural consistency.
 pub fn MemParticipantState.from_persisted_json(
     raw_json: str,
     new_generation: u64,
@@ -2846,7 +2962,7 @@ pub fn MemParticipantState.from_persisted_json(
         unavailable: false
         ownership_lost: snap.ownership_lost
         fail_next_resume: false
-        next_token_seq: 100
+        next_token_seq: snap.next_token_seq
     }
 }
 
@@ -2899,7 +3015,7 @@ pub layer QuiescenceParticipant.InMemory(
             }
             let seq = st.next_token_seq
             st.next_token_seq = seq + 1
-            let tok_id = "qtok_${st.id}_$seq"
+            let tok_id = "qtok_${st.id}_g${st.current_generation}_s$seq"
             let tok = QuiescenceRecoveryToken {
                 token_id: tok_id
                 barrier_id: req.barrier_id.clone()
@@ -2950,13 +3066,14 @@ pub layer QuiescenceParticipant.InMemory(
                         recovery_token: token.clone()
                     }
                 }
+                let resumed_tok = active.clone()
                 st.frozen = false
-                st.last_resumed_token = .Some(active.clone())
+                st.last_resumed_token = .Some(resumed_tok.clone())
                 st.active_token = .None
-                return ResumeOutcome.Resumed { participant_id: st.id.clone() }
+                return ResumeOutcome.Resumed { token: resumed_tok }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
-                return ResumeOutcome.AlreadyResumed { participant_id: st.id.clone() }
+                return ResumeOutcome.AlreadyResumed { token: prev.clone() }
             }
             ResumeOutcome.StaleOrMismatchedToken {
                 participant_id: st.id.clone()
@@ -3000,13 +3117,14 @@ pub layer QuiescenceParticipant.InMemory(
                         reason: "restart token does not match persisted active freeze token"
                     }
                 }
+                let resumed_tok = active.clone()
                 st.frozen = false
-                st.last_resumed_token = .Some(active.clone())
+                st.last_resumed_token = .Some(resumed_tok.clone())
                 st.active_token = .None
-                return ResumeOutcome.Resumed { participant_id: st.id.clone() }
+                return ResumeOutcome.Resumed { token: resumed_tok }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
-                return ResumeOutcome.AlreadyResumed { participant_id: st.id.clone() }
+                return ResumeOutcome.AlreadyResumed { token: prev.clone() }
             }
             ResumeOutcome.StaleOrMismatchedToken {
                 participant_id: st.id.clone()

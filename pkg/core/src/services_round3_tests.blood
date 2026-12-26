@@ -974,13 +974,18 @@ test "conformance r3: P1.5 ownership-loss handoff refusal across all 4 adapters,
     let bad_tok = QuiescenceRecoveryToken { persisted_intent_digest: "not-a-sha256", ..valid_tok.clone() }
     assert (try (PersistedParticipantRecoveryState {
         participant_id: "p_db", participant_kind: .Database, target_identity: "pg:local:p24",
-        persisted_generation: 3, frozen: true, active_token: .Some(bad_tok)
+        persisted_generation: 3, next_token_seq: 2, frozen: true, active_token: .Some(bad_tok)
     }).validate()) is .Err(.InvalidInput { .. })
+    // Non-monotonic next_token_seq (< 2 when an active token exists) rejected!
+    assert (try (PersistedParticipantRecoveryState {
+        participant_id: "p_db", participant_kind: .Database, target_identity: "pg:local:p24",
+        persisted_generation: 3, next_token_seq: 1, frozen: true, active_token: .Some(valid_tok.clone())
+    }).validate()) is .Err(.CorruptArtifact { .. })
 
     // Tampered frozen_at_ms or tampered original capture fencing rejected across restart!
     let valid_state = PersistedParticipantRecoveryState {
         participant_id: "p_db", participant_kind: .Database, target_identity: "pg:local:p24",
-        persisted_generation: 3, frozen: true, active_token: .Some(valid_tok.clone())
+        persisted_generation: 3, next_token_seq: 2, frozen: true, active_token: .Some(valid_tok.clone())
     }
     valid_state.validate()?
     let post_q_h = std.sync.Shared.new_mutex(MemParticipantState.from_persisted_json(std.json.encode(valid_state), 4)?)
@@ -998,6 +1003,262 @@ test "conformance r3: P1.5 ownership-loss handoff refusal across all 4 adapters,
         let bad_f = QuiescenceRecoveryToken { fencing: r3_fence("pg:local:p24", 3, "forged_holder"), ..valid_tok.clone() }
         assert QuiescenceParticipant.reconcile_after_restart(bad_f, rec_f4)? is .StaleOrMismatchedToken { .. }
         // Authentic persisted token with strictly-higher recovery fence (4 > 3) succeeds!
-        assert QuiescenceParticipant.reconcile_after_restart(valid_tok, rec_f4)? == .Resumed { participant_id: "p_db" }
+        assert QuiescenceParticipant.reconcile_after_restart(valid_tok, rec_f4)? == .Resumed { token: valid_tok.clone() }
+    }
+}
+
+// ============================================================================
+// Round 4 Hardening Proofs:
+//   - P1.3: Swapped-record restart & direct materialization rejection
+//   - P2.1: Two successive restart cycles with zero token ID collisions
+//   - P2.2: Canonical JSON undo plan & content fingerprints (comma/newline disambiguation)
+//   - P2.3: Live PostgreSQL template ownership & generation drift refusal before cleanup
+// ============================================================================
+
+test "conformance r4: P1.3 swapped-record restart guard, P2.1 two-restart token monotonicity, P2.2 canonical JSON undo digests, P2.3 live PG template cleanup verification" {
+    let blobs = std.sync.Shared.new_mutex(MemBlobStore.new())
+    defer std.sync.Shared.release_mutex(move blobs)
+
+    // --- 1. P1.3: Swapped valid checkpoint B under checkpoint A's key rejected on deserialization AND direct lookup/materialization ---
+    let target = "wt:main:r4-swap"
+    let owner = r3_owner("owner_r4", "run_r4_01", .Some("fk_r4_00001"))
+    let cp_a = bdev.contract.CheckpointId.from_str("cp_r4_swap_aaa")?
+    let cp_b = bdev.contract.CheckpointId.from_str("cp_r4_swap_bbb")?
+
+    let bytes_a = std.bytes.of_str("payload_A")
+    let bytes_b = std.bytes.of_str("payload_B")
+    let dig_a = std.sync.Shared.with_mutex(blobs) { mut bs => bs.put("stage:r4:a", "ws/a.tar", bytes_a.clone()) }
+    let dig_b = std.sync.Shared.with_mutex(blobs) { mut bs => bs.put("stage:r4:b", "ws/b.tar", bytes_b.clone()) }
+
+    let art_a = ArtifactEntry {
+        artifact_id: "art_ws_a", kind: .WorkspaceSnapshot, logical_name: "ws-a",
+        relative_path: "ws/a.tar", digest: dig_a.clone(), size_bytes: bytes_a.len(),
+        required: true, verified: true, redacted: true,
+        locator: .StagedBlob { staging_root_id: "stage:r4:a", relative_path: "ws/a.tar", content_digest: dig_a.clone(), size_bytes: bytes_a.len() }
+    }
+    let art_b = ArtifactEntry {
+        artifact_id: "art_ws_b", kind: .WorkspaceSnapshot, logical_name: "ws-b",
+        relative_path: "ws/b.tar", digest: dig_b.clone(), size_bytes: bytes_b.len(),
+        required: true, verified: true, redacted: true,
+        locator: .StagedBlob { staging_root_id: "stage:r4:b", relative_path: "ws/b.tar", content_digest: dig_b.clone(), size_bytes: bytes_b.len() }
+    }
+    let man_a = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_a.clone(), label: "A",
+        created_at_ms: 1735204000000,
+        target: TargetIdentity { canonical_id: target.clone(), worktree_fingerprint: dig_a },
+        workspace_artifact: .Some(art_a), manifest_digest: ""
+    }.with_computed_digest()
+    let man_b = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_b.clone(), label: "B",
+        created_at_ms: 1735204000001,
+        target: TargetIdentity { canonical_id: target.clone(), worktree_fingerprint: dig_b },
+        workspace_artifact: .Some(art_b), manifest_digest: ""
+    }.with_computed_digest()
+    man_a.validate()?
+    man_b.validate()?
+
+    let lease_for_a = CheckpointLease {
+        lease_id: "lease_swap_a", checkpoint_id: cp_a.clone(), holder_id: "holder_r4", purpose: .Restore
+    }
+    let rec_b_under_a = HistoryRecord {
+        manifest: man_b.clone()
+        active_leases: [lease_for_a]
+        generation: 3
+    }
+    let swapped_records: Map<str, HistoryRecord> = Map.new()
+    swapped_records.insert(cp_a.value.clone(), rec_b_under_a.clone())
+    let b_bucket: Map<str, Vec<u8>> = Map.new()
+    b_bucket.insert("art_ws_b", bytes_b)
+    let swapped_blobs: Map<str, Map<str, Vec<u8>>> = Map.new()
+    swapped_blobs.insert(cp_a.value.clone(), b_bucket)
+
+    // Deserializing swapped record MUST fail closed with CorruptArtifact!
+    let swapped_snap = MemPersistedStoreSnapshot {
+        target_identity: target.clone()
+        persisted_generation: 3
+        records: swapped_records.clone()
+        published_blobs: swapped_blobs.clone()
+    }
+    assert (try MemStoreState.from_persisted_published_json(std.json.encode(swapped_snap), 4))
+        is .Err(.CorruptArtifact { .. })
+
+    // Even if injected directly into live MemStoreState, BOTH get(cp_a) AND materialize_published_artifact(cp_a) MUST fail with CorruptArtifact!
+    let live_swapped_h = std.sync.Shared.new_mutex(MemStoreState {
+        records: swapped_records
+        published_blobs: swapped_blobs
+        ..MemStoreState.new(target, 4)
+    })
+    defer std.sync.Shared.release_mutex(move live_swapped_h)
+    let live_swapped_l = std.sync.Shared.share(live_swapped_h)
+    let blobs_sw = std.sync.Shared.share(blobs)
+    provide { CheckpointStore.InMemory(move live_swapped_l, move blobs_sw) } {
+        let f4 = r3_fence(target, 4, "holder_r4")
+        assert (try CheckpointStore.get(cp_a)) is .Err(.CorruptArtifact { .. })
+        assert (try CheckpointStore.materialize_published_artifact(ArtifactMaterializeRequest {
+            checkpoint_id: cp_a.clone(), artifact_id: "art_ws_b",
+            lease_id: "lease_swap_a", holder_id: "holder_r4", fencing: f4
+        })) is .Err(.CorruptArtifact { .. })
+    }
+
+    // --- 2. P2.1: Two successive restart cycles prove monotonic next_token_seq and ZERO token ID collisions ---
+    let mk_q_intent = {
+        // Inline helper factory via local closure avoided; construct per cycle explicitly below.
+        "pg:local:r4_q"
+    }
+    let q_target = mk_q_intent
+    let q0_h = std.sync.Shared.new_mutex(MemParticipantState.new("p_r4_db", .Database, q_target, 3))
+    defer std.sync.Shared.release_mutex(move q0_h)
+    let f_g3 = r3_fence(q_target, 3, "h_q")
+    let i1 = QuiescenceIntentRecord {
+        intent_id: "int_c1", barrier_id: "bar_c1", participant_id: "p_r4_db",
+        participant_kind: .Database, target_identity: q_target.clone(),
+        fencing_generation: 3, holder_id: "h_q", created_at_ms: 1735204100001, intent_digest: ""
+    }.with_computed_digest()
+    let q0_l = std.sync.Shared.share(q0_h)
+    let tok1 = provide { QuiescenceParticipant.InMemory(move q0_l) } {
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_c1", participant_id: "p_r4_db", fencing: f_g3, persisted_intent: i1, timeout_ms: 2000
+        })? else { std.test.fail_msg("freeze 1"); return }
+        recovery_token
+    }
+    let json_after_c1 = std.sync.Shared.with_mutex(q0_h) { st => st.to_persisted_json() }
+
+    // Crash/Restart 1 (gen 3 -> gen 4): reconcile tok1, then freeze 2 at gen 4!
+    let q1_h = std.sync.Shared.new_mutex(MemParticipantState.from_persisted_json(json_after_c1, 4)?)
+    defer std.sync.Shared.release_mutex(move q1_h)
+    let f_g4 = r3_fence(q_target, 4, "h_q")
+    let i2 = QuiescenceIntentRecord {
+        intent_id: "int_c2", barrier_id: "bar_c2", participant_id: "p_r4_db",
+        participant_kind: .Database, target_identity: q_target.clone(),
+        fencing_generation: 4, holder_id: "h_q", created_at_ms: 1735204100002, intent_digest: ""
+    }.with_computed_digest()
+    let q1_l = std.sync.Shared.share(q1_h)
+    let tok2 = provide { QuiescenceParticipant.InMemory(move q1_l) } {
+        assert QuiescenceParticipant.reconcile_after_restart(tok1, f_g4)? == .Resumed { token: tok1.clone() }
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_c2", participant_id: "p_r4_db", fencing: f_g4, persisted_intent: i2, timeout_ms: 2000
+        })? else { std.test.fail_msg("freeze 2"); return }
+        recovery_token
+    }
+    let json_after_c2 = std.sync.Shared.with_mutex(q1_h) { st => st.to_persisted_json() }
+
+    // Crash/Restart 2 (gen 4 -> gen 5): reconcile tok2, then freeze 3 at gen 5 and resume!
+    let q2_h = std.sync.Shared.new_mutex(MemParticipantState.from_persisted_json(json_after_c2, 5)?)
+    defer std.sync.Shared.release_mutex(move q2_h)
+    let f_g5 = r3_fence(q_target, 5, "h_q")
+    let i3 = QuiescenceIntentRecord {
+        intent_id: "int_c3", barrier_id: "bar_c3", participant_id: "p_r4_db",
+        participant_kind: .Database, target_identity: q_target.clone(),
+        fencing_generation: 5, holder_id: "h_q", created_at_ms: 1735204100003, intent_digest: ""
+    }.with_computed_digest()
+    let q2_l = std.sync.Shared.share(q2_h)
+    let tok3 = provide { QuiescenceParticipant.InMemory(move q2_l) } {
+        assert QuiescenceParticipant.reconcile_after_restart(tok2, f_g5)? == .Resumed { token: tok2.clone() }
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_c3", participant_id: "p_r4_db", fencing: f_g5.clone(), persisted_intent: i3, timeout_ms: 2000
+        })? else { std.test.fail_msg("freeze 3"); return }
+        assert QuiescenceParticipant.resume(recovery_token, f_g5)? == .Resumed { token: recovery_token.clone() }
+        recovery_token
+    }
+    assert tok1.token_id != tok2.token_id
+    assert tok2.token_id != tok3.token_id
+    assert tok1.token_id != tok3.token_id
+    assert std.sync.Shared.with_mutex(q2_h) { st => st.next_token_seq } == 4
+
+    // --- 3. P2.2: Canonical JSON undo plan & content fingerprints disambiguate commas and newlines ---
+    let ws1_h = std.sync.Shared.new_mutex(MemWorkspaceState.new("wt:main:r4_canon", 4))
+    defer std.sync.Shared.release_mutex(move ws1_h)
+    let ws2_h = std.sync.Shared.new_mutex(MemWorkspaceState.new("wt:main:r4_canon", 4))
+    defer std.sync.Shared.release_mutex(move ws2_h)
+    std.sync.Shared.with_mutex(ws1_h) { mut st => st.revert_targets = ["a,b"] }
+    std.sync.Shared.with_mutex(ws2_h) { mut st => st.revert_targets = ["a", "b"] }
+
+    let wt_canon = bdev.contract.WorktreeId.from_str("wt_r4_canon01")?
+    let ws_f4 = r3_fence("wt:main:r4_canon", 4, "h_ws")
+    let ws1_l = std.sync.Shared.share(ws1_h)
+    let b_ws1 = std.sync.Shared.share(blobs)
+    let p_comma_single = provide { WorkspaceAdapter.InMemory(move ws1_l, move b_ws1) } {
+        WorkspaceAdapter.plan_selective_undo(SelectiveUndoPlanRequest {
+            worktree_id: wt_canon.clone(), target_checkpoint_id: cp_a.clone(), attribution: .Trusted, fencing: ws_f4.clone()
+        })?
+    }
+    let ws2_l = std.sync.Shared.share(ws2_h)
+    let b_ws2 = std.sync.Shared.share(blobs)
+    let p_comma_split = provide { WorkspaceAdapter.InMemory(move ws2_l, move b_ws2) } {
+        WorkspaceAdapter.plan_selective_undo(SelectiveUndoPlanRequest {
+            worktree_id: wt_canon.clone(), target_checkpoint_id: cp_a.clone(), attribution: .Trusted, fencing: ws_f4.clone()
+        })?
+    }
+    assert p_comma_single.plan_digest != p_comma_split.plan_digest
+
+    // Content fingerprint disambiguates filename/content delimiter collisions (`"a,b"` vs `"a"+"b"`, and embedded newline `"1\nb=2"` vs two files)!
+    std.sync.Shared.with_mutex(ws1_h) { mut st =>
+        let m: Map<str, str> = Map.new()
+        m.insert("a", "1\nb=2")
+        st.tracked_files = m
+    }
+    std.sync.Shared.with_mutex(ws2_h) { mut st =>
+        let m: Map<str, str> = Map.new()
+        m.insert("a", "1")
+        m.insert("b", "2")
+        st.tracked_files = m
+    }
+    let ws1_l2 = std.sync.Shared.share(ws1_h)
+    let b_ws12 = std.sync.Shared.share(blobs)
+    let d_nl_one = provide { WorkspaceAdapter.InMemory(move ws1_l2, move b_ws12) } {
+        WorkspaceAdapter.inspect(wt_canon)?
+    }
+    let ws2_l2 = std.sync.Shared.share(ws2_h)
+    let b_ws22 = std.sync.Shared.share(blobs)
+    let d_nl_two = provide { WorkspaceAdapter.InMemory(move ws2_l2, move b_ws22) } {
+        WorkspaceAdapter.inspect(wt_canon)?
+    }
+    assert d_nl_one.target.worktree_fingerprint != d_nl_two.target.worktree_fingerprint
+
+    // --- 4. P2.3: Live PostgreSQL template ownership & generation drift refusal before cleanup ---
+    let pg_h = std.sync.Shared.new_mutex(MemDbState.new(.Postgres, "pg:local:r4_tpl", 4))
+    defer std.sync.Shared.release_mutex(move pg_h)
+    let pg_l = std.sync.Shared.share(pg_h)
+    let b_pg = std.sync.Shared.share(blobs)
+    provide { DbAdapter.InMemory(move pg_l, move b_pg) } {
+        let f4 = r3_fence("pg:local:r4_tpl", 4, "h_pg")
+        let tpl_dest = r3_dest(.PostgresTemplate, "pg:tpl:r4_live", "pg:local:r4_tpl", owner, 4)
+        let .Captured { artifact: pg_art, .. } = DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_a, source_identity: "pg:local:r4_tpl",
+            staging_destination: tpl_dest.clone(), fencing: f4.clone(), require_quiesced: false
+        })? else { std.test.fail_msg("pg r4 cap"); return }
+        let .PostgresImmutableTemplate { database_name, .. } = pg_art.locator else { return }
+
+        // Drift 1: Mutate LIVE template owner_role while cached resource map still matches old marker -> MUST refuse and preserve template!
+        std.sync.Shared.with_mutex(pg_h) { mut st =>
+            if st.pg_templates.lookup(database_name) is .Some(t) {
+                st.pg_templates.insert(database_name.clone(), MemPgTemplateRecord { owner_role: "other_dba_role", ..t.clone() })
+            }
+        }
+        assert DbAdapter.cleanup_owned(CleanupRequest { ownership: tpl_dest.ownership.clone(), fencing: f4.clone() })?
+            is .RefusedForeignOrUnowned { .. }
+        assert std.sync.Shared.with_mutex(pg_h) { st => st.pg_templates.contains(database_name) }
+
+        // Drift 2: Restore owner_role, mutate LIVE template ownership_generation -> MUST refuse and preserve template!
+        std.sync.Shared.with_mutex(pg_h) { mut st =>
+            if st.pg_templates.lookup(database_name) is .Some(t) {
+                st.pg_templates.insert(
+                    database_name.clone(),
+                    MemPgTemplateRecord { owner_role: owner.owner_id.clone(), ownership_generation: 99, ..t.clone() },
+                )
+            }
+        }
+        assert DbAdapter.cleanup_owned(CleanupRequest { ownership: tpl_dest.ownership.clone(), fencing: f4.clone() })?
+            is .RefusedForeignOrUnowned { .. }
+        assert std.sync.Shared.with_mutex(pg_h) { st => st.pg_templates.contains(database_name) }
+
+        // Restore live template generation -> cleanup now succeeds and removes the template!
+        std.sync.Shared.with_mutex(pg_h) { mut st =>
+            if st.pg_templates.lookup(database_name) is .Some(t) {
+                st.pg_templates.insert(database_name.clone(), MemPgTemplateRecord { ownership_generation: 4, ..t.clone() })
+            }
+        }
+        assert DbAdapter.cleanup_owned(CleanupRequest { ownership: tpl_dest.ownership, fencing: f4 })? is .Cleaned { .. }
+        assert std.sync.Shared.with_mutex(pg_h) { st => !st.pg_templates.contains(database_name) }
     }
 }

@@ -1,0 +1,607 @@
+namespace btm.adapter.redis
+
+/// Current wire schema version for durable on-disk Redis handoff recovery journals.
+pub const HANDOFF_JOURNAL_FORMAT_VERSION: u32 = 1
+
+/// Subdirectory under `staging_base_dir` storing crash-durable Redis handoff journals.
+pub const HANDOFF_JOURNAL_DIR_NAME: str = "redis_handoff_journal"
+
+priv const MAX_HANDOFF_JOURNAL_BYTES: u64 = 134_217_728u64
+
+/// Explicit durable crash-recovery phase for a higher-generation Redis `OwnershipHandoff`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum HandoffJournalPhase {
+    /// Complete prior-namespace backup has been durably persisted on disk; Redis is still untouched.
+    BackupPersisted
+    /// Replacement installation is in flight (owner marker may be flipped to `pending_commit: true`
+    /// and prior keys may be cleared or partially replaced).
+    InstallingReplacement
+    /// Replacement keys, sentinel verification, and committed live owner marker (`pending_commit: false`)
+    /// all succeeded; journal is ready to be removed.
+    CommittedReadyToClearJournal
+}
+
+/// Self-contained durable handoff journal persisted via `AtomicFile.commit_durable_staged(.Stable)`
+/// before mutating an occupied Redis namespace during higher-generation `OwnershipHandoff`.
+@derive(Eq, Show, std.Json)
+pub struct HandoffJournalRecord {
+    pub format_version: u32
+    pub destination_identity: str
+    pub source_namespace: str
+    pub phase: HandoffJournalPhase
+    pub prior_ownership: btm.core.OwnershipMarker
+    pub target_ownership: btm.core.OwnershipMarker
+    pub backup_snapshot_b64: str
+    pub backup_snapshot_digest: str
+    pub backup_captured_wall_ms: u64
+}
+
+/// Constructs a validated `HandoffJournalRecord` from a captured prior-namespace `LogicalSnapshot`.
+pub fn HandoffJournalRecord.from_backup_snapshot(
+    destination_identity: str,
+    source_namespace: str,
+    prior_ownership: btm.core.OwnershipMarker,
+    target_ownership: btm.core.OwnershipMarker,
+    backup_snapshot: LogicalSnapshot,
+    backup_captured_wall_ms: u64,
+) -> HandoffJournalRecord fails { btm.core.AdapterError } {
+    let raw_bytes = backup_snapshot.encode_bytes()?
+    let digest = btm.core.sha256_hex_digest(raw_bytes.view_of())
+    let rec = HandoffJournalRecord {
+        format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+        destination_identity: destination_identity.clone()
+        source_namespace: source_namespace.clone()
+        phase: .BackupPersisted
+        prior_ownership: prior_ownership.clone()
+        target_ownership: target_ownership.clone()
+        backup_snapshot_b64: encode_b64(raw_bytes.view_of())
+        backup_snapshot_digest: digest
+        backup_captured_wall_ms
+    }
+    rec.validate()?
+    rec
+}
+
+/// Validates complete structural and cryptographic integrity of a `HandoffJournalRecord`
+/// and returns its decoded prior-namespace `LogicalSnapshot`.
+pub fn HandoffJournalRecord.decode_and_validate_backup(
+    rec: HandoffJournalRecord,
+) -> LogicalSnapshot fails { btm.core.AdapterError } {
+    if rec.format_version != HANDOFF_JOURNAL_FORMAT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "unsupported handoff journal format_version ${rec.format_version}"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(rec.destination_identity)
+        || is_reserved_global_namespace(rec.destination_identity)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "invalid or reserved destination_identity '${rec.destination_identity}' in handoff journal"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(rec.source_namespace)
+        || is_reserved_global_namespace(rec.source_namespace)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "invalid or reserved source_namespace '${rec.source_namespace}' in handoff journal"
+        }
+    }
+    rec.prior_ownership.validate()?
+    rec.target_ownership.validate()?
+    if rec.prior_ownership.resource_identity != rec.destination_identity
+        || rec.target_ownership.resource_identity != rec.destination_identity
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "ownership markers in handoff journal do not match destination_identity '${rec.destination_identity}'"
+        }
+    }
+    if rec.target_ownership.generation <= rec.prior_ownership.generation {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal target generation must strictly exceed prior generation"
+        }
+    }
+    if rec.backup_captured_wall_ms == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal backup_captured_wall_ms must be > 0"
+        }
+    }
+    if !bdev.contract.is_valid_sha256_digest(rec.backup_snapshot_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal backup_snapshot_digest is not a valid SHA-256 digest"
+        }
+    }
+    let backup_bytes = decode_b64(rec.backup_snapshot_b64)?
+    let actual_digest = btm.core.sha256_hex_digest(backup_bytes.view_of())
+    if actual_digest != rec.backup_snapshot_digest {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal backup SHA-256 mismatch (expected ${rec.backup_snapshot_digest}, got $actual_digest)"
+        }
+    }
+    let snap = LogicalSnapshot.decode_bytes(backup_bytes.view_of())?
+    if snap.envelope.namespace_key != rec.destination_identity {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff backup snapshot namespace '${snap.envelope.namespace_key}' does not match destination '${rec.destination_identity}'"
+        }
+    }
+    snap
+}
+
+/// Validates a `HandoffJournalRecord`.
+pub fn HandoffJournalRecord.validate(rec: HandoffJournalRecord) fails { btm.core.AdapterError } {
+    let _ = rec.decode_and_validate_backup()?
+}
+
+/// Directory storing durable Redis handoff journals under `staging_base_dir`.
+pub fn handoff_journal_dir(staging_base_dir: str) -> str {
+    std.path.join(staging_base_dir, HANDOFF_JOURNAL_DIR_NAME)
+}
+
+/// Collision-resistant journal file path for `destination_identity` under `staging_base_dir`.
+pub fn handoff_journal_path(staging_base_dir: str, destination_identity: str) -> str {
+    let digest = btm.core.sha256_str_digest(destination_identity)
+    let tag = digest[7..39]
+    std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.json")
+}
+
+priv fn ensure_handoff_journal_dir(staging_base_dir: str) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let base_exists = try { std.sys.Fs.exists(staging_base_dir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_check_base"
+            reason: "failed to inspect staging_base_dir: $err"
+        }
+    }
+    if !base_exists {
+        try { std.sys.Fs.make_dir_all(staging_base_dir)? } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_mkdir_base"
+                reason: "failed to create staging_base_dir: $err"
+            }
+        }
+    }
+    let base_stat = try { std.sys.Fs.lstat(staging_base_dir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_lstat_base"
+            reason: "failed to lstat staging_base_dir: $err"
+        }
+    }
+    if base_stat.kind is .Symlink || !(base_stat.kind is .Dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "staging_base_dir is a symbolic link or non-directory; refusing handoff journal write"
+        }
+    }
+    let jdir = handoff_journal_dir(staging_base_dir)
+    let jdir_exists = try { std.sys.Fs.exists(jdir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_check_dir"
+            reason: "failed to inspect handoff journal directory: $err"
+        }
+    }
+    if !jdir_exists {
+        try { std.sys.Fs.create_dir(jdir)? } catch {
+            err => {
+                if !(err.kind is .Exists) {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "handoff_journal_mkdir"
+                        reason: "failed to create handoff journal directory: $err"
+                    }
+                }
+            }
+        }
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(staging_base_dir))? } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_sync_parent"
+                reason: "failed to fsync staging_base_dir after creating handoff journal directory: $err"
+            }
+        }
+    }
+    let jdir_stat = try { std.sys.Fs.lstat(jdir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_lstat_dir"
+            reason: "failed to lstat handoff journal directory: $err"
+        }
+    }
+    if jdir_stat.kind is .Symlink || !(jdir_stat.kind is .Dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "handoff journal directory is a symbolic link or non-directory"
+        }
+    }
+    jdir
+}
+
+/// Durably persists `record` to `<staging_base_dir>/redis_handoff_journal/handoff_<hash>.json`
+/// via `std.sys.AtomicFile.commit_durable_staged(.Stable)` (atomic temp write, fsync, atomic
+/// rename, and parent directory fsync), rejecting symlinks at every path component.
+pub fn write_handoff_journal_durable(
+    staging_base_dir: str,
+    record: HandoffJournalRecord,
+) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    record.validate()?
+    let _ = ensure_handoff_journal_dir(staging_base_dir)?
+    let jpath = handoff_journal_path(staging_base_dir, record.destination_identity)
+    let leaf_exists = try { std.sys.Fs.exists(jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_check_leaf"
+            reason: "failed to inspect existing handoff journal file: $err"
+        }
+    }
+    if leaf_exists {
+        let leaf_stat = try { std.sys.Fs.lstat(jpath)? } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_lstat_leaf"
+                reason: "failed to lstat existing handoff journal file: $err"
+            }
+        }
+        if leaf_stat.kind is .Symlink || !(leaf_stat.kind is .File) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "handoff journal file path is a symbolic link or non-regular file"
+            }
+        }
+    }
+
+    let bytes = std.bytes.of_str(std.json.encode(record))
+    let af = try { std.sys.AtomicFile.create(jpath, 0o600u32)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_create"
+            reason: "failed to open atomic handoff journal temp file: $err"
+        }
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        af.write_all(bytes.view_of())?
+        .Ok(())
+    } catch { err => .Err(err) }
+    if write_res is .Err(err) {
+        af.abort()
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_write"
+            reason: "failed to write handoff journal payload: $err"
+        }
+    }
+    match try af.commit_durable_staged(.Stable) {
+        .Ok(()) => jpath
+        .Err(ace) => {
+            let stage_name = match ace {
+                .Sync { .. } => "sync"
+                .Close { .. } => "close"
+                .Rename { .. } => "rename"
+                .SyncDir { .. } => "sync_dir"
+            }
+            let io_err = ace.into_io_error()
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_commit_$stage_name"
+                reason: "durable atomic commit of Redis handoff journal failed at stage '$stage_name': $io_err"
+            }
+        }
+    }
+}
+
+/// Returns true iff a pending handoff journal file exists on disk for `destination_identity`.
+pub fn has_pending_handoff_journal(
+    staging_base_dir: str,
+    destination_identity: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
+    try { std.sys.Fs.exists(jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_exists"
+            reason: "failed to check pending handoff journal: $err"
+        }
+    }
+}
+
+/// Reads and validates a handoff journal file from disk with no-symlink enforcement.
+pub fn read_handoff_journal_file(
+    jpath: str,
+) -> HandoffJournalRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let leaf_stat = try { std.sys.Fs.lstat(jpath)? } catch {
+        err => fail btm.core.AdapterError.NotFound {
+            resource: "handoff journal '$jpath' unreadable: $err"
+        }
+    }
+    if leaf_stat.kind is .Symlink || !(leaf_stat.kind is .File) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal '$jpath' is a symbolic link or non-regular file"
+        }
+    }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(jpath, MAX_HANDOFF_JOURNAL_BYTES)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_read"
+            reason: "failed to read handoff journal '$jpath': $err"
+        }
+    }
+    let raw = buf.into_vec()
+    let text = try { std.bytes.to_str(raw.view_of())? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal '$jpath' is not valid UTF-8"
+        }
+    }
+    let rec = try { std.json.decode<HandoffJournalRecord>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "failed to decode handoff journal JSON '$jpath': $err"
+        }
+    }
+    rec.validate()?
+    rec
+}
+
+/// Durably deletes the handoff journal file for `destination_identity` and fsyncs its directory.
+pub fn clear_handoff_journal_durable(
+    staging_base_dir: str,
+    destination_identity: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let jdir = handoff_journal_dir(staging_base_dir)
+    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
+    match try std.sys.Fs.remove(jpath) {
+        .Ok(()) => ()
+        .Err(err) => {
+            if !(err.kind is .NotFound) {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "handoff_journal_remove"
+                    reason: "failed to remove cleared handoff journal '$jpath': $err"
+                }
+            }
+        }
+    }
+    if (try std.sys.Fs.exists(jdir)) is .Ok(true) {
+        try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(jdir))? } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_sync_dir_clear"
+                reason: "failed to fsync handoff journal directory after removal: $err"
+            }
+        }
+    }
+}
+
+/// Atomically rolls back `dest_prefix` to the prior namespace captured in `journal` while
+/// guarding every unlink, key write, and marker restoration with `expected_guard_bytes`.
+pub fn rollback_namespace_from_journal_checked(
+    mut client: redis.Client,
+    dest_prefix: [u8],
+    expected_guard_bytes: [u8],
+    journal: HandoffJournalRecord,
+) -> CheckedMutation<()>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { btm.core.AdapterError }
+{
+    let backup_snap = journal.decode_and_validate_backup()?
+    match unlink_owned_namespace_keys_checked(mut client, dest_prefix, expected_guard_bytes)? {
+        .Ok { .. } => ()
+        .OwnershipLost => return .OwnershipLost
+        .OwnershipMismatch => return .OwnershipMismatch
+        .NestedNamespaceConflict { detail } => return .NestedNamespaceConflict { detail }
+    }
+    let now_wall_ms = wall_clock_ms_now()
+    let restore_ts = if now_wall_ms >= journal.backup_captured_wall_ms {
+        now_wall_ms
+    } else {
+        journal.backup_captured_wall_ms
+    }
+    for rec in backup_snap.records {
+        match restore_single_record_checked(
+            mut client,
+            dest_prefix,
+            expected_guard_bytes,
+            rec,
+            restore_ts,
+        )? {
+            .Ok { .. } => ()
+            .OwnershipLost => return .OwnershipLost
+            .OwnershipMismatch => return .OwnershipMismatch
+            .NestedNamespaceConflict { detail } => return .NestedNamespaceConflict { detail }
+        }
+    }
+    let prior_committed_bytes = encode_live_ownership_bytes(journal.prior_ownership, false)?
+    eval_transition_owner_marker(
+        mut client,
+        dest_prefix,
+        expected_guard_bytes,
+        prior_committed_bytes.view_of(),
+    )?
+}
+
+/// Action taken by `reconcile_handoff_on_startup` for each discovered on-disk handoff journal.
+@derive(Eq, Show)
+pub enum HandoffReconcileAction {
+    /// Crashed mid-install: rolled back partial keys, restored prior keys + wall-clock-adjusted
+    /// TTLs + prior ownership marker, and cleared the durable journal.
+    RolledBackToPrior { destination_identity: str, restored_generation: u64 }
+    /// Handoff had already committed in Redis before crash: cleared the obsolete durable journal.
+    CompletedCommittedCleanup { destination_identity: str, committed_generation: u64 }
+    /// Crashed before modifying Redis: prior namespace remained intact; cleared the journal.
+    ClearedUnstartedBackup { destination_identity: str }
+    /// Ownership was lost or taken over externally: preserved Redis and journal for operator inspect.
+    RefusedOwnershipConflict { destination_identity: str, reason: str }
+}
+
+/// Recovers any interrupted Redis higher-generation handoffs found under
+/// `<staging_base_dir>/redis_handoff_journal/` using a fresh Redis connection after process death
+/// or connection loss.
+pub fn reconcile_handoff_on_startup(
+    staging_base_dir: str,
+    connection: ConnectionConfig,
+) -> Vec<HandoffReconcileAction>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { btm.core.AdapterError }
+{
+    let jdir = handoff_journal_dir(staging_base_dir)
+    let jdir_exists = try { std.sys.Fs.exists(jdir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "reconcile_handoff_check_dir"
+            reason: "failed to inspect handoff journal directory: $err"
+        }
+    }
+    if !jdir_exists {
+        return []
+    }
+    let jdir_stat = try { std.sys.Fs.lstat(jdir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "reconcile_handoff_lstat_dir"
+            reason: "failed to lstat handoff journal directory: $err"
+        }
+    }
+    if jdir_stat.kind is .Symlink || !(jdir_stat.kind is .Dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "handoff journal directory is a symbolic link or non-directory"
+        }
+    }
+    let entries = try { std.sys.Fs.list(jdir)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "reconcile_handoff_list"
+            reason: "failed to list handoff journal directory: $err"
+        }
+    }
+    let journal_names: Vec<str> = []
+    for entry in entries {
+        if entry.name.starts_with("handoff_") && entry.name.ends_with(".json") {
+            journal_names.push(entry.name.clone())
+        }
+    }
+    if journal_names.is_empty() {
+        return []
+    }
+    journal_names.sort()
+
+    let client = connect_redis(connection)?
+    defer client.close()
+    redis_ping(mut client)?
+
+    let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len())
+    for fname in journal_names {
+        let jpath = std.path.join(jdir, fname)
+        let journal = read_handoff_journal_file(jpath)?
+        let dest_id = journal.destination_identity
+        let dest_prefix = namespace_key_prefix(dest_id)
+
+        if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "destination namespace has persisted ownership_lost marker; preserving Redis and journal for operator reclaim"
+            })
+            continue
+        }
+
+        let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
+        let .Some(.Ok(live_snap)) = live_opt else {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "live Redis ownership marker missing or corrupt during handoff reconciliation"
+            })
+            continue
+        }
+        let live_marker = live_snap.record.to_ownership_marker()
+
+        match journal.phase {
+            .CommittedReadyToClearJournal => {
+                if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    actions.push(.CompletedCommittedCleanup {
+                        destination_identity: dest_id.clone()
+                        committed_generation: journal.target_ownership.generation
+                    })
+                } else {
+                    actions.push(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "live ownership marker does not match CommittedReadyToClearJournal target"
+                    })
+                }
+            }
+            .BackupPersisted => {
+                if !live_snap.record.pending_commit && live_marker.matches(journal.prior_ownership) {
+                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    actions.push(.ClearedUnstartedBackup { destination_identity: dest_id.clone() })
+                } else if live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    match rollback_namespace_from_journal_checked(
+                        mut client,
+                        dest_prefix.view_of(),
+                        live_snap.raw_bytes.view_of(),
+                        journal,
+                    )? {
+                        .Ok { .. } => {
+                            clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                            actions.push(.RolledBackToPrior {
+                                destination_identity: dest_id.clone()
+                                restored_generation: journal.prior_ownership.generation
+                            })
+                        }
+                        .OwnershipLost => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "ownership_lost detected atomically during startup handoff rollback"
+                        })
+                        .OwnershipMismatch => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "concurrent ownership change detected atomically during startup handoff rollback"
+                        })
+                        .NestedNamespaceConflict { detail } => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "nested namespace conflict during startup handoff rollback: $detail"
+                        })
+                    }
+                } else {
+                    actions.push(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "live ownership marker diverged from BackupPersisted prior ownership"
+                    })
+                }
+            }
+            .InstallingReplacement => {
+                if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    // Process crashed after Redis marker finalized and before clearing journal.
+                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    actions.push(.CompletedCommittedCleanup {
+                        destination_identity: dest_id.clone()
+                        committed_generation: journal.target_ownership.generation
+                    })
+                } else if !live_snap.record.pending_commit && live_marker.matches(journal.prior_ownership) {
+                    // Process crashed after writing InstallingReplacement journal and before modifying Redis.
+                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    actions.push(.ClearedUnstartedBackup { destination_identity: dest_id.clone() })
+                } else if live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    // Process crashed mid-install: roll back partial replacement and restore prior namespace!
+                    match rollback_namespace_from_journal_checked(
+                        mut client,
+                        dest_prefix.view_of(),
+                        live_snap.raw_bytes.view_of(),
+                        journal,
+                    )? {
+                        .Ok { .. } => {
+                            clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                            actions.push(.RolledBackToPrior {
+                                destination_identity: dest_id.clone()
+                                restored_generation: journal.prior_ownership.generation
+                            })
+                        }
+                        .OwnershipLost => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "ownership_lost detected atomically during startup handoff rollback"
+                        })
+                        .OwnershipMismatch => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "concurrent ownership change detected atomically during startup handoff rollback"
+                        })
+                        .NestedNamespaceConflict { detail } => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "nested namespace conflict during startup handoff rollback: $detail"
+                        })
+                    }
+                } else {
+                    actions.push(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "live ownership marker does not match InstallingReplacement prior or target ownership"
+                    })
+                }
+            }
+        }
+    }
+    actions
+}

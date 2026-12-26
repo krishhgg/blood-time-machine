@@ -2711,3 +2711,620 @@ test "pg16: P1.4 non-destructive OwnershipHandoff preserves previous owned fork 
         }
     }
 }
+
+// ============================================================================
+// Integration Test 9: Handoff Rollback-Rename Verification & Failure Reporting
+// ============================================================================
+
+test "pg16: handoff rollback-rename verifies live OID and reports both errors while preserving retired fork on failure" {
+    // 1. Pure formatting invariants for all 3 HandoffRollbackOutcome variants.
+    let msg_verified = format_handoff_promote_failure(
+        "btm_stg_1",
+        "btm_fk_canon",
+        "SQLSTATE 55006 (object_in_use): staged busy",
+        HandoffRollbackOutcome.RestoredVerified {
+            canonical_db_name: "btm_fk_canon"
+            verified_oid: 16420u64
+        },
+    )
+    assert msg_verified.contains("SQLSTATE 55006")
+    assert msg_verified.contains("restored previous owned fork")
+    assert msg_verified.contains("16420")
+
+    let msg_unverified = format_handoff_promote_failure(
+        "btm_stg_1",
+        "btm_fk_canon",
+        "SQLSTATE 55006 (object_in_use): staged busy",
+        HandoffRollbackOutcome.RestoredUnverified {
+            canonical_db_name: "btm_fk_canon"
+            preserved_retire_db_name: "btm_ret_1"
+            detail: "live OID mismatch"
+        },
+    )
+    assert msg_unverified.contains("SQLSTATE 55006")
+    assert msg_unverified.contains("live OID mismatch")
+    assert msg_unverified.contains("btm_ret_1")
+    assert !msg_unverified.contains("restored previous owned fork")
+
+    let msg_failed = format_handoff_promote_failure(
+        "btm_stg_1",
+        "btm_fk_canon",
+        "SQLSTATE 42P04 (already_exists): target occupied",
+        HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: "btm_fk_canon"
+            preserved_retire_db_name: "btm_ret_1"
+            detail: "SQLSTATE 55006 (object_in_use): retire busy"
+        },
+    )
+    assert msg_failed.contains("SQLSTATE 42P04")
+    assert msg_failed.contains("SQLSTATE 55006")
+    assert msg_failed.contains("btm_ret_1")
+    assert !msg_failed.contains("restored previous owned fork")
+
+    // 2. Real PostgreSQL 16 live rollback-rename checks (Verified, 42P04 AlreadyExists, 55006 ObjectInUse).
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("rbren", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let canon_db = "btm_rb_can_${cfg.source_database}"
+        let retire_db = "btm_rb_ret_${cfg.source_database}"
+        let orig_oid: u64 = 0u64
+
+        // Create canonical previous fork DB with a durable row and capture its exact OID.
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let q_can = sql_quote_ident(canon_db)?
+            let _ = admin.simple_query("CREATE DATABASE ${q_can}")?
+            let .Some(info) = query_database_info(mut admin, canon_db)? else {
+                std.test.fail_msg("missing canon_db")
+                return
+            }
+            orig_oid = info.oid
+        }
+        let seed_pid: u64 = 0u64
+        {
+            let c = connect_admin_db(cfg, canon_db)?
+            defer c.close()
+            seed_pid = query_self_backend_pid(mut c)?
+            let _ = c.simple_query("CREATE TABLE public.rb_check (id integer PRIMARY KEY, note text NOT NULL)")?
+            let _ = c.simple_query("INSERT INTO public.rb_check VALUES (1, 'must_survive_rb')")?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [seed_pid])
+
+            // Case A: Happy rollback rename -> RestoredVerified with exact OID!
+            assert exec_rename_database(mut admin, canon_db, retire_db)? == .Renamed
+            let ok_rb = rollback_retired_fork_after_promote_failure(
+                mut admin,
+                retire_db,
+                canon_db,
+                orig_oid,
+            )
+            assert ok_rb == HandoffRollbackOutcome.RestoredVerified {
+                canonical_db_name: canon_db.clone()
+                verified_oid: orig_oid
+            }
+            let ok_msg = format_handoff_promote_failure("btm_stg_x", canon_db, "simulated promote err", ok_rb)
+            assert ok_msg.contains("restored previous owned fork")
+
+            // Case B: Rollback collision (SQLSTATE 42P04) -> RollbackFailed naming retire_db,
+            // NEVER claiming restoration and NEVER dropping retire_db!
+            assert exec_rename_database(mut admin, canon_db, retire_db)? == .Renamed
+            let q_can = sql_quote_ident(canon_db)?
+            let _ = admin.simple_query("CREATE DATABASE ${q_can}")?
+            let .Some(blocker_info) = query_database_info(mut admin, canon_db)? else {
+                std.test.fail_msg("missing competing blocker DB")
+                return
+            }
+            assert blocker_info.oid != orig_oid
+
+            let col_rb = rollback_retired_fork_after_promote_failure(
+                mut admin,
+                retire_db,
+                canon_db,
+                orig_oid,
+            )
+            let .RollbackFailed {
+                canonical_db_name: col_can,
+                preserved_retire_db_name: col_ret,
+                detail: col_det,
+            } = col_rb else {
+                std.test.fail_msg("expected RollbackFailed on 42P04 collision, got $col_rb")
+                return
+            }
+            assert col_can == canon_db
+            assert col_ret == retire_db
+            assert col_det.contains("42P04")
+            let col_msg = format_handoff_promote_failure("btm_stg_x", canon_db, "SQLSTATE 55006: staged busy", col_rb)
+            assert col_msg.contains("55006") && col_msg.contains("42P04") && col_msg.contains(retire_db)
+            assert !col_msg.contains("restored previous owned fork")
+
+            // Verify retire_db survived intact with exact orig_oid!
+            let .Some(ret_still) = query_database_info(mut admin, retire_db)? else {
+                std.test.fail_msg("retire_db must NEVER be dropped when rollback fails")
+                return
+            }
+            assert ret_still.oid == orig_oid
+
+            // Drop the temporary competing blocker DB so we can test Case C (55006 ObjectInUse).
+            assert exec_drop_database(mut admin, canon_db)? == .Dropped
+
+            // Case C: Active connection on retire_db (SQLSTATE 55006) -> RollbackFailed preserving
+            // retire_db and keeping the active session alive (ZERO eviction)!
+            let held_rb_pid: u64 = 0u64
+            {
+                let held_conn = connect_admin_db(cfg, retire_db)?
+                defer held_conn.close()
+                held_rb_pid = query_self_backend_pid(mut held_conn)?
+
+                let busy_rb = rollback_retired_fork_after_promote_failure(
+                    mut admin,
+                    retire_db,
+                    canon_db,
+                    orig_oid,
+                )
+                let .RollbackFailed {
+                    preserved_retire_db_name: busy_ret,
+                    detail: busy_det,
+                    ..
+                } = busy_rb else {
+                    std.test.fail_msg("expected RollbackFailed on 55006 busy retire_db, got $busy_rb")
+                    return
+                }
+                assert busy_ret == retire_db
+                assert busy_det.contains("55006")
+                let busy_msg = format_handoff_promote_failure("btm_stg_x", canon_db, "simulated promote err", busy_rb)
+                assert busy_msg.contains("simulated promote err") && busy_msg.contains("55006") && busy_msg.contains(retire_db)
+                assert !busy_msg.contains("restored previous owned fork")
+
+                // Prove held connection and original row survived untouched!
+                let r = held_conn.query("SELECT note FROM public.rb_check WHERE id = 1", [], 0u64, .None)?
+                assert cell_req_str(r.rows[0].view_of(), 0u64, "note")? == "must_survive_rb"
+            }
+            wait_for_own_backends_exit(mut admin, [held_rb_pid])
+
+            // Track retire_db by its exact verified OID for P1.3 exact-OID teardown!
+            env.track_db_oid(retire_db, orig_oid)
+        }
+    }
+}
+
+// ============================================================================
+// Integration Test 10: Real PostgreSQL 16 <-> btm.store.DiskStore End-to-End
+// Lifecycle (Freeze -> Capture -> Atomic Publish -> Fresh Reopen -> Lease
+// Materialize -> Restore + Sentinel -> Tamper Fail-Closed -> Exact Cleanup)
+// ============================================================================
+
+priv fn flip_digest_last_hex_in_bytes(raw: Vec<u8>, digest: str) -> Vec<u8> needs { std.test.Asserts } {
+    let needle = std.bytes.of_str(digest)
+    let n = raw.len()
+    let m = needle.len()
+    if m == 0 || n < m {
+        std.test.fail_msg("cannot locate digest in published store record bytes")
+        return raw.clone()
+    }
+    let out = raw.clone()
+    let found = false
+    for i in 0u64..(n - m + 1u64) {
+        let eq = true
+        for j in 0u64..m {
+            if out[i + j] != needle[j] {
+                eq = false
+                break
+            }
+        }
+        if eq {
+            let pos = i + m - 1u64
+            let flipped: u8 = if out[pos] == '0' { '1' } else { '0' }
+            out[pos] = flipped
+            found = true
+            break
+        }
+    }
+    assert found
+    out
+}
+
+test "pg16: full end-to-end DiskStore atomic publish, fresh reopen, lease materialize, restore, sentinel, tamper fail-closed, and cleanup" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("storee2e", false, 2)?
+        defer env.close()
+
+        let store_td = std.r#test.TempDir.with_prefix("btm-pg16-store-")?
+        defer std.r#test.TempDir.close_quiet(move store_td)
+        let store_root = std.path.join(store_td.path(), "checkpoint_store")
+
+        let cfg = env.config.clone()
+        let target_ws = "wt:main:pg16-store-e2e"
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_pg16_store_01")?
+        let owner_cap = mk_owner("owner_pg_e2e_cap", "run_pg_e2e_01", .Some("fk_pg_e2e_0001"))
+        let owner_res = mk_owner("owner_pg_e2e_res", "run_pg_e2e_02", .Some("fk_pg_e2e_0002"))
+        let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:store_e2e_01", cfg.source_identity, owner_cap, 2)
+
+        // Phase 1: Freeze -> Capture PostgresImmutableTemplate -> Resume -> Stage & publish_atomic
+        // inside a dedicated scope so original DiskStore & AdapterState instances are dropped completely!
+        let (published_art, published_schema): (btm.core.ArtifactEntry, str) = {
+            let init_store = btm.store.DiskStore.init_fresh(btm.store.DiskStoreConfig {
+                root_dir: store_root.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+            })?
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let db_l = std.sync.Shared.share(st_h)
+            let q_l = std.sync.Shared.share(st_h)
+
+            let f_db_2 = mk_fence(cfg.source_identity, 2, "holder_pg_e2e_cap")
+            let f_store_2 = mk_fence(target_ws, 2, "holder_pg_e2e_cap")
+
+            provide {
+                DbAdapter.Postgres(move db_l),
+                QuiescenceParticipant.Postgres(move q_l),
+                btm.store.DiskCheckpointStore(init_store),
+            } {
+                // 1. Preflight + Freeze + CompleteBarrierProof + Quiesced Capture + Resume.
+                assert btm.core.DbAdapter.check_quiesce_readiness(cfg.source_identity, f_db_2)? == .ReadyToFreeze
+
+                let q_intent = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_pg_store_e2e_01"
+                    barrier_id: "bar_pg_store_e2e_01"
+                    participant_id: cfg.participant_id.clone()
+                    participant_kind: .Database
+                    target_identity: cfg.source_identity.clone()
+                    fencing_generation: 2
+                    holder_id: "holder_pg_e2e_cap"
+                    created_at_ms: 1735230000001
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_pg_store_e2e_01"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f_db_2.clone()
+                    persisted_intent: q_intent
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected Frozen from QuiescenceParticipant.Postgres")
+                    return
+                }
+
+                let plan = btm.core.QuiescencePlan.build(
+                    "bar_pg_store_e2e_01",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: cfg.participant_id.clone()
+                        kind: .Database
+                        target_identity: cfg.source_identity.clone()
+                    }],
+                )?
+                let proof = plan.verify_complete_acquisition([tok.clone()])?
+
+                let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_dest.clone()
+                    fencing: f_db_2.clone()
+                    require_quiesced: true
+                    quiescence_proof: .Some(proof.clone())
+                })? else {
+                    std.test.fail_msg("expected Captured from DbAdapter.Postgres")
+                    return
+                }
+                assert artifact.kind == .PostgresTemplate
+                assert artifact.locator is .PostgresImmutableTemplate { .. }
+
+                let resumed = btm.core.QuiescenceParticipant.resume(tok, f_db_2)?
+                assert resumed is .Resumed { .. }
+                assert plan.evaluate_publish_gate(proof, [resumed])? is .EligibleToPublish { .. }
+
+                // 2. Stage and atomically publish the real PostgresImmutableTemplate manifest into DiskStore.
+                let manifest = btm.core.CheckpointManifest {
+                    manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+                    checkpoint_id: cp_id.clone()
+                    scenario_id: .Some(bdev.contract.ScenarioId { value: "sc_pg16_store_e2e" })
+                    label: "pg16-immutable-template-diskstore-e2e"
+                    created_at_ms: 1735230001000
+                    target: btm.core.TargetIdentity {
+                        canonical_id: target_ws.clone()
+                        worktree_fingerprint: btm.core.sha256_str_digest("wt:pg16:e2e:fp")
+                        db_identity: .Some(cfg.source_identity.clone())
+                    }
+                    workspace_artifact: .None
+                    db_artifacts: [artifact.clone()]
+                    manifest_digest: ""
+                }.with_computed_digest()
+
+                let stage_handle = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest
+                    publisher_id: "holder_pg_e2e_cap"
+                    staging_destination: mk_dest(.StagingDir, "stage:store:pg16_e2e_01", target_ws, owner_cap, 2)
+                    fencing: f_store_2.clone()
+                    created_at_ms: 1735230001000
+                    artifact_transfers: []
+                })?
+                assert btm.core.CheckpointStore.validate_staged(stage_handle, f_store_2)?.valid
+
+                let pub_out = btm.core.CheckpointStore.publish_atomic(stage_handle, f_store_2)?
+                assert pub_out is .DurableAcknowledged { .. }
+                assert pub_out.is_published() && pub_out.is_durable()
+
+                (artifact, schema_fingerprint)
+            }
+        }
+
+        // Phase 2: Reopen a brand-new DiskStore.open_existing AND brand-new AdapterState at generation 3!
+        let reopened_store = btm.store.DiskStore.open_existing(btm.store.DiskStoreConfig {
+            root_dir: store_root.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+        })?
+        let fresh_st_h = std.sync.Shared.new_mutex(AdapterState.open_from_persisted(cfg, 3)?)
+        defer std.sync.Shared.release_mutex(move fresh_st_h)
+        let fresh_db_l = std.sync.Shared.share(fresh_st_h)
+
+        let f_store_3 = mk_fence(target_ws, 3, "holder_pg_e2e_res")
+        let f_db_3 = mk_fence(cfg.source_identity, 3, "holder_pg_e2e_res")
+        let fork_id = "pg:fork:store_e2e_01"
+        let fork_dest = mk_dest(.PostgresClone, fork_id, cfg.source_identity, owner_res, 3)
+
+        provide {
+            btm.store.DiskCheckpointStore(reopened_store),
+            DbAdapter.Postgres(move fresh_db_l),
+        } {
+            assert btm.core.CheckpointStore.reconcile_on_startup(f_store_3)? == [btm.core.ReconcileOutcome.Clean]
+
+            // 3. Acquire real CheckpointLease and materialize_published_artifact from reopened DiskStore.
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_pg_store_e2e_01"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_pg_e2e_res"
+                purpose: .Restore
+            }, f_store_3)?
+
+            let materialized = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_pg_store_e2e_01"
+                holder_id: "holder_pg_e2e_res"
+                fencing: f_store_3.clone()
+            })?
+            assert materialized.store_generation == 3
+            assert materialized.lease_id == "lease_pg_store_e2e_01"
+            assert materialized.artifact.digest == published_art.digest
+            let .PostgresImmutableTemplate {
+                database_name: tpl_db_name,
+                verification_digest: orig_ver_digest,
+                ..
+            } = materialized.source else {
+                std.test.fail_msg("expected PublishedArtifactSource.PostgresImmutableTemplate")
+                return
+            }
+
+            // 4. Restore disposable writable fork from DiskStore-materialized template + IsolationSentinel!
+            let sent = btm.core.IsolationSentinel {
+                sentinel_key: "pg16_diskstore_e2e_sent"
+                expected_value: "isolated_via_diskstore"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fork_id.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: materialized.clone()
+                destination: fork_dest.clone()
+                fencing: f_db_3.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(published_schema.clone())
+                sentinel: .Some(sent.clone())
+            })? is .Restored {
+                readiness: btm.core.ReadinessCheck { ready: true, .. },
+                sentinel_verified: true,
+                ..
+            }
+
+            // Verify live app-role reads & writes on fork while source_database remains 100% untouched!
+            let fork_db_name = derive_managed_db_name(.PostgresClone, cfg.source_database, fork_id)
+            let app_fk_pid: u64 = 0u64
+            {
+                let app_fk = connect_app_db(cfg, fork_db_name)?
+                defer app_fk.close()
+                app_fk_pid = query_self_backend_pid(mut app_fk)?
+                let cnt = app_fk.query("SELECT count(*)::text FROM public.orders", [], 0u64, .None)?
+                assert cell_req_str(cnt.rows[0].view_of(), 0u64, "cnt")? == "3"
+                let _ = app_fk.simple_query(
+                    "INSERT INTO public.orders (order_id, customer, amount_cents, status) VALUES ('ord_store_fk', 'heidi', 8800, 'forked')",
+                )?
+                let _ = app_fk.simple_query("UPDATE public.orders SET status = 'archived' WHERE order_id = 'ord_001'")?
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [app_fk_pid])
+            }
+
+            let sv = btm.core.DbAdapter.verify_isolation_sentinel(sent, f_db_3)?
+            assert sv.verified && sv.source_untouched
+            let diff = btm.core.DbAdapter.diff_state(cfg.source_identity, fork_id)?
+            assert diff.schema_equal
+            assert diff.entries == [
+                btm.core.DbDiffEntry {
+                    table_name: "public.orders"
+                    rows_added: 1
+                    rows_updated: 1
+                    rows_deleted: 0
+                    schema_changed: false
+                },
+            ]
+            let src_chk_pid: u64 = 0u64
+            {
+                let app_src = connect_app_db(cfg, cfg.source_database)?
+                defer app_src.close()
+                src_chk_pid = query_self_backend_pid(mut app_src)?
+                let cnt = app_src.query("SELECT count(*)::text FROM public.orders", [], 0u64, .None)?
+                assert cell_req_str(cnt.rows[0].view_of(), 0u64, "cnt")? == "3"
+                let st = app_src.query("SELECT status FROM public.orders WHERE order_id = 'ord_001'", [], 0u64, .None)?
+                assert cell_req_str(st.rows[0].view_of(), 0u64, "status")? == "pending"
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [src_chk_pid])
+            }
+
+            // 5. Tamper fail-closed checks: verification_digest, checkpoint_id, live template OID & checkpoint_id!
+            let blocked_fork_id = "pg:fork:store_e2e_blocked"
+            let blocked_fork_db = derive_managed_db_name(.PostgresClone, cfg.source_database, blocked_fork_id)
+            let blocked_dest = mk_dest(.PostgresClone, blocked_fork_id, cfg.source_identity, owner_res, 3)
+
+            // 5a. Tampered verification_digest on materialized artifact -> IntegrityFailed, zero DB created!
+            let fake_digest = btm.core.sha256_str_digest("tampered-pg-template-digest")
+            let bad_dig_art = btm.core.ArtifactEntry {
+                digest: fake_digest.clone()
+                locator: match published_art.locator {
+                    .PostgresImmutableTemplate {
+                        cluster_identity,
+                        database_name,
+                        owner_role,
+                        ownership_generation,
+                        allow_connections_disabled,
+                        is_template_flag_false,
+                        ..
+                    } => btm.core.ArtifactLocator.PostgresImmutableTemplate {
+                        cluster_identity: cluster_identity.clone()
+                        database_name: database_name.clone()
+                        owner_role: owner_role.clone()
+                        ownership_generation
+                        allow_connections_disabled
+                        is_template_flag_false
+                        verification_digest: fake_digest
+                    }
+                    other => other.clone()
+                }
+                ..published_art.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: materialize_pg_template(cp_id, bad_dig_art, "lease_pg_store_e2e_01", 3)
+                destination: blocked_dest.clone()
+                fencing: f_db_3.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(published_schema.clone())
+            })? is .IntegrityFailed { .. }
+
+            // 5b. Tampered checkpoint_id on materialized artifact -> IntegrityFailed, zero DB created!
+            let wrong_cp = bdev.contract.CheckpointId.from_str("cp_pg16_wrong_99")?
+            let bad_cp_mat = btm.core.MaterializedArtifact {
+                checkpoint_id: wrong_cp
+                ..materialized.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: bad_cp_mat
+                destination: blocked_dest.clone()
+                fencing: f_db_3.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(published_schema.clone())
+            })? is .IntegrityFailed { .. }
+
+            // 5c & 5d. Live template shobj_description tamper (database_oid AND checkpoint_id) ->
+            // validate_artifact=false, restore=IntegrityFailed, cleanup=RefusedForeignOrUnowned!
+            let orig_tpl_comment = ""
+            let orig_tpl_oid: u64 = 0u64
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let .Some(ti) = query_database_info(mut admin, tpl_db_name)? else {
+                    std.test.fail_msg("missing live template")
+                    return
+                }
+                orig_tpl_oid = ti.oid
+                orig_tpl_comment = ti.comment ?? ""
+                let bad_oid_marker = DatabaseOwnershipMarker {
+                    database_oid: orig_tpl_oid + 777u64
+                    ..DatabaseOwnershipMarker.decode_json(orig_tpl_comment)?
+                }
+                exec_comment_on_database(mut admin, tpl_db_name, bad_oid_marker.encode_json())?
+            }
+            assert !btm.core.DbAdapter.validate_artifact(published_art)?.valid
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: materialized.clone()
+                destination: blocked_dest.clone()
+                fencing: f_db_3.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(published_schema.clone())
+            })? is .IntegrityFailed { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership.clone()
+                fencing: f_db_3.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let bad_cp_marker = DatabaseOwnershipMarker {
+                    checkpoint_id: "cp_pg16_tamper_9"
+                    ..DatabaseOwnershipMarker.decode_json(orig_tpl_comment)?
+                }
+                exec_comment_on_database(mut admin, tpl_db_name, bad_cp_marker.encode_json())?
+            }
+            assert !btm.core.DbAdapter.validate_artifact(published_art)?.valid
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: materialized.clone()
+                destination: blocked_dest
+                fencing: f_db_3.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(published_schema)
+            })? is .IntegrityFailed { .. }
+
+            // Confirm NO blocked fork DB was created during any tamper attempt, then restore live template comment!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, blocked_fork_db)?.is_none()
+                exec_comment_on_database(mut admin, tpl_db_name, orig_tpl_comment)?
+            }
+            assert btm.core.DbAdapter.validate_artifact(published_art)?.valid
+
+            // 5e. Clean up fork and release lease 1, then acquire lease 2 and tamper the published
+            // DiskStore checkpoint JSON on disk -> DiskStore.materialize_published_artifact fails closed!
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_dest.ownership
+                fencing: f_db_3.clone()
+            })? is .Cleaned { .. }
+            btm.core.CheckpointStore.release_lease(cp_id, "lease_pg_store_e2e_01", "holder_pg_e2e_res", f_store_3)?
+
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_pg_store_e2e_02"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_pg_e2e_res"
+                purpose: .Restore
+            }, f_store_3)?
+            let rec_file = btm.store.checkpoint_record_file(store_root, cp_id.value)
+            let rec_bytes = std.sys.Fs.read(rec_file)?
+            let tampered_rec = flip_digest_last_hex_in_bytes(rec_bytes, orig_ver_digest)
+            std.sys.Fs.write(rec_file, tampered_rec)?
+
+            let disk_tamper_res = try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_pg_store_e2e_02"
+                holder_id: "holder_pg_e2e_res"
+                fencing: f_store_3
+            })
+            assert disk_tamper_res is .Err(.CorruptArtifact { .. })
+
+            // 6. Clean up owned PostgreSQL template cleanly (idempotent second check!).
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership.clone()
+                fencing: f_db_3.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f_db_3
+            })? is .AlreadyCleaned { .. }
+        }
+    }
+}

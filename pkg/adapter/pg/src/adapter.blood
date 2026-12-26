@@ -1254,6 +1254,104 @@ priv fn capture_with_admin(
     }
 }
 
+/// Formats a failed `exec_rename_database` result for fail-closed handoff diagnostics.
+pub fn format_rename_failure_detail(
+    res: Result<RenameDbResult, btm.core.AdapterError>,
+) -> str {
+    match res {
+        .Ok(.Renamed) => "unexpectedly succeeded"
+        .Ok(.ObjectInUse { sqlstate, message }) => "SQLSTATE $sqlstate (object_in_use): $message"
+        .Ok(.AlreadyExists { sqlstate, message }) => "SQLSTATE $sqlstate (already_exists): $message"
+        .Err(err) => "$err"
+    }
+}
+
+/// Explicit outcome of attempting to rename a retired previous fork back to its canonical
+/// database name after promoting a staged handoff replacement failed.
+@derive(Eq, Show)
+pub enum HandoffRollbackOutcome {
+    RestoredVerified {
+        canonical_db_name: str
+        verified_oid: u64
+    }
+    RestoredUnverified {
+        canonical_db_name: str
+        preserved_retire_db_name: str
+        detail: str
+    }
+    RollbackFailed {
+        canonical_db_name: str
+        preserved_retire_db_name: str
+        detail: str
+    }
+}
+
+/// Formats a truthful fail-closed diagnostic for a failed handoff promotion rename.
+/// Reports `"restored previous owned fork"` ONLY when the rollback rename returned `.Ok(.Renamed)`
+/// AND was positively verified against live `pg_database` with the expected OID; otherwise reports
+/// both the promotion failure and the rollback failure while naming the preserved retirement DB.
+pub fn format_handoff_promote_failure(
+    work_db_name: str,
+    final_fork_db_name: str,
+    promote_detail: str,
+    rollback_outcome: HandoffRollbackOutcome,
+) -> str {
+    match rollback_outcome {
+        .RestoredVerified { canonical_db_name, verified_oid } =>
+            "failed to promote staged replacement '$work_db_name' to '$final_fork_db_name' ($promote_detail); restored previous owned fork '$canonical_db_name' (verified oid=$verified_oid)"
+        .RestoredUnverified { canonical_db_name, preserved_retire_db_name, detail } =>
+            "failed to promote staged replacement '$work_db_name' to '$final_fork_db_name' ($promote_detail); rollback rename from '$preserved_retire_db_name' to '$canonical_db_name' returned Renamed but post-rename verification failed ($detail); preserved previous fork without dropping"
+        .RollbackFailed { canonical_db_name, preserved_retire_db_name, detail } =>
+            "failed to promote staged replacement '$work_db_name' to '$final_fork_db_name' ($promote_detail); rollback rename of '$preserved_retire_db_name' back to '$canonical_db_name' failed ($detail); previous owned fork preserved intact at '$preserved_retire_db_name' (not dropped)"
+    }
+}
+
+/// Attempts to rename `retire_db_name` back to `final_fork_db_name` after handoff promotion
+/// failed, inspecting the exact `RenameDbResult` / `AdapterError` and positively verifying live
+/// catalog `oid == expected_old_oid` before returning `RestoredVerified`. Never drops
+/// `retire_db_name` and never terminates competing sessions.
+pub fn rollback_retired_fork_after_promote_failure(
+    mut admin: pg.Conn,
+    retire_db_name: str,
+    final_fork_db_name: str,
+    expected_old_oid: u64,
+) -> HandoffRollbackOutcome needs { std.sys.Net, std.sys.Poll } {
+    let rb_res = try exec_rename_database(mut admin, retire_db_name, final_fork_db_name)
+    match rb_res {
+        .Ok(.Renamed) => match (try query_database_info(mut admin, final_fork_db_name)) {
+            .Ok(.Some(info)) => {
+                if info.oid == expected_old_oid {
+                    HandoffRollbackOutcome.RestoredVerified {
+                        canonical_db_name: final_fork_db_name.clone()
+                        verified_oid: info.oid
+                    }
+                } else {
+                    HandoffRollbackOutcome.RestoredUnverified {
+                        canonical_db_name: final_fork_db_name.clone()
+                        preserved_retire_db_name: retire_db_name.clone()
+                        detail: "live OID ${info.oid} does not match expected previous fork OID $expected_old_oid"
+                    }
+                }
+            }
+            .Ok(.None) => HandoffRollbackOutcome.RestoredUnverified {
+                canonical_db_name: final_fork_db_name.clone()
+                preserved_retire_db_name: retire_db_name.clone()
+                detail: "canonical database '$final_fork_db_name' absent from pg_database after rollback rename"
+            }
+            .Err(err) => HandoffRollbackOutcome.RestoredUnverified {
+                canonical_db_name: final_fork_db_name.clone()
+                preserved_retire_db_name: retire_db_name.clone()
+                detail: "post-rollback catalog verification query failed: $err"
+            }
+        }
+        other => HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: final_fork_db_name.clone()
+            preserved_retire_db_name: retire_db_name.clone()
+            detail: format_rename_failure_detail(other)
+        }
+    }
+}
+
 priv struct HandoffOldFork {
     old_oid: u64
     old_marker: DatabaseOwnershipMarker
@@ -1420,19 +1518,26 @@ priv fn finalize_restored_fork(
 
         // Promote staged replacement into the canonical fork database name.
         let promote_res = try exec_rename_database(mut admin, spec.work_db_name, spec.final_fork_db_name)
-        let promoted = match promote_res {
-            .Ok(.Renamed) => true
-            .Ok(_) | .Err(_) => false
-        }
+        let promoted = promote_res is .Ok(.Renamed)
         if !promoted {
-            // Restore the previous owned fork back to its canonical name immediately!
-            match (try exec_rename_database(mut admin, old_fork.retire_db_name, spec.final_fork_db_name)) {
-                .Ok(_) | .Err(_) => ()
-            }
+            let promote_detail = format_rename_failure_detail(promote_res)
+            // Inspect the exact rollback-rename result and positively verify live catalog OID
+            // before claiming restoration. NEVER drop old_fork.retire_db_name on failure!
+            let rb_outcome = rollback_retired_fork_after_promote_failure(
+                mut admin,
+                old_fork.retire_db_name,
+                spec.final_fork_db_name,
+                old_fork.old_oid,
+            )
             rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
             fail btm.core.AdapterError.TransientFailure {
                 operation: "handoff_promote_rename"
-                reason: "failed to promote staged replacement '${spec.work_db_name}' to '${spec.final_fork_db_name}'; restored previous owned fork"
+                reason: format_handoff_promote_failure(
+                    spec.work_db_name,
+                    spec.final_fork_db_name,
+                    promote_detail,
+                    rb_outcome,
+                )
             }
         }
 

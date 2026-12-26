@@ -25,12 +25,12 @@ This project is written in Anomaly's Blood language (`v0.0.23`).
 
 This repository uses project-local verification skills under `.cursor/skills/`:
 
-- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` and its `feature-map.md`.
+- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/SKILL.md` and its feature map index `.cursor/skills/verify-blood-time-machine/features/README.md` (with executable helpers under `.cursor/skills/verify-blood-time-machine/helpers/`).
 - Formal verification skill: `.cursor/skills/verify-formal-blood-time-machine/` (added for the checkpoint/undo/fork/apply safety state machine).
 
 Upkeep rules:
 
-1. Any PR that adds, changes, or removes a user-facing feature must update `.cursor/skills/verify-blood-time-machine/` and its feature map in the same PR.
+1. Any PR that adds, changes, or removes a user-facing feature must update `.cursor/skills/verify-blood-time-machine/SKILL.md`, `.cursor/skills/verify-blood-time-machine/features/README.md`, and the affected feature files and helpers in the same PR.
 2. Any PR that touches formally verified state-machine code must rerun and update `.cursor/skills/verify-formal-blood-time-machine/` before the PR is ready.
 3. Never weaken a test, invariant, or feature check to make a PR pass.
 4. Keep changes in small, independently reviewed PRs with green CI on standard GitHub Actions runners.

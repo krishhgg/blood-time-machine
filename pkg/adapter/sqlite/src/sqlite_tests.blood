@@ -2108,3 +2108,414 @@ test "sqlite adapter: P1 capture with require_quiesced=true fails closed when wa
         }
     }
 }
+
+// ============================================================================
+// 13. Full Real End-to-End SQLite <-> btm.store.DiskStore Lifecycle Integration
+// ============================================================================
+
+test "sqlite adapter: full end-to-end WAL capture -> DiskStore atomic publish -> staging destruction -> fresh reopen -> materialize -> restore -> diff -> cleanup -> tamper fail-closed" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        // 1. Isolated TempDirs for source DB, adapter staging/recovery, DiskStore, and restored forks.
+        let src_td = std.r#test.TempDir.with_prefix("btm-sq-e2e-src-")?
+        defer close_test_temp_dir(move src_td)
+        let stage_td = std.r#test.TempDir.with_prefix("btm-sq-e2e-stage-")?
+        defer close_test_temp_dir(move stage_td)
+        let store_td = std.r#test.TempDir.with_prefix("btm-sq-e2e-store-")?
+        defer close_test_temp_dir(move store_td)
+        let forks_td = std.r#test.TempDir.with_prefix("btm-sq-e2e-forks-")?
+        defer close_test_temp_dir(move forks_td)
+
+        let src_path = src_td.join("wallet_wal.sqlite")?
+        let staging_root = stage_td.join("adapter_staging")?
+        let recovery_path = stage_td.join("quiescence_recovery.json")?
+        let store_root = store_td.join("checkpoint_store")?
+        let forks_root = forks_td.join("disposable_forks")?
+        let fresh_staging_root = forks_td.join("unused_reopen_staging")?
+
+        let target_ws = "wt:main:sqlite-store-e2e"
+        let source_id = "sqlite:local:wallet_wal.db"
+        let stage_id = "stage:sq:store_e2e_01"
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_store_e2e1")?
+        let owner_cap = mk_owner("owner_e2e_cap", "run_e2e_01", .Some("fk_sq_store_e2e1"))
+        let owner_res = mk_owner("owner_e2e_res", "run_e2e_02", .Some("fk_sq_store_e2e1"))
+
+        // Initialize a real WAL-mode SQLite source DB with tables, indexes, scenario sentinel rows,
+        // and uncheckpointed WAL-resident rows held in `-wal` by an open idle WAL connection.
+        let app_conn = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWriteCreate, 100i32)?
+        defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move app_conn)
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "CREATE INDEX idx_orders_status ON orders(status);",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "CREATE TABLE scenario_sentinels (key TEXT PRIMARY KEY, tag TEXT NOT NULL, val TEXT NOT NULL);",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "CREATE INDEX idx_scenario_sentinels_tag ON scenario_sentinels(tag);",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "INSERT INTO orders VALUES (1, 'settled', 100), (2, 'wal_pending', 250);",
+        )?
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+            app_conn,
+            "INSERT INTO scenario_sentinels VALUES ('sc_marker_1', 'baseline', 'v1_in_wal'), ('sc_marker_2', 'wal_tail', 'uncheckpointed_ok');",
+        )?
+        // Ensure committed rows really sit uncheckpointed inside the `-wal` sidecar.
+        let wal_path = "${src_path}-wal"
+        assert std.sys.Fs.exists(wal_path)?
+        let src_main_sha_before = btm.core.sha256_hex_digest(std.sys.Fs.read(src_path)?)
+        let src_wal_bytes_before = std.sys.Fs.read(wal_path)?
+        assert !src_wal_bytes_before.is_empty()
+        let src_wal_sha_before = btm.core.sha256_hex_digest(src_wal_bytes_before)
+
+        // 2 & 3. Run full capture + quiescence barrier + DiskStore atomic publish inside a scoped
+        // block so the original DiskStore, SqliteDbAdapter, and QuiescenceParticipant instances
+        // are completely dropped before reopen.
+        let (published_art, expected_schema_fp): (btm.core.ArtifactEntry, str) = {
+            let adapter_cfg = AdapterConfig {
+                source_identity: source_id.clone()
+                source_db_path: src_path.clone()
+                staging_root_dir: staging_root.clone()
+                forks_root_dir: forks_root.clone()
+                current_generation: 2
+            }
+            let st_initial = AdapterState.new(adapter_cfg)?
+            let adapter_stage_dir = resolve_staging_dir_path(st_initial, stage_id)
+
+            let st_h = std.sync.Shared.new_mutex(st_initial)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+                QuiescenceConfig.for_adapter("part_sq_store_e2e", adapter_cfg, .Some(recovery_path.clone())),
+            )?)
+            defer std.sync.Shared.release_mutex(move q_h)
+
+            let staging_sources: Map<str, str> = Map.new()
+            staging_sources.insert(stage_id.clone(), adapter_stage_dir)
+            let disk_store = btm.store.DiskStore.init_fresh(btm.store.DiskStoreConfig {
+                root_dir: store_root.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources
+            })?
+
+            let db_l = std.sync.Shared.share(st_h)
+            let q_l = std.sync.Shared.share(q_h)
+            let f_db_2 = mk_fence(source_id, 2, "holder_e2e_cap")
+            let f_store_2 = mk_fence(target_ws, 2, "holder_e2e_cap")
+
+            provide {
+                DbAdapter.Sqlite(move db_l),
+                QuiescenceParticipant.Sqlite(move q_l),
+                btm.store.DiskCheckpointStore(disk_store),
+            } {
+                // Step 2: check_quiesce_readiness -> freeze (persisting recovery state + bound watermark)
+                // -> capture into exclusive staging dir -> resume -> evaluate_publish_gate.
+                assert btm.core.DbAdapter.check_quiesce_readiness(source_id, f_db_2)? == .ReadyToFreeze
+
+                let intent = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_sq_store_e2e1"
+                    barrier_id: "bar_sq_store_e2e1"
+                    participant_id: "part_sq_store_e2e"
+                    participant_kind: .Database
+                    target_identity: source_id.clone()
+                    fencing_generation: 2
+                    holder_id: "holder_e2e_cap"
+                    created_at_ms: 1735220000000
+                    intent_digest: ""
+                }.with_computed_digest()
+
+                let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_sq_store_e2e1"
+                    participant_id: "part_sq_store_e2e"
+                    fencing: f_db_2.clone()
+                    persisted_intent: intent
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected Frozen from QuiescenceParticipant.Sqlite")
+                    return
+                }
+                assert std.sys.Fs.exists(recovery_path)?
+                assert std.sys.Fs.exists(adapter_cfg.resolved_watermark_path())?
+
+                let plan = btm.core.QuiescencePlan.build(
+                    "bar_sq_store_e2e1",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: "part_sq_store_e2e"
+                        kind: .Database
+                        target_identity: source_id.clone()
+                    }],
+                )?
+                let proof = plan.verify_complete_acquisition([tok.clone()])?
+
+                let stage_dest = mk_dest(.StagingDir, stage_id, source_id, owner_cap, 2)
+                let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    source_identity: source_id.clone()
+                    staging_destination: stage_dest
+                    fencing: f_db_2.clone()
+                    require_quiesced: true
+                    quiescence_proof: .Some(proof.clone())
+                })? else {
+                    std.test.fail_msg("expected Captured from DbAdapter.Sqlite")
+                    return
+                }
+                assert artifact.kind == .SqliteBackup
+                assert artifact.schema_fingerprint == .Some(schema_fingerprint.clone())
+
+                let resumed = btm.core.QuiescenceParticipant.resume(tok, f_db_2)?
+                assert resumed is .Resumed { .. }
+                assert plan.evaluate_publish_gate(proof, [resumed])? is .EligibleToPublish { .. }
+
+                // Step 3: Stage into real btm.store.DiskStore -> validate_staged -> publish_atomic.
+                let manifest = btm.core.CheckpointManifest {
+                    manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+                    checkpoint_id: cp_id.clone()
+                    scenario_id: .Some(bdev.contract.ScenarioId { value: "sc_sq_store_e2e1" })
+                    label: "sqlite-wal-disk-store-e2e"
+                    created_at_ms: 1735220001000
+                    target: btm.core.TargetIdentity {
+                        canonical_id: target_ws.clone()
+                        worktree_fingerprint: btm.core.sha256_str_digest("wt:e2e:fp:v1")
+                        db_identity: .Some(source_id.clone())
+                    }
+                    workspace_artifact: .None
+                    db_artifacts: [artifact.clone()]
+                    manifest_digest: ""
+                }.with_computed_digest()
+
+                let transfers: Vec<btm.core.StagedArtifactTransfer> = [
+                    btm.core.StagedArtifactTransfer {
+                        artifact_id: artifact.artifact_id.clone()
+                        source_staging_root_id: stage_id.clone()
+                        relative_path: artifact.relative_path.clone()
+                        expected_digest: artifact.digest.clone()
+                        size_bytes: artifact.size_bytes
+                    },
+                ]
+
+                let stage_handle = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest
+                    publisher_id: "holder_e2e_cap"
+                    staging_destination: mk_dest(.StagingDir, "stage:store:e2e_01", target_ws, owner_cap, 2)
+                    fencing: f_store_2.clone()
+                    created_at_ms: 1735220001000
+                    artifact_transfers: transfers
+                })?
+                assert btm.core.CheckpointStore.validate_staged(stage_handle, f_store_2)?.valid
+
+                let pub_out = btm.core.CheckpointStore.publish_atomic(stage_handle, f_store_2)?
+                assert pub_out is .DurableAcknowledged { .. }
+                assert pub_out.is_published() && pub_out.is_durable()
+
+                (artifact, schema_fingerprint)
+            }
+        }
+
+        // 4. Destroy ALL adapter staging directories + recovery state AND verify original instances are gone!
+        std.sys.Fs.remove_tree(staging_root)?
+        std.sys.Fs.remove(recovery_path)?
+        assert !std.sys.Fs.exists(staging_root)?
+        assert !std.sys.Fs.exists(recovery_path)?
+
+        // 5. Reopen a brand-new DiskStore (zero staging_sources, bumped generation 3) and a brand-new
+        // SqliteDbAdapter instance; reconcile, acquire restore lease, materialize from DiskStore, and restore!
+        let reopened_store = btm.store.DiskStore.open_existing(btm.store.DiskStoreConfig {
+            root_dir: store_root.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+        })?
+        let fresh_st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: fresh_staging_root
+            forks_root_dir: forks_root
+            current_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move fresh_st_h)
+
+        let fresh_db_l = std.sync.Shared.share(fresh_st_h)
+        let f_store_3 = mk_fence(target_ws, 3, "holder_e2e_res")
+        let f_db_3 = mk_fence(source_id, 3, "holder_e2e_res")
+        let fork_id = "sqlite:fork:store_e2e_01"
+
+        provide {
+            btm.store.DiskCheckpointStore(reopened_store),
+            DbAdapter.Sqlite(move fresh_db_l),
+        } {
+            assert btm.core.CheckpointStore.reconcile_on_startup(f_store_3)? == [btm.core.ReconcileOutcome.Clean]
+
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_e2e_restore_01"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_e2e_res"
+                purpose: .Restore
+            }, f_store_3)?
+
+            let materialized = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_e2e_restore_01"
+                holder_id: "holder_e2e_res"
+                fencing: f_store_3.clone()
+            })?
+            assert materialized.store_generation == 3
+            assert materialized.artifact.artifact_id == published_art.artifact_id
+            assert materialized.artifact.digest == published_art.digest
+
+            let fork_dest = mk_dest(.SqliteClone, fork_id, source_id, owner_res, 3)
+            let iso_sentinel = btm.core.IsolationSentinel {
+                sentinel_key: "e2e_fork_isolation"
+                expected_value: "isolated_from_disk_store_restore"
+                source_identity: source_id.clone()
+                fork_identity: fork_id.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized
+                destination: fork_dest.clone()
+                fencing: f_db_3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(expected_schema_fp.clone())
+                sentinel: .Some(iso_sentinel.clone())
+            })? is .Restored {
+                readiness: btm.core.ReadinessCheck { ready: true, .. },
+                sentinel_verified: true,
+                ..
+            }
+
+            // 6. Verify PRAGMA integrity_check, verify_isolation_sentinel, schema indexes & WAL-resident rows,
+            // fork mutation leaving source DB SHA-256 untouched, diff_state, cleanup_owned, and release_lease!
+            let fork_path = std.sync.Shared.with_mutex(fresh_st_h) { st => resolve_fork_file_path(st, fork_id) }
+            {
+                let fconn = btm.adapter.sqlite_ffi.SqliteEngine.open(fork_path, .ReadOnly, 0i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fconn)
+                btm.adapter.sqlite_ffi.SqliteEngine.verify_integrity(fconn)?
+
+                let schema = btm.adapter.sqlite_ffi.SqliteEngine.extract_schema(fconn)?
+                let has_orders_idx = for obj in schema {
+                    if obj.object_type == "index" && obj.name == "idx_orders_status" {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                let has_sentinels_idx = for obj in schema {
+                    if obj.object_type == "index" && obj.name == "idx_scenario_sentinels_tag" {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                assert has_orders_idx && has_sentinels_idx
+
+                let order_rows = btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(fconn, "orders")?
+                assert order_rows.len() == 2
+                assert order_rows[0].row_repr.contains("settled")
+                assert order_rows[1].row_repr.contains("wal_pending")
+
+                let sent_rows = btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(fconn, "scenario_sentinels")?
+                assert sent_rows.len() == 2
+                assert sent_rows[0].row_repr.contains("v1_in_wal")
+                assert sent_rows[1].row_repr.contains("uncheckpointed_ok")
+            }
+
+            let sv_before = btm.core.DbAdapter.verify_isolation_sentinel(iso_sentinel, f_db_3)?
+            assert sv_before.verified && sv_before.source_untouched && sv_before.observed_fork_identity == fork_id
+
+            let clean_diff = btm.core.DbAdapter.diff_state(source_id, fork_id)?
+            assert clean_diff.schema_equal && clean_diff.entries.is_empty()
+
+            // Mutate disposable fork and prove source DB bytes & WAL bytes are 100% untouched.
+            {
+                let mut_conn = btm.adapter.sqlite_ffi.SqliteEngine.open(fork_path, .ReadWrite, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move mut_conn)
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+                    mut_conn,
+                    "INSERT INTO orders VALUES (3, 'fork_only', 999); UPDATE scenario_sentinels SET val = 'mutated_in_fork' WHERE key = 'sc_marker_2'; CREATE INDEX idx_orders_amount ON orders(amount);",
+                )?
+            }
+
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(src_path)?) == src_main_sha_before
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(wal_path)?) == src_wal_sha_before
+
+            let sv_after = btm.core.DbAdapter.verify_isolation_sentinel(iso_sentinel, f_db_3)?
+            assert sv_after.verified && sv_after.source_untouched
+
+            let mutated_diff = btm.core.DbAdapter.diff_state(source_id, fork_id)?
+            assert !mutated_diff.schema_equal
+            assert find_diff_entry(mutated_diff.entries, "orders") == .Some(btm.core.DbDiffEntry {
+                table_name: "orders"
+                rows_added: 1
+                rows_updated: 0
+                rows_deleted: 0
+                schema_changed: true
+            })
+            assert find_diff_entry(mutated_diff.entries, "scenario_sentinels") == .Some(btm.core.DbDiffEntry {
+                table_name: "scenario_sentinels"
+                rows_added: 0
+                rows_updated: 1
+                rows_deleted: 0
+                schema_changed: false
+            })
+
+            // Clean up owned disposable fork and release DiskStore restore lease.
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_dest.ownership
+                fencing: f_db_3.clone()
+            })? is .Cleaned { .. }
+            assert !std.sys.Fs.exists(fork_path)?
+            assert !std.sys.Fs.exists(ownership_sidecar_path(fork_path))?
+            assert std.sys.Fs.exists(src_path)?
+
+            btm.core.CheckpointStore.release_lease(cp_id, "lease_e2e_restore_01", "holder_e2e_res", f_store_3)?
+            let .Some(rec_after_release) = btm.core.CheckpointStore.get(cp_id)? else {
+                std.test.fail_msg("expected published checkpoint record to remain present after lease release")
+                return
+            }
+            assert rec_after_release.active_leases.is_empty()
+
+            // 7. Tamper with the published blob on disk inside DiskStore -> materialize_published_artifact
+            // MUST fail closed with CorruptArtifact, preventing any restore!
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_e2e_tamper_01"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_e2e_res"
+                purpose: .Restore
+            }, f_store_3)?
+
+            let blob_path = btm.store.published_blob_file(store_root, cp_id.value, published_art.artifact_id)
+            assert std.sys.Fs.exists(blob_path)?
+            let tampered = std.sys.Fs.read(blob_path)?
+            assert tampered.len() > 200
+            tampered[128] = tampered[128] ^ 255u8
+            std.sys.Fs.write(blob_path, tampered)?
+
+            let tamper_res = try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_e2e_tamper_01"
+                holder_id: "holder_e2e_res"
+                fencing: f_store_3.clone()
+            })
+            assert tamper_res is .Err(.CorruptArtifact { .. })
+
+            let blocked_fork_path = std.sync.Shared.with_mutex(fresh_st_h) { st =>
+                resolve_fork_file_path(st, "sqlite:fork:store_e2e_tamper")
+            }
+            assert !std.sys.Fs.exists(blocked_fork_path)?
+
+            btm.core.CheckpointStore.release_lease(cp_id, "lease_e2e_tamper_01", "holder_e2e_res", f_store_3)?
+        }
+    }
+}

@@ -595,6 +595,92 @@ pub fn exec_comment_on_database(
     }
 }
 
+/// Acquires the cluster-scoped PostgreSQL session advisory lock for `(cluster_identity, source_database)`
+/// so competing processes targeting the same cluster and source DB serialize all mutating DDL operations.
+pub fn acquire_pg_advisory_lock(
+    mut conn: pg.Conn,
+    cluster_identity: str,
+    source_database: str,
+) needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let lock_key = "btm.pg.mgmt.v1:${cluster_identity}:${source_database}"
+    try {
+        let _ = conn.query(
+            "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+            [pg.Param.text(lock_key)],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("pg_advisory_lock", err)
+    }
+}
+
+/// Releases the cluster-scoped PostgreSQL session advisory lock (best-effort on cleanup/defer paths).
+pub fn release_pg_advisory_lock_best_effort(
+    mut conn: pg.Conn,
+    cluster_identity: str,
+    source_database: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conn.is_closed() {
+        return
+    }
+    let lock_key = "btm.pg.mgmt.v1:${cluster_identity}:${source_database}"
+    match (try conn.query(
+        "SELECT pg_catalog.pg_advisory_unlock(pg_catalog.hashtextextended($1, 0))",
+        [pg.Param.text(lock_key)],
+        0u64,
+        .None,
+    )) {
+        .Ok(_) | .Err(_) => ()
+    }
+}
+
+/// Source-database cumulative write activity counters read from `pg_stat_database` scoped
+/// strictly to `source_database`'s OID (`datid`) so unrelated cluster databases never cause
+/// false positives while compensating `INSERT`+`DELETE` cycles are detected.
+@derive(Copy, Eq, Show)
+pub struct SourceDbActivityStats {
+    pub tup_inserted: u64
+    pub tup_updated: u64
+    pub tup_deleted: u64
+}
+
+/// Clears this session's statistics snapshot and reads cumulative tuple write counters strictly
+/// for `db_oid` from `pg_catalog.pg_stat_database`.
+pub fn query_database_activity_stats(
+    mut conn: pg.Conn,
+    db_oid: u64,
+) -> SourceDbActivityStats needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    try {
+        let _ = conn.query("SELECT pg_catalog.pg_stat_clear_snapshot()", [], 0u64, .None)?
+    } catch {
+        err => fail map_pg_err("pg_stat_clear_snapshot", err)
+    }
+    let res = try {
+        conn.query(
+            "SELECT COALESCE(tup_inserted, 0)::bigint::text, COALESCE(tup_updated, 0)::bigint::text, COALESCE(tup_deleted, 0)::bigint::text FROM pg_catalog.pg_stat_database WHERE datid = $1::oid",
+            [pg.Param.text("${db_oid}")],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("query_database_activity_stats", err)
+    }
+    if res.rows.is_empty() {
+        return SourceDbActivityStats {
+            tup_inserted: 0u64
+            tup_updated: 0u64
+            tup_deleted: 0u64
+        }
+    }
+    let rv = res.rows[0].view_of()
+    SourceDbActivityStats {
+        tup_inserted: cell_req_u64(rv, 0u64, "tup_inserted")?
+        tup_updated: cell_req_u64(rv, 1u64, "tup_updated")?
+        tup_deleted: cell_req_u64(rv, 2u64, "tup_deleted")?
+    }
+}
+
 /// Outcome of plain `DROP DATABASE <db>` (NEVER `WITH (FORCE)` — never terminates sessions!).
 @derive(Eq, Show)
 pub enum DropDbResult {
@@ -605,6 +691,12 @@ pub enum DropDbResult {
 
 /// Executes plain `DROP DATABASE <db_name>` via `Conn.simple_query` (strictly without
 /// `WITH (FORCE)` so competing sessions are never evicted).
+///
+/// PostgreSQL platform boundary: PostgreSQL forbids `DROP DATABASE` inside a transaction block
+/// and accepts only a database name (not an OID). Callers MUST therefore hold BOTH the host-side
+/// `pg_mutation.lock` AND the cluster-scoped `pg_advisory_lock`, disable new connections
+/// (`ALLOW_CONNECTIONS false`), rename the target to a private unique retirement name, and
+/// re-verify live catalog OID + `shobj_description` on that private name BEFORE invoking this.
 pub fn exec_drop_database(
     mut conn: pg.Conn,
     db_name: str,
@@ -947,24 +1039,46 @@ pub fn probe_database_select_one(
 
 /// Per-table schema digest and canonical PK-ordered row digests captured inside a read-only
 /// `REPEATABLE READ` PostgreSQL snapshot.
+/// Encodes an unambiguous length-prefixed relation key so quoted identifiers containing dots
+/// (e.g. `"a.b".c` vs `a."b.c"`) can NEVER collide across snapshot maps.
+pub fn encode_qualified_rel_key(schema_name: str, rel_name: str) -> str {
+    "${schema_name.len()}:${schema_name}|${rel_name.len()}:${rel_name}"
+}
+
+/// Formats a schema-qualified table display name unambiguously (`"schema"."rel"` when either
+/// component contains a dot, `schema.rel` otherwise).
+pub fn format_display_table_name(schema_name: str, rel_name: str) -> str {
+    if schema_name.contains(".") || rel_name.contains(".") {
+        "\"${schema_name}\".\"${rel_name}\""
+    } else {
+        "${schema_name}.${rel_name}"
+    }
+}
+
 pub struct TableSnapshot {
+    pub rel_key: str
     pub full_name: str
     pub schema_name: str
     pub table_name: str
     pub schema_digest: str
     pub has_primary_key: bool
+    pub is_zero_column: bool
     pub pk_rows: Map<str, str>
     pub keyless_rows: Map<str, u64>
     pub row_count: u64
 }
 
-/// Full read-only snapshot of a PostgreSQL database's user schemas, schema fingerprint,
-/// deterministic content digest, and per-table snapshots for exact `diff_state`.
+/// Full read-only snapshot of a PostgreSQL database's user schemas, partitions, sequences,
+/// schema fingerprint, deterministic content digest, per-relation write stats digest,
+/// large-object count, and per-table snapshots for exact `diff_state`.
 pub struct DatabaseSnapshot {
     pub schema_fingerprint: str
     pub content_digest: str
-    pub table_names: Vec<str>
+    pub table_keys: Vec<str>
     pub tables: Map<str, TableSnapshot>
+    pub sequence_count: u64
+    pub rel_stats_digest: str
+    pub large_object_count: u64
 }
 
 priv fn push_len_bytes(mut buf: std.bytes.Bytes, data: [u8]) {
@@ -1067,6 +1181,11 @@ pub fn inspect_database_snapshot(
 priv fn inspect_database_snapshot_in_tx(
     mut conn: pg.Conn,
 ) -> DatabaseSnapshot needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    // Best-effort clear stats snapshot so per-relation tuple counters reflect latest committed state.
+    match (try conn.query("SELECT pg_catalog.pg_stat_clear_snapshot()", [], 0u64, .None)) {
+        .Ok(_) | .Err(_) => ()
+    }
+
     // 1. User schemas.
     let sch_res = try {
         conn.query(
@@ -1083,10 +1202,11 @@ priv fn inspect_database_snapshot_in_tx(
         schemas.push(cell_req_str(row.view_of(), 0u64, "nspname")?)
     }
 
-    // 2. User tables (ordinary + partitioned).
+    // 2. User tables (ordinary + partitioned), including partition keys, partition bounds,
+    //    and per-relation cumulative tuple write counters.
     let tbl_res = try {
         conn.query(
-            "SELECT n.nspname::text, c.relname::text, c.relkind::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
+            "SELECT n.nspname::text, c.relname::text, c.relkind::text, COALESCE(pg_catalog.pg_get_partkeydef(c.oid), '')::text, COALESCE(pg_catalog.pg_get_expr(c.relpartbound, c.oid), '')::text, pg_catalog.pg_stat_get_tuples_inserted(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_updated(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_deleted(c.oid)::bigint::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
             [],
             0u64,
             .None,
@@ -1094,20 +1214,61 @@ priv fn inspect_database_snapshot_in_tx(
     } catch {
         err => fail map_pg_err("inspect_tables", err)
     }
-    let table_names: Vec<str> = []
+    let table_keys: Vec<str> = []
     let table_schema_map: Map<str, str> = Map.new()
     let table_rel_map: Map<str, str> = Map.new()
     let table_kind_map: Map<str, str> = Map.new()
+    let table_partkey_map: Map<str, str> = Map.new()
+    let table_partbound_map: Map<str, str> = Map.new()
+    let rel_stats_buf = std.bytes.Bytes.with_capacity(256)
+    push_str_entry(mut rel_stats_buf, "btm.pg.relstats.v1")
+    rel_stats_buf.push_u64_be(tbl_res.rows.len())
     for row in tbl_res.rows {
         let rv = row.view_of()
         let sn = cell_req_str(rv, 0u64, "nspname")?
         let rn = cell_req_str(rv, 1u64, "relname")?
         let rk = cell_req_str(rv, 2u64, "relkind")?
-        let full = "${sn}.${rn}"
-        table_names.push(full.clone())
-        table_schema_map.insert(full.clone(), sn)
-        table_rel_map.insert(full.clone(), rn)
-        table_kind_map.insert(full, rk)
+        let pkdef = cell_req_str(rv, 3u64, "partkeydef")?
+        let pbound = cell_req_str(rv, 4u64, "partbound")?
+        let t_ins = cell_req_str(rv, 5u64, "tup_ins")?
+        let t_upd = cell_req_str(rv, 6u64, "tup_upd")?
+        let t_del = cell_req_str(rv, 7u64, "tup_del")?
+        let rkey = encode_qualified_rel_key(sn, rn)
+        table_keys.push(rkey.clone())
+        table_schema_map.insert(rkey.clone(), sn)
+        table_rel_map.insert(rkey.clone(), rn)
+        table_kind_map.insert(rkey.clone(), rk)
+        table_partkey_map.insert(rkey.clone(), pkdef)
+        table_partbound_map.insert(rkey.clone(), pbound)
+        push_str_entry(mut rel_stats_buf, rkey)
+        push_str_entry(mut rel_stats_buf, t_ins)
+        push_str_entry(mut rel_stats_buf, t_upd)
+        push_str_entry(mut rel_stats_buf, t_del)
+    }
+    let rel_stats_digest = btm.core.sha256_hex_digest(rel_stats_buf.view_of())
+
+    // 2b. Table inheritance / partition parent-child bindings (`pg_inherits`).
+    let inh_res = try {
+        conn.query(
+            "SELECT cn.nspname::text, c.relname::text, pn.nspname::text, p.relname::text, i.inhseqno::text FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class c ON c.oid = i.inhrelid JOIN pg_catalog.pg_namespace cn ON cn.oid = c.relnamespace JOIN pg_catalog.pg_class p ON p.oid = i.inhparent JOIN pg_catalog.pg_namespace pn ON pn.oid = p.relnamespace WHERE c.relkind IN ('r', 'p') AND cn.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND cn.nspname NOT LIKE 'pg_toast%' AND cn.nspname NOT LIKE 'pg_temp_%' ORDER BY cn.nspname, c.relname, i.inhseqno",
+            [],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("inspect_inherits", err)
+    }
+    let inherits_by_tbl: Map<str, Vec<str>> = Map.new()
+    for row in inh_res.rows {
+        let rv = row.view_of()
+        let csn = cell_req_str(rv, 0u64, "child_schema")?
+        let crn = cell_req_str(rv, 1u64, "child_rel")?
+        let psn = cell_req_str(rv, 2u64, "parent_schema")?
+        let prn = cell_req_str(rv, 3u64, "parent_rel")?
+        let seqno = cell_req_str(rv, 4u64, "inhseqno")?
+        let child_key = encode_qualified_rel_key(csn, crn)
+        let parent_key = encode_qualified_rel_key(psn, prn)
+        append_str_map_list(mut inherits_by_tbl, child_key, "${seqno}:${parent_key}")
     }
 
     // 3. Columns per table (ordered by attnum for schema fingerprint, plus names for row queries).
@@ -1134,7 +1295,7 @@ priv fn inspect_database_snapshot_in_tx(
         let def_expr = cell_req_str(rv, 6u64, "default_expr")?
         let ident = cell_req_str(rv, 7u64, "attidentity")?
         let gen = cell_req_str(rv, 8u64, "attgenerated")?
-        let full = "${sn}.${rn}"
+        let rkey = encode_qualified_rel_key(sn, rn)
         let cbuf = std.bytes.Bytes.with_capacity(128)
         push_str_entry(mut cbuf, attnum)
         push_str_entry(mut cbuf, attname)
@@ -1143,8 +1304,8 @@ priv fn inspect_database_snapshot_in_tx(
         push_str_entry(mut cbuf, def_expr)
         push_str_entry(mut cbuf, ident)
         push_str_entry(mut cbuf, gen)
-        append_str_map_list(mut cols_desc_by_tbl, full, btm.core.sha256_hex_digest(cbuf.view_of()))
-        append_str_map_list(mut col_names_by_tbl, full, attname)
+        append_str_map_list(mut cols_desc_by_tbl, rkey, btm.core.sha256_hex_digest(cbuf.view_of()))
+        append_str_map_list(mut col_names_by_tbl, rkey, attname)
     }
 
     // 4. Constraints per table.
@@ -1166,12 +1327,12 @@ priv fn inspect_database_snapshot_in_tx(
         let ct = cell_req_str(rv, 2u64, "contype")?
         let cn = cell_req_str(rv, 3u64, "conname")?
         let cd = cell_req_str(rv, 4u64, "condef")?
-        let full = "${sn}.${rn}"
+        let rkey = encode_qualified_rel_key(sn, rn)
         let cbuf = std.bytes.Bytes.with_capacity(128)
         push_str_entry(mut cbuf, ct)
         push_str_entry(mut cbuf, cn)
         push_str_entry(mut cbuf, cd)
-        append_str_map_list(mut cons_by_tbl, full, btm.core.sha256_hex_digest(cbuf.view_of()))
+        append_str_map_list(mut cons_by_tbl, rkey, btm.core.sha256_hex_digest(cbuf.view_of()))
     }
 
     // 5. Indexes per table.
@@ -1194,16 +1355,16 @@ priv fn inspect_database_snapshot_in_tx(
         let iuniq = cell_req_bool(rv, 3u64, "indisunique")?
         let iprim = cell_req_bool(rv, 4u64, "indisprimary")?
         let idef = cell_req_str(rv, 5u64, "idx_def")?
-        let full = "${sn}.${rn}"
+        let rkey = encode_qualified_rel_key(sn, rn)
         let ibuf = std.bytes.Bytes.with_capacity(128)
         push_str_entry(mut ibuf, iname)
         ibuf.push_byte(if iuniq { 1u8 } else { 0u8 })
         ibuf.push_byte(if iprim { 1u8 } else { 0u8 })
         push_str_entry(mut ibuf, idef)
-        append_str_map_list(mut idxs_by_tbl, full, btm.core.sha256_hex_digest(ibuf.view_of()))
+        append_str_map_list(mut idxs_by_tbl, rkey, btm.core.sha256_hex_digest(ibuf.view_of()))
     }
 
-    // 6. Views / materialized views and custom enums for complete schema fingerprinting.
+    // 6. Views / materialized views, custom enums, user sequences, and large-object count.
     let view_res = try {
         conn.query(
             "SELECT n.nspname::text, c.relname::text, c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, true)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
@@ -1224,6 +1385,26 @@ priv fn inspect_database_snapshot_in_tx(
     } catch {
         err => fail map_pg_err("inspect_enums", err)
     }
+    let seq_res = try {
+        conn.query(
+            "SELECT schemaname::text, sequencename::text, data_type::text, start_value::text, min_value::text, max_value::text, increment_by::text, cycle, cache_size::text FROM pg_catalog.pg_sequences WHERE schemaname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND schemaname NOT LIKE 'pg_toast%' AND schemaname NOT LIKE 'pg_temp_%' ORDER BY schemaname, sequencename",
+            [],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("inspect_sequences", err)
+    }
+    let lo_res = try {
+        conn.query("SELECT count(*)::bigint::text FROM pg_catalog.pg_largeobject_metadata", [], 0u64, .None)?
+    } catch {
+        err => fail map_pg_err("inspect_large_objects", err)
+    }
+    let large_object_count: u64 = if lo_res.rows.is_empty() {
+        0u64
+    } else {
+        cell_req_u64(lo_res.rows[0].view_of(), 0u64, "lo_count")?
+    }
 
     // 7. Primary key columns in exact key ordinal order per table.
     let pk_res = try {
@@ -1242,35 +1423,43 @@ priv fn inspect_database_snapshot_in_tx(
         let sn = cell_req_str(rv, 0u64, "nspname")?
         let rn = cell_req_str(rv, 1u64, "relname")?
         let col = cell_req_str(rv, 2u64, "attname")?
-        append_str_map_list(mut pk_cols_by_tbl, "${sn}.${rn}", col)
+        append_str_map_list(mut pk_cols_by_tbl, encode_qualified_rel_key(sn, rn), col)
     }
 
     // 8. Assemble canonical whole-DB schema fingerprint and per-table schema + PK-ordered row digests.
     let db_schema_buf = std.bytes.Bytes.with_capacity(1024)
-    push_str_entry(mut db_schema_buf, "btm.pg.schema.v1")
+    push_str_entry(mut db_schema_buf, "btm.pg.schema.v2")
     db_schema_buf.push_u64_be(schemas.len())
     for s in schemas {
         push_str_entry(mut db_schema_buf, s)
     }
 
     let db_content_buf = std.bytes.Bytes.with_capacity(1024)
-    push_str_entry(mut db_content_buf, "btm.pg.content.v1")
+    push_str_entry(mut db_content_buf, "btm.pg.content.v2")
 
     let tables: Map<str, TableSnapshot> = Map.new()
-    db_schema_buf.push_u64_be(table_names.len())
-    db_content_buf.push_u64_be(table_names.len())
+    db_schema_buf.push_u64_be(table_keys.len())
+    db_content_buf.push_u64_be(table_keys.len())
 
-    for full in table_names {
-        let sn = table_schema_map.lookup(full) ?? "public"
-        let rn = table_rel_map.lookup(full) ?? full.clone()
-        let rk = table_kind_map.lookup(full) ?? "r"
-        let cdescs = cols_desc_by_tbl.lookup(full) ?? []
-        let cons = cons_by_tbl.lookup(full) ?? []
-        let idxs = idxs_by_tbl.lookup(full) ?? []
+    for rkey in table_keys {
+        let sn = table_schema_map.lookup(rkey) ?? "public"
+        let rn = table_rel_map.lookup(rkey) ?? rkey.clone()
+        let rk = table_kind_map.lookup(rkey) ?? "r"
+        let pkdef = table_partkey_map.lookup(rkey) ?? ""
+        let pbound = table_partbound_map.lookup(rkey) ?? ""
+        let inhs = inherits_by_tbl.lookup(rkey) ?? []
+        let cdescs = cols_desc_by_tbl.lookup(rkey) ?? []
+        let cons = cons_by_tbl.lookup(rkey) ?? []
+        let idxs = idxs_by_tbl.lookup(rkey) ?? []
+        let display_name = format_display_table_name(sn, rn)
 
         let tbuf = std.bytes.Bytes.with_capacity(256)
-        push_str_entry(mut tbuf, full)
+        push_str_entry(mut tbuf, rkey)
         push_str_entry(mut tbuf, rk)
+        push_str_entry(mut tbuf, pkdef)
+        push_str_entry(mut tbuf, pbound)
+        tbuf.push_u64_be(inhs.len())
+        for inh in inhs { push_str_entry(mut tbuf, inh) }
         tbuf.push_u64_be(cdescs.len())
         for d in cdescs { push_str_entry(mut tbuf, d) }
         tbuf.push_u64_be(cons.len())
@@ -1279,25 +1468,26 @@ priv fn inspect_database_snapshot_in_tx(
         for d in idxs { push_str_entry(mut tbuf, d) }
         let table_schema_digest = btm.core.sha256_hex_digest(tbuf.view_of())
 
-        push_str_entry(mut db_schema_buf, full)
+        push_str_entry(mut db_schema_buf, rkey)
         push_str_entry(mut db_schema_buf, table_schema_digest)
 
-        // Fetch PK-ordered rows for this table.
-        let sorted_cols = (col_names_by_tbl.lookup(full) ?? []).clone()
+        // Fetch PK-ordered rows (or explicit COUNT(*) for zero-column tables!).
+        let sorted_cols = (col_names_by_tbl.lookup(rkey) ?? []).clone()
         sorted_cols.sort()
-        let pk_cols = pk_cols_by_tbl.lookup(full) ?? []
+        let pk_cols = pk_cols_by_tbl.lookup(rkey) ?? []
         let has_pk = !pk_cols.is_empty()
+        let is_zero_col = sorted_cols.is_empty()
 
         let pk_rows: Map<str, str> = Map.new()
         let keyless_rows: Map<str, u64> = Map.new()
         let row_count: u64 = 0
 
-        push_str_entry(mut db_content_buf, full)
+        push_str_entry(mut db_content_buf, rkey)
         push_str_entry(mut db_content_buf, table_schema_digest)
 
-        if !sorted_cols.is_empty() {
-            let q_sn = sql_quote_ident(sn)?
-            let q_rn = sql_quote_ident(rn)?
+        let q_sn = sql_quote_ident(sn)?
+        let q_rn = sql_quote_ident(rn)?
+        if !is_zero_col {
             let select_exprs: Vec<str> = []
             if has_pk {
                 for pkc in pk_cols {
@@ -1325,7 +1515,7 @@ priv fn inspect_database_snapshot_in_tx(
             let row_res = try {
                 conn.query(sel_sql, [], 0u64, .None)?
             } catch {
-                err => fail map_pg_err("inspect_table_rows($full)", err)
+                err => fail map_pg_err("inspect_table_rows($display_name)", err)
             }
             row_count = row_res.rows.len()
             db_content_buf.push_u64_be(row_count)
@@ -1363,17 +1553,34 @@ priv fn inspect_database_snapshot_in_tx(
                 }
             }
         } else {
-            db_content_buf.push_u64_be(0u64)
+            // P2.3: Zero-column tables (`CREATE TABLE t ()`) still store live row counts!
+            let cnt_res = try {
+                conn.query("SELECT count(*)::bigint::text FROM ${q_sn}.${q_rn}", [], 0u64, .None)?
+            } catch {
+                err => fail map_pg_err("inspect_zero_col_table_count($display_name)", err)
+            }
+            row_count = if cnt_res.rows.is_empty() {
+                0u64
+            } else {
+                cell_req_u64(cnt_res.rows[0].view_of(), 0u64, "zero_col_count")?
+            }
+            push_str_entry(mut db_content_buf, "zero_col")
+            db_content_buf.push_u64_be(row_count)
+            if row_count > 0u64 {
+                keyless_rows.insert("zero_col_row", row_count)
+            }
         }
 
         tables.insert(
-            full.clone(),
+            rkey.clone(),
             TableSnapshot {
-                full_name: full.clone()
+                rel_key: rkey.clone()
+                full_name: display_name
                 schema_name: sn
                 table_name: rn
                 schema_digest: table_schema_digest
                 has_primary_key: has_pk
+                is_zero_column: is_zero_col
                 pk_rows
                 keyless_rows
                 row_count
@@ -1397,6 +1604,58 @@ priv fn inspect_database_snapshot_in_tx(
         push_str_entry(mut db_schema_buf, cell_req_str(rv, 2u64, "enum_label")?)
     }
 
+    // P1.2: Hash all user sequence definitions into schema_fingerprint AND live
+    // (last_value, is_called) state into content_digest so `nextval()`/`setval()` is detected!
+    let sequence_count = seq_res.rows.len()
+    db_schema_buf.push_u64_be(sequence_count)
+    db_content_buf.push_u64_be(sequence_count)
+    for row in seq_res.rows {
+        let rv = row.view_of()
+        let ssn = cell_req_str(rv, 0u64, "seq_schema")?
+        let sname = cell_req_str(rv, 1u64, "seq_name")?
+        let dtype = cell_req_str(rv, 2u64, "seq_type")?
+        let start_v = cell_req_str(rv, 3u64, "seq_start")?
+        let min_v = cell_req_str(rv, 4u64, "seq_min")?
+        let max_v = cell_req_str(rv, 5u64, "seq_max")?
+        let inc_v = cell_req_str(rv, 6u64, "seq_inc")?
+        let cyc = cell_req_bool(rv, 7u64, "seq_cycle")?
+        let cache_v = cell_req_str(rv, 8u64, "seq_cache")?
+        let skey = encode_qualified_rel_key(ssn, sname)
+
+        push_str_entry(mut db_schema_buf, skey)
+        push_str_entry(mut db_schema_buf, dtype)
+        push_str_entry(mut db_schema_buf, start_v)
+        push_str_entry(mut db_schema_buf, min_v)
+        push_str_entry(mut db_schema_buf, max_v)
+        push_str_entry(mut db_schema_buf, inc_v)
+        db_schema_buf.push_byte(if cyc { 1u8 } else { 0u8 })
+        push_str_entry(mut db_schema_buf, cache_v)
+
+        let q_ssn = sql_quote_ident(ssn)?
+        let q_sname = sql_quote_ident(sname)?
+        let sv_res = try {
+            conn.query(
+                "SELECT last_value::text, is_called FROM ${q_ssn}.${q_sname}",
+                [],
+                0u64,
+                .None,
+            )?
+        } catch {
+            err => fail map_pg_err("inspect_sequence_state($ssn.$sname)", err)
+        }
+        push_str_entry(mut db_content_buf, skey)
+        if !sv_res.rows.is_empty() {
+            let srv = sv_res.rows[0].view_of()
+            let last_val = cell_req_str(srv, 0u64, "seq_last_value")?
+            let is_called = cell_req_bool(srv, 1u64, "seq_is_called")?
+            push_str_entry(mut db_content_buf, last_val)
+            db_content_buf.push_byte(if is_called { 1u8 } else { 0u8 })
+        } else {
+            push_str_entry(mut db_content_buf, "empty")
+            db_content_buf.push_byte(0u8)
+        }
+    }
+
     let schema_fingerprint = btm.core.sha256_hex_digest(db_schema_buf.view_of())
     push_str_entry(mut db_content_buf, schema_fingerprint)
     let content_digest = btm.core.sha256_hex_digest(db_content_buf.view_of())
@@ -1404,14 +1663,17 @@ priv fn inspect_database_snapshot_in_tx(
     DatabaseSnapshot {
         schema_fingerprint
         content_digest
-        table_names
+        table_keys
         tables
+        sequence_count
+        rel_stats_digest
+        large_object_count
     }
 }
 
 /// Computes an exact `btm.core.DbDiffSummary` comparing two read-only `DatabaseSnapshot`s,
 /// detecting schema changes independently of row changes and counting exact PK-ordered added,
-/// updated, and deleted rows.
+/// updated, and deleted rows (including zero-column tables and dot-containing identifiers).
 pub fn compute_diff_summary(
     left_identity: str,
     left: DatabaseSnapshot,
@@ -1419,29 +1681,29 @@ pub fn compute_diff_summary(
     right: DatabaseSnapshot,
 ) -> btm.core.DbDiffSummary {
     let seen: Set<str> = Set.new()
-    let all_tables: Vec<str> = []
-    for t in left.table_names {
-        if seen.insert(t.clone()) {
-            all_tables.push(t.clone())
+    let all_keys: Vec<str> = []
+    for k in left.table_keys {
+        if seen.insert(k.clone()) {
+            all_keys.push(k.clone())
         }
     }
-    for t in right.table_names {
-        if seen.insert(t.clone()) {
-            all_tables.push(t.clone())
+    for k in right.table_keys {
+        if seen.insert(k.clone()) {
+            all_keys.push(k.clone())
         }
     }
-    all_tables.sort()
+    all_keys.sort()
 
     let schema_equal = left.schema_fingerprint == right.schema_fingerprint
     let entries: Vec<btm.core.DbDiffEntry> = []
 
-    for tname in all_tables {
-        let l_opt = left.tables.lookup(tname)
-        let r_opt = right.tables.lookup(tname)
+    for rkey in all_keys {
+        let l_opt = left.tables.lookup(rkey)
+        let r_opt = right.tables.lookup(rkey)
         match (l_opt, r_opt) {
             (.None, .Some(rt)) => {
                 entries.push(btm.core.DbDiffEntry {
-                    table_name: tname.clone()
+                    table_name: rt.full_name.clone()
                     rows_added: rt.row_count
                     rows_updated: 0u64
                     rows_deleted: 0u64
@@ -1450,7 +1712,7 @@ pub fn compute_diff_summary(
             }
             (.Some(lt), .None) => {
                 entries.push(btm.core.DbDiffEntry {
-                    table_name: tname.clone()
+                    table_name: lt.full_name.clone()
                     rows_added: 0u64
                     rows_updated: 0u64
                     rows_deleted: lt.row_count
@@ -1462,7 +1724,7 @@ pub fn compute_diff_summary(
                 let added: u64 = 0u64
                 let updated: u64 = 0u64
                 let deleted: u64 = 0u64
-                if lt.has_primary_key && rt.has_primary_key {
+                if lt.has_primary_key && rt.has_primary_key && !lt.is_zero_column && !rt.is_zero_column {
                     for rk in rt.pk_rows.keys_view() {
                         if lt.pk_rows.lookup(rk) is .Some(lv) {
                             if rt.pk_rows.lookup(rk) is .Some(rv) && lv != rv {
@@ -1478,7 +1740,7 @@ pub fn compute_diff_summary(
                         }
                     }
                 } else {
-                    // Multiset fallback when a table lacks a primary key.
+                    // Multiset fallback for keyless tables and zero-column tables.
                     let all_digests: Set<str> = Set.new()
                     for k in lt.keyless_rows.keys_view() { let _ = all_digests.insert(k.clone()) }
                     for k in rt.keyless_rows.keys_view() { let _ = all_digests.insert(k.clone()) }
@@ -1494,7 +1756,7 @@ pub fn compute_diff_summary(
                 }
                 if added > 0u64 || updated > 0u64 || deleted > 0u64 || table_schema_changed {
                     entries.push(btm.core.DbDiffEntry {
-                        table_name: tname.clone()
+                        table_name: lt.full_name.clone()
                         rows_added: added
                         rows_updated: updated
                         rows_deleted: deleted
@@ -1506,6 +1768,7 @@ pub fn compute_diff_summary(
         }
     }
 
+    entries.sort_by { a, b => a.table_name.cmp(b.table_name) }
     btm.core.DbDiffSummary {
         left_identity: left_identity.clone()
         right_identity: right_identity.clone()

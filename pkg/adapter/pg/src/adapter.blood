@@ -4,9 +4,9 @@ namespace btm.adapter.pg
 ///
 /// Durable PostgreSQL ownership markers live in PostgreSQL's own catalog (`pg_database` +
 /// `shobj_description`), durable OID-bound catalog records live in `<state_dir>/pg_owned_catalog.json`,
-/// durable pre-create intents live in `<state_dir>/pg_create_intents.json`, durable quiescence
-/// recovery state lives in `<state_dir>/pg_quiescence_state.json`, and durable freeze-time
-/// source baselines live in `<state_dir>/pg_freeze_baseline.json`.
+/// durable pre-create intents live in `<state_dir>/pg_create_intents.json`, durable handoff
+/// journals live in `<state_dir>/pg_handoff_journal.json`, and the single coherent quiescence
+/// recovery + freeze baseline bundle lives in `<state_dir>/pg_quiescence_state.json`.
 pub struct AdapterState {
     pub config: AdapterConfig
     pub current_generation: u64
@@ -37,9 +37,10 @@ pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.
     }
 }
 
-/// Loads post-restart `AdapterState` from `<state_dir>/pg_quiescence_state.json`, validating
-/// persisted recovery state and enforcing a strictly-higher post-restart `new_generation` while
-/// preserving monotonic `next_token_seq`.
+/// Loads post-restart `AdapterState` from `<state_dir>/pg_quiescence_state.json` and
+/// reconstructs `next_intent_seq` strictly above all persisted intent IDs in
+/// `<state_dir>/pg_create_intents.json`, enforcing a strictly-higher post-restart
+/// `new_generation` while preserving monotonic `next_token_seq`.
 pub fn AdapterState.open_from_persisted(
     config: AdapterConfig,
     new_generation: u64,
@@ -51,13 +52,14 @@ pub fn AdapterState.open_from_persisted(
             reason: "new_generation must be >= 1"
         }
     }
+    let next_i_seq = reconstruct_next_intent_seq(config.state_dir)?
     let maybe_saved = load_persisted_quiescence_state(config.state_dir)?
     let .Some(saved) = maybe_saved else {
         let st = AdapterState.new(AdapterConfig {
             initial_generation: new_generation
             ..config.clone()
         })?
-        return st
+        return AdapterState { next_intent_seq: next_i_seq, ..st }
     }
     if saved.participant_id != config.participant_id
         || !(saved.participant_kind is .Database)
@@ -82,7 +84,7 @@ pub fn AdapterState.open_from_persisted(
         }
         current_generation: new_generation
         next_art_seq: 1
-        next_intent_seq: 1
+        next_intent_seq: next_i_seq
         next_token_seq: saved.next_token_seq
         frozen: saved.frozen
         active_token: saved.active_token
@@ -128,6 +130,20 @@ priv fn random_short_hex() -> str needs { std.sys.Random } fails { btm.core.Adap
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "random_short_hex"
             reason: "failed to generate random tag: $err"
+        }
+    }
+    let out = ""
+    std.enc.push_hex(mut out, raw.view_of(), raw.len())
+    out
+}
+
+priv fn random_intent_nonce() -> str needs { std.sys.Random } fails { btm.core.AdapterError } {
+    let raw = try {
+        std.sys.Random.bytes(8u64)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "random_intent_nonce"
+            reason: "failed to generate random intent nonce: $err"
         }
     }
     let out = ""
@@ -181,52 +197,178 @@ priv fn checkin_admin_conn(
     }
 }
 
-/// Specification for dropping a database strictly AFTER proving live catalog OID +
-/// `shobj_description` ownership. Unmarked or OID-drifted databases are NEVER dropped.
-priv struct VerifiedDropSpec {
-    live_database_name: str
-    expected_marker_database_name: str
-    expected_cluster_identity: str
-    expected_oid: u64
-    expected_owner_role: str
-    expected_checkpoint_id: str
-    expected_ownership: btm.core.OwnershipMarker
-    require_admin_template_owner: bool
+/// Recomputes and verifies the canonical `verification_digest` for either an immutable
+/// template (`PostgresTemplate`) or a disposable fork clone (`PostgresClone`).
+/// Provisional markers (`provisional == true`) are accepted ONLY when `allow_provisional == true`.
+priv fn verify_marker_digest_for_db(
+    config: AdapterConfig,
+    live_cluster_id: str,
+    info: CatalogDbInfo,
+    marker: DatabaseOwnershipMarker,
+    expected_marker_db_name: str,
+    allow_provisional: bool,
+) -> bool {
+    if marker.provisional {
+        return allow_provisional
+    }
+    match marker.resource_kind {
+        .PostgresTemplate => {
+            if info.is_template
+                || info.owner_role != config.admin_role.user
+                || info.owner_role == config.app_role.user
+            {
+                return false
+            }
+            let recomputed = compute_template_verification_digest(TemplateDigestInput {
+                cluster_identity: live_cluster_id.clone()
+                database_name: expected_marker_db_name.clone()
+                database_oid: info.oid
+                owner_role: info.owner_role.clone()
+                ownership_generation: marker.generation
+                checkpoint_id: marker.checkpoint_id.clone()
+                allow_connections_disabled: !info.allow_connections
+                is_template_flag_false: !info.is_template
+                schema_fingerprint: marker.schema_fingerprint.clone()
+                content_digest: marker.content_digest.clone()
+            })
+            recomputed == marker.verification_digest
+        }
+        .PostgresClone => {
+            if info.is_template {
+                return false
+            }
+            let recomputed = compute_clone_verification_digest(CloneDigestInput {
+                cluster_identity: live_cluster_id.clone()
+                database_name: expected_marker_db_name.clone()
+                database_oid: info.oid
+                owner_role: info.owner_role.clone()
+                owner_id: marker.owner_id.clone()
+                run_id: marker.run_id.clone()
+                fork_id: marker.fork_id.clone()
+                resource_identity: marker.resource_identity.clone()
+                source_identity: marker.source_identity.clone()
+                ownership_generation: marker.generation
+                checkpoint_id: marker.checkpoint_id.clone()
+                schema_fingerprint: marker.schema_fingerprint.clone()
+                content_digest: marker.content_digest.clone()
+            })
+            recomputed == marker.verification_digest
+        }
+        _ => false
+    }
 }
 
-/// Single central ownership-verified `DROP DATABASE` gate used for all internal rollbacks and
-/// retired-fork disposals. Re-queries live `pg_database`, requires matching live `oid` and
-/// decoded canonical `DatabaseOwnershipMarker`, and runs plain `DROP DATABASE` (NEVER `WITH (FORCE)`).
-priv fn exec_drop_verified_owned_database(
+/// Specification for dropping a database strictly AFTER proving live catalog OID,
+/// `shobj_description` ownership + recomputed digest, and mandatory durable `OwnedDatabaseCatalog`
+/// identity, then isolating it behind a private retirement rename and re-verifying OID before
+/// plain `DROP DATABASE`. Unmarked or OID-drifted databases are NEVER dropped.
+pub struct VerifiedDropSpec {
+    pub live_database_name: str
+    pub expected_marker_database_name: str
+    pub expected_cluster_identity: str
+    pub expected_oid: u64
+    pub expected_owner_role: str
+    pub expected_checkpoint_id: str
+    pub expected_ownership: btm.core.OwnershipMarker
+    pub require_admin_template_owner: bool
+    pub allow_provisional: bool = false
+}
+
+/// Typed outcome of the private-retire + post-rename OID-verified `DROP DATABASE` gate.
+@derive(Eq, Show)
+pub enum VerifiedDropOutcome {
+    Dropped
+    DoesNotExist
+    ObjectInUse { sqlstate: str, message: str }
+    OwnershipLost { reason: str }
+}
+
+/// Typed outcome of Stage 1 pre-rename catalog + OID + digest verification.
+@derive(Eq, Show)
+pub enum PreRetireCheck {
+    Verified { was_allow_connections: bool }
+    DoesNotExist
+    OwnershipLost { reason: str }
+}
+
+/// Typed outcome of Stage 2 private retirement rename (`ALTER DATABASE <db> RENAME TO <btm_drp_...>`).
+@derive(Eq, Show)
+pub enum PrivateRetireOutcome {
+    Retired { private_name: str }
+    ObjectInUse { sqlstate: str, message: str }
+}
+
+/// Stage 1 of the verified disposal gate: verifies live `pg_database`, `shobj_description`,
+/// recomputed `verification_digest`, AND mandatory durable `OwnedDatabaseCatalog` entry before
+/// any destructive rename or drop may execute.
+pub fn verify_db_before_private_retire(
     config: AdapterConfig,
     mut admin: pg.Conn,
     spec: VerifiedDropSpec,
-) -> DropDbResult needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+) -> PreRetireCheck needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { btm.core.AdapterError } {
     if is_reserved_database(spec.live_database_name, config) {
-        fail btm.core.AdapterError.PreconditionFailed {
+        return PreRetireCheck.OwnershipLost {
             reason: "refusing to drop reserved database '${spec.live_database_name}'"
         }
     }
     let info_opt = query_database_info(mut admin, spec.live_database_name)?
     let .Some(live_info) = info_opt else {
-        return DropDbResult.DoesNotExist
+        return PreRetireCheck.DoesNotExist
     }
     if live_info.oid != spec.expected_oid {
-        fail btm.core.AdapterError.OwnershipMismatch {
-            resource_identity: spec.live_database_name.clone()
-            reason: "refusing drop: live OID ${live_info.oid} does not match proven OID ${spec.expected_oid}"
+        return PreRetireCheck.OwnershipLost {
+            reason: "pre-retire OID mismatch on '${spec.live_database_name}': live OID ${live_info.oid} != expected OID ${spec.expected_oid}"
         }
     }
     let .Some(raw_comment) = live_info.comment else {
-        fail btm.core.AdapterError.OwnershipMismatch {
-            resource_identity: spec.live_database_name.clone()
+        return PreRetireCheck.OwnershipLost {
             reason: "refusing to drop unmarked database '${spec.live_database_name}' (oid=${live_info.oid})"
         }
     }
-    let live_marker = DatabaseOwnershipMarker.decode_json(raw_comment)?
+    let marker_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+    let .Ok(live_marker) = marker_res else {
+        return PreRetireCheck.OwnershipLost {
+            reason: "refusing to drop database '${spec.live_database_name}' with corrupt or non-BTM comment"
+        }
+    }
+    // P0.2: Mandatory durable OwnedDatabaseCatalog record required for every destructive drop!
+    let cat_opt = lookup_owned_catalog_record(
+        config.state_dir,
+        OwnedCatalogKey {
+            cluster_identity: spec.expected_cluster_identity.clone()
+            database_name: spec.live_database_name.clone()
+        },
+    )?
+    let .Some(cat) = cat_opt else {
+        return PreRetireCheck.OwnershipLost {
+            reason: "durable OwnedDatabaseCatalog record missing for '${spec.live_database_name}' (oid=${live_info.oid}); refusing destructive drop"
+        }
+    }
+    let catalog_matches = cat.database_oid == live_info.oid
+        && cat.owner_role == live_info.owner_role
+        && cat.generation == live_marker.generation
+        && cat.checkpoint_id == live_marker.checkpoint_id
+        && cat.owner_id == live_marker.owner_id
+        && cat.resource_kind == live_marker.resource_kind
+        && cat.resource_identity == live_marker.resource_identity
+        && cat.verification_digest == live_marker.verification_digest
+        && cat.provisional == live_marker.provisional
+    if !catalog_matches {
+        return PreRetireCheck.OwnershipLost {
+            reason: "live database '${spec.live_database_name}' (oid=${live_info.oid}) diverged from durable OwnedDatabaseCatalog"
+        }
+    }
     let admin_owner_ok = !spec.require_admin_template_owner
         || (live_info.owner_role == config.admin_role.user
             && live_info.owner_role != config.app_role.user)
+    let digest_ok = verify_marker_digest_for_db(
+        config,
+        spec.expected_cluster_identity,
+        live_info,
+        live_marker,
+        spec.expected_marker_database_name,
+        spec.allow_provisional,
+    )
     let verified = live_marker.database_oid == live_info.oid
         && live_marker.cluster_identity == spec.expected_cluster_identity
         && live_marker.database_name == spec.expected_marker_database_name
@@ -237,24 +379,174 @@ priv fn exec_drop_verified_owned_database(
         && live_marker.to_ownership_marker().matches(spec.expected_ownership)
         && !live_info.is_template
         && admin_owner_ok
+        && digest_ok
     if !verified {
-        fail btm.core.AdapterError.OwnershipMismatch {
-            resource_identity: spec.live_database_name.clone()
-            reason: "refusing drop: live catalog ownership marker diverged for '${spec.live_database_name}'"
+        return PreRetireCheck.OwnershipLost {
+            reason: "live ownership marker or verification_digest diverged for '${spec.live_database_name}' (oid=${live_info.oid})"
         }
     }
-    exec_drop_database(mut admin, spec.live_database_name)?
+    PreRetireCheck.Verified { was_allow_connections: live_info.allow_connections }
+}
+
+/// Stage 2 of the verified disposal gate: disables new connections (`ALLOW_CONNECTIONS false`,
+/// zero eviction) and renames `live_database_name` into a private unique retirement name
+/// `btm_drp_<src8>_<oid>_<rand8>`. On SQLSTATE `55006` (`ObjectInUse`), restores
+/// `ALLOW_CONNECTIONS true` if previously enabled and returns `ObjectInUse` cleanly.
+pub fn retire_db_to_private_drop_name(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    live_database_name: str,
+    expected_oid: u64,
+    was_allow_connections: bool,
+) -> PrivateRetireOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
+    if was_allow_connections {
+        exec_set_allow_connections(mut admin, live_database_name, false)?
+    }
+    let tag = random_short_hex()?
+    let private_name = derive_handoff_temp_db_name("btm_drp", config.source_database, expected_oid, tag)
+    match exec_rename_database(mut admin, live_database_name, private_name)? {
+        .Renamed => PrivateRetireOutcome.Retired { private_name }
+        .ObjectInUse { sqlstate, message } => {
+            if was_allow_connections {
+                match (try exec_set_allow_connections(mut admin, live_database_name, true)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            PrivateRetireOutcome.ObjectInUse { sqlstate, message }
+        }
+        .AlreadyExists { sqlstate, message } => fail btm.core.AdapterError.TransientFailure {
+            operation: "retire_db_to_private_drop_name"
+            reason: "private drop name collision '$private_name' (SQLSTATE $sqlstate: $message)"
+        }
+    }
+}
+
+/// Stage 3 of the verified disposal gate: AFTER the private retirement rename, re-queries live
+/// `pg_database` + `shobj_description` on `private_retire_name` and requires exact match of
+/// `oid == spec.expected_oid`, ownership marker, and recomputed `verification_digest` BEFORE
+/// executing plain `DROP DATABASE <private_retire_name>` (never `WITH (FORCE)`).
+///
+/// If an external DDL race swapped another database into the name right before rename, the
+/// post-rename OID/marker check FAILS CLOSED and preserves `private_retire_name` untouched!
+pub fn verify_private_retired_and_drop(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    private_retire_name: str,
+    spec: VerifiedDropSpec,
+) -> VerifiedDropOutcome needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    if is_reserved_database(private_retire_name, config) {
+        return VerifiedDropOutcome.OwnershipLost {
+            reason: "refusing to drop reserved database '$private_retire_name'"
+        }
+    }
+    let info_opt = query_database_info(mut admin, private_retire_name)?
+    let .Some(post_info) = info_opt else {
+        return VerifiedDropOutcome.DoesNotExist
+    }
+    if post_info.oid != spec.expected_oid {
+        return VerifiedDropOutcome.OwnershipLost {
+            reason: "post-rename OID mismatch on '$private_retire_name': live OID ${post_info.oid} != expected OID ${spec.expected_oid}; preserving database untouched without dropping"
+        }
+    }
+    let .Some(raw_comment) = post_info.comment else {
+        return VerifiedDropOutcome.OwnershipLost {
+            reason: "post-rename database '$private_retire_name' (oid=${post_info.oid}) is unmarked; preserving database untouched without dropping"
+        }
+    }
+    let marker_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+    let .Ok(post_marker) = marker_res else {
+        return VerifiedDropOutcome.OwnershipLost {
+            reason: "post-rename database '$private_retire_name' carries corrupt or non-BTM comment; preserving database untouched"
+        }
+    }
+    let admin_owner_ok = !spec.require_admin_template_owner
+        || (post_info.owner_role == config.admin_role.user
+            && post_info.owner_role != config.app_role.user)
+    let digest_ok = verify_marker_digest_for_db(
+        config,
+        spec.expected_cluster_identity,
+        post_info,
+        post_marker,
+        spec.expected_marker_database_name,
+        spec.allow_provisional,
+    )
+    let verified = post_marker.database_oid == post_info.oid
+        && post_marker.cluster_identity == spec.expected_cluster_identity
+        && post_marker.database_name == spec.expected_marker_database_name
+        && post_marker.owner_role == spec.expected_owner_role
+        && post_info.owner_role == spec.expected_owner_role
+        && post_marker.checkpoint_id == spec.expected_checkpoint_id
+        && post_marker.source_identity == config.source_identity
+        && post_marker.to_ownership_marker().matches(spec.expected_ownership)
+        && !post_info.is_template
+        && admin_owner_ok
+        && digest_ok
+    if !verified {
+        return VerifiedDropOutcome.OwnershipLost {
+            reason: "post-rename ownership marker or verification_digest diverged on '$private_retire_name' (oid=${post_info.oid}); preserving database untouched"
+        }
+    }
+    // Plain DROP DATABASE (NEVER WITH (FORCE)) after private isolation + post-rename OID proof.
+    match exec_drop_database(mut admin, private_retire_name)? {
+        .Dropped => VerifiedDropOutcome.Dropped
+        .DoesNotExist => VerifiedDropOutcome.DoesNotExist
+        .ObjectInUse { sqlstate, message } => VerifiedDropOutcome.ObjectInUse { sqlstate, message }
+    }
+}
+
+/// Complete single central ownership-verified disposal gate (P0.1 + P0.2):
+///
+/// PostgreSQL platform boundary: PostgreSQL forbids `DROP DATABASE` inside a transaction block
+/// and drops strictly by name rather than OID. To close adapter-to-adapter races and catch
+/// external same-name replacement before `DROP DATABASE`, callers hold BOTH host-side
+/// `pg_mutation.lock` AND cluster-scoped `pg_advisory_lock`, and this gate executes:
+/// 1. Pre-rename OID + marker + digest + mandatory `OwnedDatabaseCatalog` verification;
+/// 2. `ALLOW_CONNECTIONS false` (blocking new connections without evicting existing sessions);
+/// 3. Private retirement rename `ALTER DATABASE <target> RENAME TO <btm_drp_...>`;
+/// 4. Post-rename live OID + marker + digest verification on `<btm_drp_...>`;
+/// 5. Plain `DROP DATABASE <btm_drp_...>` ONLY if post-rename verification matches `expected_oid` 100%.
+pub fn exec_verified_private_retire_and_drop(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    spec: VerifiedDropSpec,
+) -> VerifiedDropOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
+    let was_allow_conn = match verify_db_before_private_retire(config, mut admin, spec)? {
+        .Verified { was_allow_connections } => was_allow_connections
+        .DoesNotExist => return VerifiedDropOutcome.DoesNotExist
+        .OwnershipLost { reason } => return VerifiedDropOutcome.OwnershipLost { reason }
+    }
+    let private_name = match retire_db_to_private_drop_name(
+        config,
+        mut admin,
+        spec.live_database_name,
+        spec.expected_oid,
+        was_allow_conn,
+    )? {
+        .Retired { private_name } => private_name
+        .ObjectInUse { sqlstate, message } => return VerifiedDropOutcome.ObjectInUse { sqlstate, message }
+    }
+    verify_private_retired_and_drop(config, mut admin, private_name, spec)?
 }
 
 /// Best-effort rollback strictly for a database that ALREADY has proven OID + `COMMENT ON DATABASE`
-/// ownership. Never drops unmarked databases and never terminates competing sessions.
+/// + `OwnedDatabaseCatalog` ownership. Uses the full private-retire + post-rename OID verification
+/// gate; never drops unmarked databases and never terminates competing sessions.
 priv fn rollback_verified_owned_db_best_effort(
     config: AdapterConfig,
     mut admin: pg.Conn,
     spec: VerifiedDropSpec,
-    intent_db_name: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    match (try exec_drop_verified_owned_database(config, mut admin, spec)) {
+    intent_key: IntentKey,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Random } {
+    match (try exec_verified_private_retire_and_drop(config, mut admin, spec)) {
         .Ok(.Dropped | .DoesNotExist) => {
             match (try remove_owned_catalog_record(
                 config.state_dir,
@@ -265,20 +557,177 @@ priv fn rollback_verified_owned_db_best_effort(
             )) {
                 .Ok(_) | .Err(_) => ()
             }
-            match (try remove_pending_create_intent(config.state_dir, intent_db_name)) {
+            match (try remove_pending_create_intent_exact(config.state_dir, intent_key)) {
                 .Ok(_) | .Err(_) => ()
             }
         }
-        .Ok(.ObjectInUse { .. }) | .Err(_) => ()
+        .Ok(.ObjectInUse { .. } | .OwnershipLost { .. }) | .Err(_) => ()
     }
 }
 
-/// Reconciles durable pre-create intents recorded BEFORE `CREATE DATABASE`.
+/// Explicit, non-destructive operator recovery function (P0.2) that reconstructs a missing
+/// `OwnedDatabaseCatalog` record strictly AFTER verifying caller-supplied `(expected_oid,
+/// expected_ownership, expected_checkpoint_id)` against live `pg_database`, `shobj_description`,
+/// non-provisional status, and recomputed `verification_digest`. Never drops or alters any DB.
+pub fn reconstruct_catalog_entry_verified(
+    config: AdapterConfig,
+    req: CatalogReconstructRequest,
+) -> OwnedDatabaseRecord needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    config.validate()?
+    req.expected_ownership.validate()?
+    if !is_valid_ident(req.database_name) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "reconstruct.database_name"
+            reason: "database_name must be a valid PostgreSQL identifier"
+        }
+    }
+    if req.expected_oid == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "reconstruct.expected_oid"
+            reason: "expected_oid must be > 0"
+        }
+    }
+    if !bdev.contract.is_valid_prefixed_id(req.expected_checkpoint_id, "cp_") {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "reconstruct.expected_checkpoint_id"
+            reason: "expected_checkpoint_id must use canonical cp_ prefix"
+        }
+    }
+    if is_reserved_database(req.database_name, config) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "cannot reconstruct catalog entry for reserved database '${req.database_name}'"
+        }
+    }
+
+    let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+    defer StateLock.release(move mut_lock)
+
+    let admin = connect_admin_maintenance(config)?
+    defer admin.close()
+    let live_cluster_id = query_cluster_identity(mut admin)?
+    acquire_pg_advisory_lock(mut admin, live_cluster_id, config.source_database)?
+    let res: Result<OwnedDatabaseRecord, btm.core.AdapterError> = try {
+        let .Some(info) = query_database_info(mut admin, req.database_name)? else {
+            fail btm.core.AdapterError.NotFound { resource: req.database_name.clone() }
+        }
+        if info.oid != req.expected_oid {
+            fail btm.core.AdapterError.OwnershipMismatch {
+                resource_identity: req.database_name.clone()
+                reason: "live OID ${info.oid} does not match expected_oid ${req.expected_oid}"
+            }
+        }
+        let .Some(raw_comment) = info.comment else {
+            fail btm.core.AdapterError.OwnershipMismatch {
+                resource_identity: req.database_name.clone()
+                reason: "database '${req.database_name}' is unmarked; cannot reconstruct catalog entry"
+            }
+        }
+        let marker = DatabaseOwnershipMarker.decode_json(raw_comment)?
+        if marker.provisional {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "refusing catalog reconstruction for provisional database '${req.database_name}'"
+            }
+        }
+        let binding_ok = marker.database_oid == info.oid
+            && marker.cluster_identity == live_cluster_id
+            && marker.database_name == req.database_name
+            && marker.owner_role == info.owner_role
+            && marker.checkpoint_id == req.expected_checkpoint_id
+            && marker.source_identity == config.source_identity
+            && marker.to_ownership_marker().matches(req.expected_ownership)
+            && !info.is_template
+            && (!(marker.resource_kind is .PostgresTemplate) || !info.allow_connections)
+        if !binding_ok {
+            fail btm.core.AdapterError.OwnershipMismatch {
+                resource_identity: req.database_name.clone()
+                reason: "live database marker fields do not match supplied operator reconstruction expectation"
+            }
+        }
+        if !verify_marker_digest_for_db(config, live_cluster_id, info, marker, req.database_name, false) {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: req.database_name.clone()
+                reason: "recomputed verification_digest does not match live COMMENT ON DATABASE"
+            }
+        }
+        let record = marker.to_catalog_record()
+        upsert_owned_catalog_record(config.state_dir, record)?
+        .Ok(record)
+    } catch {
+        err => .Err(err)
+    }
+    release_pg_advisory_lock_best_effort(mut admin, live_cluster_id, config.source_database)
+    res?
+}
+
+/// Runs full startup reconciliation under cross-process `pg_mutation.lock` + PG advisory lock,
+/// recovering any in-flight `HandoffJournalEntry` first and then reconciling pending pre-create
+/// intents (never dropping unmarked databases!).
+pub fn reconcile_on_startup(
+    config: AdapterConfig,
+) -> StartupReconcileReport needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    config.validate()?
+    let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+    defer StateLock.release(move mut_lock)
+
+    let conn = connect_admin_maintenance(config)?
+    defer conn.close()
+    reconcile_on_startup_with_conn_locked(config, mut conn)?
+}
+
+priv fn reconcile_on_startup_with_conn_locked(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+) -> StartupReconcileReport needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
+    let live_cluster_id = query_cluster_identity(mut conn)?
+    acquire_pg_advisory_lock(mut conn, live_cluster_id, config.source_database)?
+    let res: Result<StartupReconcileReport, btm.core.AdapterError> = try {
+        let handoff_outcome = reconcile_handoff_journal_with_conn(config, mut conn, live_cluster_id)?
+        let intent_outcomes = reconcile_pending_creates_with_conn_advisory_held(
+            config,
+            mut conn,
+            live_cluster_id,
+        )?
+        .Ok(StartupReconcileReport {
+            handoff_outcome
+            intent_outcomes
+        })
+    } catch {
+        err => .Err(err)
+    }
+    release_pg_advisory_lock_best_effort(mut conn, live_cluster_id, config.source_database)
+    res?
+}
+
+/// Reconciles any durable handoff journal and pending pre-create intents recorded BEFORE
+/// `CREATE DATABASE` under cross-process `pg_mutation.lock` + PG advisory lock.
 ///
-/// Safety invariant (P0): an unmarked database (`shobj_description IS NULL`) is NEVER dropped
-/// automatically because a pre-create intent alone cannot prove the database wasn't replaced by
-/// a foreign database of the same name and owner. Unmarked databases emit `NeedsManualInspection`
-/// carrying an explicit `btm.core.UnresolvedCleanupRecord` and remain preserved intact.
+/// Safety invariants:
+/// - Unmarked databases (`shobj_description IS NULL`) are NEVER dropped automatically; they
+///   emit `NeedsManualInspection` carrying an explicit `btm.core.UnresolvedCleanupRecord`.
+/// - Provisional databases (`provisional == true`) are NEVER misclassified as `AlreadyMarkedVerified`;
+///   if proven via OID + `OwnedDatabaseCatalog`, they are rolled back through the verified private-
+///   retire drop gate (`ProvisionalDatabaseRolledBack`), otherwise preserved as `NeedsManualInspection`.
 pub fn reconcile_pending_creates(
     config: AdapterConfig,
 ) -> Vec<IntentReconcileOutcome> needs {
@@ -291,38 +740,40 @@ pub fn reconcile_pending_creates(
     std.sys.Fs,
 } fails { btm.core.AdapterError } {
     config.validate()?
+    let has_journal = load_handoff_journal(config.state_dir)?.is_some()
     let ledger = load_intent_ledger(config.state_dir)?
-    if ledger.intents.is_empty() {
+    if !has_journal && ledger.intents.is_empty() {
         return []
     }
-    let conn = connect_admin_maintenance(config)?
-    defer conn.close()
-    reconcile_pending_creates_with_conn(config, mut conn)?
+    let report = reconcile_on_startup(config)?
+    report.intent_outcomes
 }
 
-priv fn reconcile_pending_creates_with_conn(
+priv fn reconcile_pending_creates_with_conn_advisory_held(
     config: AdapterConfig,
     mut conn: pg.Conn,
+    live_cluster_id: str,
 ) -> Vec<IntentReconcileOutcome> needs {
     std.sys.Net,
     std.sys.Poll,
     std.sys.Fs,
+    std.sys.Random,
 } fails { btm.core.AdapterError } {
     let ledger = load_intent_ledger(config.state_dir)?
     if ledger.intents.is_empty() {
         return []
     }
-    let live_cluster_id = query_cluster_identity(mut conn)?
     let outcomes: Vec<IntentReconcileOutcome> = []
-    let removed_intent_ids: Set<str> = Set.new()
-    let manual_intent_ids: Set<str> = Set.new()
+    let removed_intent_keys: Set<str> = Set.new()
+    let manual_intent_keys: Set<str> = Set.new()
 
     for intent in ledger.intents {
         if intent.cluster_identity != live_cluster_id {
             continue
         }
+        let ikey = encode_intent_key(intent.intent_id, intent.database_name)
         if is_reserved_database(intent.database_name, config) {
-            let _ = removed_intent_ids.insert(intent.intent_id.clone())
+            let _ = removed_intent_keys.insert(ikey)
             outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
                 database_name: intent.database_name.clone()
                 resource_identity: intent.resource_identity.clone()
@@ -332,7 +783,7 @@ priv fn reconcile_pending_creates_with_conn(
         }
         let info_opt = query_database_info(mut conn, intent.database_name)?
         let .Some(info) = info_opt else {
-            let _ = removed_intent_ids.insert(intent.intent_id.clone())
+            let _ = removed_intent_keys.insert(ikey)
             outcomes.push(IntentReconcileOutcome.IntentAbsentCleaned {
                 database_name: intent.database_name.clone()
                 resource_identity: intent.resource_identity.clone()
@@ -343,7 +794,7 @@ priv fn reconcile_pending_creates_with_conn(
             .None => {
                 // P0 invariant: NEVER drop an unmarked database! Preserve it intact and emit
                 // an explicit NeedsManualInspection / UnresolvedCleanupRecord for operator review.
-                let _ = manual_intent_ids.insert(intent.intent_id.clone())
+                let _ = manual_intent_keys.insert(ikey)
                 outcomes.push(IntentReconcileOutcome.NeedsManualInspection {
                     database_name: intent.database_name.clone()
                     resource_identity: intent.resource_identity.clone()
@@ -369,8 +820,110 @@ priv fn reconcile_pending_creates_with_conn(
                                 database_name: intent.database_name.clone()
                             },
                         )?
+                        // P2.2: Explicitly distinguish provisional vs finalized markers!
+                        if marker.provisional {
+                            let prov_cat_ok = if cat_opt is .Some(cat) {
+                                cat.provisional
+                                    && cat.database_oid == info.oid
+                                    && cat.checkpoint_id == intent.checkpoint_id
+                                    && cat.owner_role == info.owner_role
+                                    && cat.generation == intent.ownership.generation
+                                    && cat.verification_digest == marker.verification_digest
+                            } else {
+                                false
+                            }
+                            let prov_matches = prov_cat_ok
+                                && marker.database_oid == info.oid
+                                && marker.cluster_identity == live_cluster_id
+                                && marker.database_name == intent.database_name
+                                && marker.owner_role == intent.owner_role
+                                && info.owner_role == intent.owner_role
+                                && marker.checkpoint_id == intent.checkpoint_id
+                                && marker.to_ownership_marker().matches(intent.ownership)
+                            if prov_matches {
+                                let drop_spec = VerifiedDropSpec {
+                                    live_database_name: intent.database_name.clone()
+                                    expected_marker_database_name: intent.database_name.clone()
+                                    expected_cluster_identity: live_cluster_id.clone()
+                                    expected_oid: info.oid
+                                    expected_owner_role: intent.owner_role.clone()
+                                    expected_checkpoint_id: intent.checkpoint_id.clone()
+                                    expected_ownership: intent.ownership.clone()
+                                    require_admin_template_owner: intent.kind is .PostgresTemplate
+                                    allow_provisional: true
+                                }
+                                match exec_verified_private_retire_and_drop(config, mut conn, drop_spec)? {
+                                    .Dropped | .DoesNotExist => {
+                                        remove_owned_catalog_record(
+                                            config.state_dir,
+                                            OwnedCatalogKey {
+                                                cluster_identity: live_cluster_id.clone()
+                                                database_name: intent.database_name.clone()
+                                            },
+                                        )?
+                                        let _ = removed_intent_keys.insert(ikey)
+                                        outcomes.push(IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+                                            database_name: intent.database_name.clone()
+                                            resource_identity: intent.resource_identity.clone()
+                                            database_oid: info.oid
+                                        })
+                                    }
+                                    .ObjectInUse { sqlstate, message } => {
+                                        let _ = manual_intent_keys.insert(ikey)
+                                        outcomes.push(IntentReconcileOutcome.NeedsManualInspection {
+                                            database_name: intent.database_name.clone()
+                                            resource_identity: intent.resource_identity.clone()
+                                            database_oid: info.oid
+                                            record: btm.core.UnresolvedCleanupRecord {
+                                                resource_kind: intent.kind
+                                                resource_identity: intent.resource_identity.clone()
+                                                owner: intent.ownership.owner.clone()
+                                                generation: intent.ownership.generation
+                                                reason: "provisional database '${intent.database_name}' (oid=${info.oid}) is in use (SQLSTATE $sqlstate: $message); preserved for operator inspection"
+                                                cause: .OwnershipLost { requires_operator_reclaim: true }
+                                            }
+                                        })
+                                    }
+                                    .OwnershipLost { reason } => {
+                                        let _ = manual_intent_keys.insert(ikey)
+                                        outcomes.push(IntentReconcileOutcome.NeedsManualInspection {
+                                            database_name: intent.database_name.clone()
+                                            resource_identity: intent.resource_identity.clone()
+                                            database_oid: info.oid
+                                            record: btm.core.UnresolvedCleanupRecord {
+                                                resource_kind: intent.kind
+                                                resource_identity: intent.resource_identity.clone()
+                                                owner: intent.ownership.owner.clone()
+                                                generation: intent.ownership.generation
+                                                reason
+                                                cause: .OwnershipLost { requires_operator_reclaim: true }
+                                            }
+                                        })
+                                    }
+                                }
+                            } else {
+                                let _ = manual_intent_keys.insert(ikey)
+                                outcomes.push(IntentReconcileOutcome.NeedsManualInspection {
+                                    database_name: intent.database_name.clone()
+                                    resource_identity: intent.resource_identity.clone()
+                                    database_oid: info.oid
+                                    record: btm.core.UnresolvedCleanupRecord {
+                                        resource_kind: intent.kind
+                                        resource_identity: intent.resource_identity.clone()
+                                        owner: intent.ownership.owner.clone()
+                                        generation: intent.ownership.generation
+                                        reason: "provisional database '${intent.database_name}' (oid=${info.oid}) lacks matching durable OwnedDatabaseCatalog proof; preserved intact for operator reconciliation"
+                                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                                    }
+                                })
+                            }
+                            continue
+                        }
+
+                        // Finalized (non-provisional) marker verification.
                         let catalog_ok = if cat_opt is .Some(cat) {
-                            cat.database_oid == info.oid
+                            !cat.provisional
+                                && cat.database_oid == info.oid
                                 && cat.checkpoint_id == intent.checkpoint_id
                                 && cat.owner_role == info.owner_role
                                 && cat.generation == intent.ownership.generation
@@ -380,6 +933,30 @@ priv fn reconcile_pending_creates_with_conn(
                         let admin_tpl_ok = !(intent.kind is .PostgresTemplate)
                             || (info.owner_role == config.admin_role.user
                                 && info.owner_role != config.app_role.user)
+                        let digest_ok = if intent.kind is .PostgresTemplate {
+                            let recomputed = compute_template_verification_digest(TemplateDigestInput {
+                                cluster_identity: live_cluster_id.clone()
+                                database_name: intent.database_name.clone()
+                                database_oid: info.oid
+                                owner_role: info.owner_role.clone()
+                                ownership_generation: marker.generation
+                                checkpoint_id: marker.checkpoint_id.clone()
+                                allow_connections_disabled: true
+                                is_template_flag_false: true
+                                schema_fingerprint: marker.schema_fingerprint.clone()
+                                content_digest: marker.content_digest.clone()
+                            })
+                            recomputed == marker.verification_digest
+                        } else {
+                            verify_marker_digest_for_db(
+                                config,
+                                live_cluster_id,
+                                info,
+                                marker,
+                                intent.database_name,
+                                false,
+                            )
+                        }
                         let matches_intent = marker.database_oid == info.oid
                             && marker.cluster_identity == live_cluster_id
                             && marker.database_name == intent.database_name
@@ -389,6 +966,7 @@ priv fn reconcile_pending_creates_with_conn(
                             && marker.to_ownership_marker().matches(intent.ownership)
                             && catalog_ok
                             && admin_tpl_ok
+                            && digest_ok
                         if matches_intent {
                             if intent.kind is .PostgresTemplate
                                 && (info.allow_connections || info.is_template)
@@ -400,23 +978,23 @@ priv fn reconcile_pending_creates_with_conn(
                                 )?
                             }
                             upsert_owned_catalog_record(config.state_dir, marker.to_catalog_record())?
-                            let _ = removed_intent_ids.insert(intent.intent_id.clone())
+                            let _ = removed_intent_keys.insert(ikey)
                             outcomes.push(IntentReconcileOutcome.AlreadyMarkedVerified {
                                 database_name: intent.database_name.clone()
                                 resource_identity: intent.resource_identity.clone()
                                 database_oid: info.oid
                             })
                         } else {
-                            let _ = removed_intent_ids.insert(intent.intent_id.clone())
+                            let _ = removed_intent_keys.insert(ikey)
                             outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
                                 database_name: intent.database_name.clone()
                                 resource_identity: intent.resource_identity.clone()
-                                reason: "database '${intent.database_name}' (oid=${info.oid}) carries a divergent ownership marker, OID, or checkpoint binding; refusing to touch foreign database"
+                                reason: "database '${intent.database_name}' (oid=${info.oid}) carries a divergent ownership marker, OID, digest, or checkpoint binding; refusing to touch foreign database"
                             })
                         }
                     }
                     .Err(_) => {
-                        let _ = removed_intent_ids.insert(intent.intent_id.clone())
+                        let _ = removed_intent_keys.insert(ikey)
                         outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
                             database_name: intent.database_name.clone()
                             resource_identity: intent.resource_identity.clone()
@@ -428,7 +1006,7 @@ priv fn reconcile_pending_creates_with_conn(
         }
     }
 
-    apply_reconcile_intent_updates(config.state_dir, removed_intent_ids, manual_intent_ids)?
+    apply_reconcile_intent_updates(config.state_dir, removed_intent_keys, manual_intent_keys)?
     outcomes
 }
 
@@ -474,9 +1052,9 @@ priv struct LiveTemplateCheck {
     reason: str
 }
 
-/// Verifies ALL 7 fields of `ArtifactLocator.PostgresImmutableTemplate`, admin-only ownership,
-/// live catalog `oid`, `checkpoint_id` binding, durable `OwnedDatabaseCatalog` record (when
-/// present), and recomputed `verification_digest` against live PostgreSQL catalog state.
+/// Verifies ALL 7 fields of `ArtifactLocator.PostgresImmutableTemplate`, non-provisional state,
+/// admin-only ownership, live catalog `oid`, `checkpoint_id` binding, durable
+/// `OwnedDatabaseCatalog` record (when present), and recomputed `verification_digest`.
 priv fn verify_live_template_locator(
     config: AdapterConfig,
     mut conn: pg.Conn,
@@ -510,6 +1088,15 @@ priv fn verify_live_template_locator(
             schema_fingerprint: exp.expected_schema_fingerprint.clone()
             content_digest: ""
             reason: "template database '${exp.database_name}' carries corrupt or non-canonical ownership marker"
+        }
+    }
+    if marker.provisional {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest: btm.core.sha256_str_digest("provisional-pg-template")
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template database '${exp.database_name}' is provisional (capture did not finalize)"
         }
     }
 
@@ -597,6 +1184,7 @@ priv fn verify_live_template_locator(
     )?
     if cat_opt is .Some(cat) {
         let cat_matches = (cat.resource_kind is .PostgresTemplate)
+            && !cat.provisional
             && cat.database_oid == info.oid
             && cat.owner_role == info.owner_role
             && cat.generation == marker.generation
@@ -764,9 +1352,8 @@ priv fn is_ready_with_admin(
     }
 }
 
-/// Validates that `req.quiescence_proof` matches BOTH the in-memory frozen participant token,
-/// the durable `<state_dir>/pg_quiescence_state.json`, AND `<state_dir>/pg_freeze_baseline.json`.
-/// Fails closed if any ledger, token, or baseline is missing or mismatched.
+/// Validates that `req.quiescence_proof` matches BOTH the in-memory frozen participant token
+/// AND the single coherent on-disk `PersistedQuiescenceBundle` (`participant` + `freeze_baseline`).
 priv fn verify_active_freeze_baseline(
     config: AdapterConfig,
     req: btm.core.CaptureRequest,
@@ -812,19 +1399,19 @@ priv fn verify_active_freeze_baseline(
         }
     }
 
-    let .Some(disk_q) = load_persisted_quiescence_state(config.state_dir)? else {
+    let .Some(bundle) = load_persisted_quiescence_bundle(config.state_dir)? else {
         fail btm.core.AdapterError.PreconditionFailed {
-            reason: "durable quiescence state ledger is missing; refusing quiesced capture"
+            reason: "durable quiescence bundle is missing; refusing quiesced capture"
         }
     }
-    if !disk_q.frozen {
+    if !bundle.participant.frozen {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "durable quiescence state is not frozen; refusing quiesced capture"
         }
     }
-    let .Some(disk_tok) = disk_q.active_token else {
+    let .Some(disk_tok) = bundle.participant.active_token else {
         fail btm.core.AdapterError.PreconditionFailed {
-            reason: "durable quiescence state missing active token; refusing quiesced capture"
+            reason: "durable quiescence bundle missing active token; refusing quiesced capture"
         }
     }
     if !proof_tok.matches_binding(disk_tok) {
@@ -832,8 +1419,7 @@ priv fn verify_active_freeze_baseline(
             reason: "quiescence_proof token does not match durable persisted freeze token '${disk_tok.token_id}'"
         }
     }
-
-    let .Some(baseline) = load_freeze_baseline(config.state_dir)? else {
+    let .Some(baseline) = bundle.freeze_baseline else {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "durable freeze-time source baseline is missing; refusing quiesced capture"
         }
@@ -864,6 +1450,7 @@ priv fn build_provisional_marker(
     DatabaseOwnershipMarker {
         marker_version: OWNERSHIP_MARKER_VERSION
         disposable: true
+        provisional: true
         owner_id: ownership.owner.owner_id.clone()
         run_id: ownership.owner.run_id.value.clone()
         fork_id: fork_id_opt
@@ -887,14 +1474,15 @@ priv struct CaptureFinalizeSpec {
     cluster_identity: str
     template_db_name: str
     template_oid: u64
+    intent_id: str
     owner_role: str
     artifact_seq: u64
     freeze_baseline: Option<FreezeSourceBaseline>
 }
 
-/// Runs post-provisional-marking template inspection, freeze baseline comparison,
-/// hardening verification, final `COMMENT ON DATABASE`, and catalog update.
-/// The template ALREADY has proven OID + `COMMENT ON DATABASE` ownership when this runs.
+/// Runs post-provisional-marking template inspection, unsupported-object check (`pg_largeobject`),
+/// freeze baseline comparison (schema, PK-ordered rows, zero-column counts, user sequences),
+/// hardening verification, final `COMMENT ON DATABASE` (`provisional: false`), and catalog update.
 priv fn finalize_captured_template(
     config: AdapterConfig,
     mut admin: pg.Conn,
@@ -910,6 +1498,21 @@ priv fn finalize_captured_template(
     std.sys.Fs,
 } fails { btm.core.AdapterError } {
     let dest_id = req.staging_destination.destination_identity
+    let intent_key = IntentKey {
+        intent_id: spec.intent_id.clone()
+        database_name: spec.template_db_name.clone()
+    }
+    let prov_drop_spec = VerifiedDropSpec {
+        live_database_name: spec.template_db_name.clone()
+        expected_marker_database_name: spec.template_db_name.clone()
+        expected_cluster_identity: spec.cluster_identity.clone()
+        expected_oid: spec.template_oid
+        expected_owner_role: spec.owner_role.clone()
+        expected_checkpoint_id: req.checkpoint_id.value.clone()
+        expected_ownership: req.staging_destination.ownership.clone()
+        require_admin_template_owner: true
+        allow_provisional: true
+    }
 
     // Explicit tightly-scoped admin-only inspection window:
     // PUBLIC and app_role are already revoked and datistemplate == false.
@@ -936,30 +1539,31 @@ priv fn finalize_captured_template(
         }
     }
 
-    // P1.1: If quiesced capture, verify template schema & content match the freeze-time baseline!
+    // P1.2: Fail closed explicitly if source contains unsupported mutable large objects!
+    if snap.large_object_count > 0u64 {
+        rollback_verified_owned_db_best_effort(config, mut admin, prov_drop_spec, intent_key)
+        return btm.core.CaptureOutcome.RefusedUnsupportedState {
+            unsupported_item: "pg_largeobject"
+            required: true
+            reason: "source database contains ${snap.large_object_count} PostgreSQL large object(s) in pg_largeobject_metadata which are not supported for verifiable checkpointing"
+        }
+    }
+
+    // P1.1 + P1.2: If quiesced capture, verify template schema, PK-ordered rows, zero-column counts,
+    // user sequence states `(last_value, is_called)`, AND post-clone source-scoped tuple counters
+    // match the freeze-time baseline!
     if spec.freeze_baseline is .Some(baseline) {
         let schema_changed = snap.schema_fingerprint != baseline.schema_fingerprint
         let content_changed = snap.content_digest != baseline.content_digest
-        if schema_changed || content_changed {
-            let drop_spec = VerifiedDropSpec {
-                live_database_name: spec.template_db_name.clone()
-                expected_marker_database_name: spec.template_db_name.clone()
-                expected_cluster_identity: spec.cluster_identity.clone()
-                expected_oid: spec.template_oid
-                expected_owner_role: spec.owner_role.clone()
-                expected_checkpoint_id: req.checkpoint_id.value.clone()
-                expected_ownership: req.staging_destination.ownership.clone()
-                require_admin_template_owner: true
-            }
-            rollback_verified_owned_db_best_effort(
-                config,
-                mut admin,
-                drop_spec,
-                spec.template_db_name,
-            )
+        let post_stats = query_database_activity_stats(mut admin, baseline.source_oid)?
+        let stats_changed = post_stats.tup_inserted != baseline.db_tup_inserted
+            || post_stats.tup_updated != baseline.db_tup_updated
+            || post_stats.tup_deleted != baseline.db_tup_deleted
+        if schema_changed || content_changed || stats_changed {
+            rollback_verified_owned_db_best_effort(config, mut admin, prov_drop_spec, intent_key)
             return btm.core.CaptureOutcome.RefusedActiveWriters {
                 active_writer_count: 1u64
-                reason: "intervening committed write detected between freeze baseline and template capture (schema_changed=$schema_changed, content_changed=$content_changed); rolled back owned template '${spec.template_db_name}'"
+                reason: "intervening committed write or sequence advancement detected between freeze baseline and template capture (schema_changed=$schema_changed, content_changed=$content_changed, stats_changed=$stats_changed); rolled back owned template '${spec.template_db_name}'"
             }
         }
     }
@@ -984,6 +1588,7 @@ priv fn finalize_captured_template(
     let marker = DatabaseOwnershipMarker {
         marker_version: OWNERSHIP_MARKER_VERSION
         disposable: true
+        provisional: false
         owner_id: req.staging_destination.ownership.owner.owner_id.clone()
         run_id: req.staging_destination.ownership.owner.run_id.value.clone()
         fork_id: fork_id_opt
@@ -1035,9 +1640,9 @@ priv fn finalize_captured_template(
         }
     }
 
-    // Persist final OID-bound catalog record and remove pending pre-create intent.
+    // Persist final OID-bound catalog record (`provisional: false`) and remove exact pending intent.
     upsert_owned_catalog_record(config.state_dir, marker.to_catalog_record())?
-    remove_pending_create_intent(config.state_dir, spec.template_db_name)?
+    remove_pending_create_intent_exact(config.state_dir, intent_key)?
 
     let art = btm.core.ArtifactEntry {
         artifact_id: "art_pg_tpl_${spec.artifact_seq}"
@@ -1088,7 +1693,7 @@ priv fn capture_with_admin(
     let owner_role = config.effective_template_owner_role()
     let cluster_id = query_cluster_identity(mut admin)?
 
-    // Verify source database identity and OID against freeze baseline when quiesced.
+    // Verify source database OID and source-scoped write activity counters against freeze baseline!
     if freeze_baseline is .Some(baseline) {
         if baseline.cluster_identity != cluster_id || baseline.source_database != config.source_database {
             fail btm.core.AdapterError.PreconditionFailed {
@@ -1102,6 +1707,18 @@ priv fn capture_with_admin(
             return btm.core.CaptureOutcome.RefusedActiveWriters {
                 active_writer_count: 1u64
                 reason: "source database '${config.source_database}' OID changed between freeze (${baseline.source_oid}) and capture (${src_info.oid})"
+            }
+        }
+        // P1.2: Source-scoped pg_stat_database counters catch INSERT+DELETE cycles without
+        // false positives from writes in unrelated databases on the same cluster!
+        let cur_stats = query_database_activity_stats(mut admin, src_info.oid)?
+        if cur_stats.tup_inserted != baseline.db_tup_inserted
+            || cur_stats.tup_updated != baseline.db_tup_updated
+            || cur_stats.tup_deleted != baseline.db_tup_deleted
+        {
+            return btm.core.CaptureOutcome.RefusedActiveWriters {
+                active_writer_count: 1u64
+                reason: "source database '${config.source_database}' tuple write counters advanced between freeze and capture (ins ${baseline.db_tup_inserted}->${cur_stats.tup_inserted}, upd ${baseline.db_tup_updated}->${cur_stats.tup_updated}, del ${baseline.db_tup_deleted}->${cur_stats.tup_deleted})"
             }
         }
     }
@@ -1123,9 +1740,15 @@ priv fn capture_with_admin(
         }
     }
 
-    // Record durable pre-create intent strictly BEFORE CREATE DATABASE.
+    // P2.1: Restart-unique create-intent ID incorporating monotonic seq + 64-bit random nonce!
+    let nonce = random_intent_nonce()?
+    let intent_id = "pg_intent_tpl_${intent_seq}_${nonce}"
+    let intent_key = IntentKey {
+        intent_id: intent_id.clone()
+        database_name: tpl_db_name.clone()
+    }
     let pending_intent = PendingCreateIntent {
-        intent_id: "pg_intent_tpl_${intent_seq}"
+        intent_id: intent_id.clone()
         kind: .PostgresTemplate
         cluster_identity: cluster_id.clone()
         source_identity: config.source_identity.clone()
@@ -1144,7 +1767,7 @@ priv fn capture_with_admin(
     match exec_create_database_from_template(mut admin, tpl_db_name, config.source_database, owner_role)? {
         .ObjectInUse { sqlstate, message } => {
             if (try query_database_info(mut admin, tpl_db_name)) is .Ok(.None) {
-                remove_pending_create_intent(config.state_dir, tpl_db_name)?
+                remove_pending_create_intent_exact(config.state_dir, intent_key)?
             }
             let observed = count_active_sessions(mut admin, config.source_database) ?? 0u64
             let reported_count = if observed > 0u64 { observed } else { 1u64 }
@@ -1154,7 +1777,7 @@ priv fn capture_with_admin(
             }
         }
         .AlreadyExists { .. } => {
-            remove_pending_create_intent(config.state_dir, tpl_db_name)?
+            remove_pending_create_intent_exact(config.state_dir, intent_key)?
             return btm.core.CaptureOutcome.RefusedStagingOccupied {
                 destination_identity: dest_id.clone()
                 current_owner_id: "unknown"
@@ -1164,9 +1787,8 @@ priv fn capture_with_admin(
         .Created => ()
     }
 
-    // Phase A (Pre-marking): revoke PUBLIC/app_role, capture live OID, and write provisional
-    // canonical ownership marker while ALLOW_CONNECTIONS is still false. If ANY step fails
-    // before proven ownership is established, NEVER drop the unmarked DB — mark intent manual!
+    // Phase A (Pre-marking): revoke PUBLIC/app_role, capture live OID, write provisional marker
+    // (`provisional: true`) + catalog record while ALLOW_CONNECTIONS is still false.
     let prov_oid_res: Result<u64, btm.core.AdapterError> = try {
         exec_revoke_database_connect(mut admin, tpl_db_name, config.app_role.user)?
         let .Some(init_info) = query_database_info(mut admin, tpl_db_name)? else {
@@ -1213,15 +1835,15 @@ priv fn capture_with_admin(
     let tpl_oid = match prov_oid_res {
         .Ok(oid) => oid
         .Err(err) => {
-            // P0: NEVER drop an unmarked database — preserve for operator inspection!
-            match (try mark_pending_create_intent_manual(config.state_dir, tpl_db_name)) {
+            // P0: NEVER drop an unmarked database — mark exact intent NeedsManualInspection!
+            match (try mark_pending_create_intent_manual_exact(config.state_dir, intent_key)) {
                 .Ok(_) | .Err(_) => ()
             }
             fail err
         }
     }
 
-    // Phase B (Proven OID + marker ownership established): inspect, verify baseline, finalize.
+    // Phase B (Proven provisional OID + marker + catalog ownership established): finalize.
     let finalize_res = try finalize_captured_template(
         config,
         mut admin,
@@ -1230,6 +1852,7 @@ priv fn capture_with_admin(
             cluster_identity: cluster_id.clone()
             template_db_name: tpl_db_name.clone()
             template_oid: tpl_oid
+            intent_id: intent_id.clone()
             owner_role: owner_role.clone()
             artifact_seq: art_seq
             freeze_baseline: freeze_baseline.clone()
@@ -1247,8 +1870,9 @@ priv fn capture_with_admin(
                 expected_checkpoint_id: req.checkpoint_id.value.clone()
                 expected_ownership: req.staging_destination.ownership.clone()
                 require_admin_template_owner: true
+                allow_provisional: true
             }
-            rollback_verified_owned_db_best_effort(config, mut admin, drop_spec, tpl_db_name)
+            rollback_verified_owned_db_best_effort(config, mut admin, drop_spec, intent_key)
             fail err
         }
     }
@@ -1287,9 +1911,6 @@ pub enum HandoffRollbackOutcome {
 }
 
 /// Formats a truthful fail-closed diagnostic for a failed handoff promotion rename.
-/// Reports `"restored previous owned fork"` ONLY when the rollback rename returned `.Ok(.Renamed)`
-/// AND was positively verified against live `pg_database` with the expected OID; otherwise reports
-/// both the promotion failure and the rollback failure while naming the preserved retirement DB.
 pub fn format_handoff_promote_failure(
     work_db_name: str,
     final_fork_db_name: str,
@@ -1352,11 +1973,357 @@ pub fn rollback_retired_fork_after_promote_failure(
     }
 }
 
+/// Controls canonical-name readiness probing during the `VerifyingCanonical` handoff phase
+/// so deterministic regressions can inject a canonical-readiness failure while `retire_db_name`
+/// is still preserved intact.
+@derive(Copy, Eq, Show)
+pub enum HandoffCanonicalProbeMode {
+    LiveAppRole
+    SimulateProbeFailure
+}
+
+/// Rolls back an uncommitted handoff in `VerifyingCanonical` (or post-promotion `PromotingNew`)
+/// phase: moves `final_fork_db_name` (verified `work_oid`) back to `work_db_name`, moves
+/// `retire_db_name` (verified `old_oid`) back to `final_fork_db_name` with `ALLOW_CONNECTIONS true`,
+/// restores `OwnedDatabaseCatalog` to the previous owned fork, and ONLY if positively verified
+/// disposes `work_db_name` via the verified private-retire drop gate.
+priv fn rollback_verifying_canonical_handoff(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    journal: HandoffJournalEntry,
+    work_marker_for_drop: DatabaseOwnershipMarker,
+) -> HandoffRollbackOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    // 1. If final_fork_db_name holds work_oid, move it back out to work_db_name first.
+    match (try query_database_info(mut admin, journal.final_fork_db_name)) {
+        .Ok(.Some(cur_canon)) => {
+            if cur_canon.oid == journal.work_oid {
+                match (try exec_rename_database(mut admin, journal.final_fork_db_name, journal.work_db_name)) {
+                    .Ok(.Renamed) => {
+                        match (try exec_comment_on_database(
+                            mut admin,
+                            journal.work_db_name,
+                            work_marker_for_drop.encode_json(),
+                        )) {
+                            .Ok(_) | .Err(_) => ()
+                        }
+                        match (try upsert_owned_catalog_record(
+                            config.state_dir,
+                            work_marker_for_drop.to_catalog_record(),
+                        )) {
+                            .Ok(_) | .Err(_) => ()
+                        }
+                    }
+                    other => return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "failed to move promoted replacement back to '${journal.work_db_name}': ${format_rename_failure_detail(other)}"
+                    }
+                }
+            } else if cur_canon.oid != journal.old_oid {
+                return HandoffRollbackOutcome.RollbackFailed {
+                    canonical_db_name: journal.final_fork_db_name.clone()
+                    preserved_retire_db_name: journal.retire_db_name.clone()
+                    detail: "canonical name '${journal.final_fork_db_name}' occupied by unexpected OID ${cur_canon.oid}"
+                }
+            }
+        }
+        .Ok(.None) => ()
+        .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to query canonical fork during rollback: $err"
+        }
+    }
+
+    // 2. Verify retire_db_name holds old_oid and rename it back to final_fork_db_name.
+    let rb_out: HandoffRollbackOutcome = match (try query_database_info(mut admin, journal.retire_db_name)) {
+        .Ok(.Some(ret_info)) => {
+            if ret_info.oid != journal.old_oid {
+                return HandoffRollbackOutcome.RollbackFailed {
+                    canonical_db_name: journal.final_fork_db_name.clone()
+                    preserved_retire_db_name: journal.retire_db_name.clone()
+                    detail: "retired database '${journal.retire_db_name}' OID ${ret_info.oid} != expected old_oid ${journal.old_oid}"
+                }
+            }
+            let out = rollback_retired_fork_after_promote_failure(
+                mut admin,
+                journal.retire_db_name,
+                journal.final_fork_db_name,
+                journal.old_oid,
+            )
+            if out is .RestoredVerified { .. } {
+                // Re-enable connections on the restored previous fork!
+                match (try exec_set_allow_connections(mut admin, journal.final_fork_db_name, true)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            out
+        }
+        .Ok(.None) => match (try query_database_info(mut admin, journal.final_fork_db_name)) {
+            .Ok(.Some(canon_info)) => {
+                if canon_info.oid == journal.old_oid {
+                    match (try exec_set_allow_connections(mut admin, journal.final_fork_db_name, true)) {
+                        .Ok(_) | .Err(_) => ()
+                    }
+                    HandoffRollbackOutcome.RestoredVerified {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        verified_oid: canon_info.oid
+                    }
+                } else {
+                    HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "retired database '${journal.retire_db_name}' missing and canonical OID ${canon_info.oid} != old_oid ${journal.old_oid}"
+                    }
+                }
+            }
+            .Ok(.None) => HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "both retired database '${journal.retire_db_name}' and canonical fork are missing"
+            }
+            .Err(err) => HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to verify canonical fork: $err"
+            }
+        }
+        .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to query retired fork during rollback: $err"
+        }
+    }
+
+    // 3. ONLY if rollback positively verified old_oid at final_fork_db_name, restore catalog & drop work_db_name.
+    if rb_out is .RestoredVerified { .. } {
+        match (try restore_owned_catalog_after_handoff_rollback(
+            config.state_dir,
+            OwnedCatalogKey {
+                cluster_identity: journal.cluster_identity.clone()
+                database_name: journal.retire_db_name.clone()
+            },
+            journal.old_marker.to_catalog_record(),
+        )) {
+            .Ok(_) | .Err(_) => ()
+        }
+        let work_drop_spec = VerifiedDropSpec {
+            live_database_name: journal.work_db_name.clone()
+            expected_marker_database_name: journal.work_db_name.clone()
+            expected_cluster_identity: journal.cluster_identity.clone()
+            expected_oid: journal.work_oid
+            expected_owner_role: work_marker_for_drop.owner_role.clone()
+            expected_checkpoint_id: work_marker_for_drop.checkpoint_id.clone()
+            expected_ownership: journal.new_ownership.clone()
+            require_admin_template_owner: false
+            allow_provisional: false
+        }
+        rollback_verified_owned_db_best_effort(
+            config,
+            mut admin,
+            work_drop_spec,
+            IntentKey {
+                intent_id: journal.work_intent_id.clone()
+                database_name: journal.work_db_name.clone()
+            },
+        )
+    }
+    rb_out
+}
+
+/// Reconciles an in-flight `<state_dir>/pg_handoff_journal.json` across process death (P1.1)
+/// covering every phase: `RetiringOld`, `PromotingNew`, `VerifyingCanonical`, and
+/// `CommittedReadyToDisposeOld`. Caller holds `pg_mutation.lock` and PG advisory lock.
+priv fn reconcile_handoff_journal_with_conn(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    live_cluster_id: str,
+) -> HandoffReconcileOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
+    let .Some(journal) = load_handoff_journal(config.state_dir)? else {
+        return HandoffReconcileOutcome.Clean
+    }
+    if journal.cluster_identity != live_cluster_id || journal.source_identity != config.source_identity {
+        return HandoffReconcileOutcome.NeedsManualInspection {
+            handoff_id: journal.handoff_id.clone()
+            reason: "handoff journal cluster/source identity does not match this adapter"
+            record: btm.core.UnresolvedCleanupRecord {
+                resource_kind: .PostgresClone
+                resource_identity: journal.new_ownership.resource_identity.clone()
+                owner: journal.new_ownership.owner.clone()
+                generation: journal.new_generation
+                reason: "handoff journal cluster_identity '${journal.cluster_identity}' does not match live '$live_cluster_id'"
+                cause: .OwnershipLost { requires_operator_reclaim: true }
+            }
+        }
+    }
+
+    match journal.phase {
+        .RetiringOld | .PromotingNew | .VerifyingCanonical => {
+            // Uncommitted handoff -> roll back cleanly to the preserved previous fork (`old_oid`)!
+            let work_marker_digest = compute_clone_verification_digest(CloneDigestInput {
+                cluster_identity: journal.cluster_identity.clone()
+                database_name: journal.work_db_name.clone()
+                database_oid: journal.work_oid
+                owner_role: journal.new_marker.owner_role.clone()
+                owner_id: journal.new_marker.owner_id.clone()
+                run_id: journal.new_marker.run_id.clone()
+                fork_id: journal.new_marker.fork_id.clone()
+                resource_identity: journal.new_marker.resource_identity.clone()
+                source_identity: journal.new_marker.source_identity.clone()
+                ownership_generation: journal.new_marker.generation
+                checkpoint_id: journal.new_marker.checkpoint_id.clone()
+                schema_fingerprint: journal.new_marker.schema_fingerprint.clone()
+                content_digest: journal.new_marker.content_digest.clone()
+            })
+            let work_marker_for_drop = DatabaseOwnershipMarker {
+                database_name: journal.work_db_name.clone()
+                verification_digest: work_marker_digest
+                ..journal.new_marker.clone()
+            }
+            let rb = rollback_verifying_canonical_handoff(
+                config,
+                mut admin,
+                journal,
+                work_marker_for_drop,
+            )
+            match rb {
+                .RestoredVerified { canonical_db_name, verified_oid } => {
+                    clear_handoff_journal(config.state_dir)?
+                    HandoffReconcileOutcome.RolledBackToPreviousFork {
+                        handoff_id: journal.handoff_id.clone()
+                        final_fork_db_name: canonical_db_name
+                        restored_oid: verified_oid
+                        recovered_from_phase: journal.phase
+                    }
+                }
+                .RestoredUnverified { detail, .. } | .RollbackFailed { detail, .. } => {
+                    HandoffReconcileOutcome.NeedsManualInspection {
+                        handoff_id: journal.handoff_id.clone()
+                        reason: detail.clone()
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: .PostgresClone
+                            resource_identity: journal.old_ownership.resource_identity.clone()
+                            owner: journal.old_ownership.owner.clone()
+                            generation: journal.old_ownership.generation
+                            reason: "handoff recovery from phase ${journal.phase} could not verify rollback ($detail); preserved '${journal.retire_db_name}'"
+                            cause: .OwnershipLost { requires_operator_reclaim: true }
+                        }
+                    }
+                }
+            }
+        }
+        .CommittedReadyToDisposeOld => {
+            // Committed handoff -> verify canonical fork holds work_oid, then complete verified
+            // disposal of retire_db_name (`old_oid`) and clear journal!
+            let canon_opt = query_database_info(mut admin, journal.final_fork_db_name)?
+            let canon_ok = if canon_opt is .Some(ci) { ci.oid == journal.work_oid } else { false }
+            if !canon_ok {
+                return HandoffReconcileOutcome.NeedsManualInspection {
+                    handoff_id: journal.handoff_id.clone()
+                    reason: "committed handoff canonical fork '${journal.final_fork_db_name}' does not match expected work_oid ${journal.work_oid}; preserving '${journal.retire_db_name}'"
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .PostgresClone
+                        resource_identity: journal.new_ownership.resource_identity.clone()
+                        owner: journal.new_ownership.owner.clone()
+                        generation: journal.new_generation
+                        reason: "committed handoff canonical fork OID verification failed; preserved '${journal.retire_db_name}'"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+            let retired_cat = OwnedDatabaseRecord {
+                database_name: journal.retire_db_name.clone()
+                ..journal.old_marker.to_catalog_record()
+            }
+            if lookup_owned_catalog_record(
+                config.state_dir,
+                OwnedCatalogKey {
+                    cluster_identity: journal.cluster_identity.clone()
+                    database_name: journal.retire_db_name.clone()
+                },
+            )?.is_none() {
+                upsert_owned_catalog_record(config.state_dir, retired_cat)?
+            }
+            let retire_drop_spec = VerifiedDropSpec {
+                live_database_name: journal.retire_db_name.clone()
+                expected_marker_database_name: journal.final_fork_db_name.clone()
+                expected_cluster_identity: journal.cluster_identity.clone()
+                expected_oid: journal.old_oid
+                expected_owner_role: journal.old_marker.owner_role.clone()
+                expected_checkpoint_id: journal.old_marker.checkpoint_id.clone()
+                expected_ownership: journal.old_ownership.clone()
+                require_admin_template_owner: false
+                allow_provisional: false
+            }
+            match exec_verified_private_retire_and_drop(config, mut admin, retire_drop_spec)? {
+                .Dropped | .DoesNotExist => {
+                    remove_owned_catalog_record(
+                        config.state_dir,
+                        OwnedCatalogKey {
+                            cluster_identity: journal.cluster_identity.clone()
+                            database_name: journal.retire_db_name.clone()
+                        },
+                    )?
+                    remove_pending_create_intent_exact(
+                        config.state_dir,
+                        IntentKey {
+                            intent_id: journal.work_intent_id.clone()
+                            database_name: journal.work_db_name.clone()
+                        },
+                    )?
+                    clear_handoff_journal(config.state_dir)?
+                    HandoffReconcileOutcome.CompletedCommittedDisposal {
+                        handoff_id: journal.handoff_id.clone()
+                        final_fork_db_name: journal.final_fork_db_name.clone()
+                        disposed_retire_db_name: journal.retire_db_name.clone()
+                        disposed_oid: journal.old_oid
+                    }
+                }
+                .ObjectInUse { sqlstate, message } => HandoffReconcileOutcome.NeedsManualInspection {
+                    handoff_id: journal.handoff_id.clone()
+                    reason: "retired fork '${journal.retire_db_name}' in use (SQLSTATE $sqlstate: $message)"
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .PostgresClone
+                        resource_identity: journal.old_ownership.resource_identity.clone()
+                        owner: journal.old_ownership.owner.clone()
+                        generation: journal.old_ownership.generation
+                        reason: "committed handoff disposal deferred: '${journal.retire_db_name}' in use (SQLSTATE $sqlstate)"
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+                .OwnershipLost { reason } => HandoffReconcileOutcome.NeedsManualInspection {
+                    handoff_id: journal.handoff_id.clone()
+                    reason: reason.clone()
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .PostgresClone
+                        resource_identity: journal.old_ownership.resource_identity.clone()
+                        owner: journal.old_ownership.owner.clone()
+                        generation: journal.old_ownership.generation
+                        reason
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+        }
+    }
+}
+
 priv struct HandoffOldFork {
     old_oid: u64
     old_marker: DatabaseOwnershipMarker
     previous_ownership: btm.core.OwnershipMarker
     retire_db_name: str
+    handoff_id: str
 }
 
 priv struct ForkFinalizeSpec {
@@ -1365,12 +2332,13 @@ priv struct ForkFinalizeSpec {
     final_fork_db_name: str
     work_db_name: str
     work_db_oid: u64
+    work_intent_id: str
     fork_owner_role: str
     artifact_id: str
     artifact_schema: str
     expected_content_digest: str
-    verification_digest: str
     handoff_old: Option<HandoffOldFork>
+    probe_mode: HandoffCanonicalProbeMode
 }
 
 priv fn build_fork_marker(
@@ -1387,9 +2355,25 @@ priv fn build_fork_marker(
     } else {
         .None
     }
+    let clone_digest = compute_clone_verification_digest(CloneDigestInput {
+        cluster_identity: spec.live_cluster_id.clone()
+        database_name: marker_db_name.clone()
+        database_oid: spec.work_db_oid
+        owner_role: spec.fork_owner_role.clone()
+        owner_id: req.destination.ownership.owner.owner_id.clone()
+        run_id: req.destination.ownership.owner.run_id.value.clone()
+        fork_id: fork_id_opt.clone()
+        resource_identity: dest_id.clone()
+        source_identity: config.source_identity.clone()
+        ownership_generation: req.fencing.generation
+        checkpoint_id: req.checkpoint_id.value.clone()
+        schema_fingerprint: schema_fingerprint.clone()
+        content_digest: content_digest.clone()
+    })
     DatabaseOwnershipMarker {
         marker_version: OWNERSHIP_MARKER_VERSION
         disposable: true
+        provisional: false
         owner_id: req.destination.ownership.owner.owner_id.clone()
         run_id: req.destination.ownership.owner.run_id.value.clone()
         fork_id: fork_id_opt
@@ -1405,7 +2389,51 @@ priv fn build_fork_marker(
         checkpoint_id: req.checkpoint_id.value.clone()
         schema_fingerprint: schema_fingerprint.clone()
         content_digest: content_digest.clone()
-        verification_digest: spec.verification_digest.clone()
+        verification_digest: clone_digest
+    }
+}
+
+/// Durably persists generation advancement inside the single coherent `pg_quiescence_state.json`
+/// bundle before committing an `OwnershipHandoff` (creating the thawed bundle if not yet present;
+/// caller holds `pg_quiescence.lock`).
+priv fn advance_persisted_quiescence_generation_durably(
+    config: AdapterConfig,
+    new_generation: u64,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    match load_persisted_quiescence_bundle(config.state_dir)? {
+        .Some(bundle) => {
+            if new_generation <= bundle.participant.persisted_generation {
+                return
+            }
+            let next_p = btm.core.PersistedParticipantRecoveryState {
+                persisted_generation: new_generation
+                ..bundle.participant.clone()
+            }
+            let next_bundle = PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: next_p
+                freeze_baseline: bundle.freeze_baseline.clone()
+            }
+            save_persisted_quiescence_bundle(config.state_dir, next_bundle)?
+        }
+        .None => {
+            let fresh_p = btm.core.PersistedParticipantRecoveryState {
+                participant_id: config.participant_id.clone()
+                participant_kind: .Database
+                target_identity: config.source_identity.clone()
+                persisted_generation: new_generation
+                frozen: false
+                next_token_seq: 1
+                active_token: .None
+                last_resumed_token: .None
+            }
+            let next_bundle = PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: fresh_p
+                freeze_baseline: .None
+            }
+            save_persisted_quiescence_bundle(config.state_dir, next_bundle)?
+        }
     }
 }
 
@@ -1424,7 +2452,11 @@ priv fn finalize_restored_fork(
     std.sys.Fs,
 } fails { btm.core.AdapterError } {
     let dest_id = req.destination.destination_identity
-    let work_drop_spec = VerifiedDropSpec {
+    let work_intent_key = IntentKey {
+        intent_id: spec.work_intent_id.clone()
+        database_name: spec.work_db_name.clone()
+    }
+    let prov_work_drop_spec = VerifiedDropSpec {
         live_database_name: spec.work_db_name.clone()
         expected_marker_database_name: spec.work_db_name.clone()
         expected_cluster_identity: spec.live_cluster_id.clone()
@@ -1433,6 +2465,7 @@ priv fn finalize_restored_fork(
         expected_checkpoint_id: req.checkpoint_id.value.clone()
         expected_ownership: req.destination.ownership.clone()
         require_admin_template_owner: false
+        allow_provisional: true
     }
 
     // Open admin-only inspection window on the locked newly-cloned fork DB.
@@ -1443,7 +2476,7 @@ priv fn finalize_restored_fork(
     if fork_snap.schema_fingerprint != spec.artifact_schema
         || fork_snap.content_digest != spec.expected_content_digest
     {
-        rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+        rollback_verified_owned_db_best_effort(config, mut admin, prov_work_drop_spec, work_intent_key)
         return btm.core.RestoreOutcome.IntegrityFailed {
             artifact_id: spec.artifact_id.clone()
             reason: "cloned fork schema or row content digest diverged from verified template digest"
@@ -1453,7 +2486,8 @@ priv fn finalize_restored_fork(
     // Explicit app-role database, schema, table, sequence, and default privilege grants.
     grant_fork_app_privileges(config, mut admin, spec.work_db_name)?
 
-    // Write verified marker on work_db_name and update OwnedDatabaseCatalog.
+    // Write finalized clone marker (`provisional: false`, full `compute_clone_verification_digest`)
+    // on work_db_name and update OwnedDatabaseCatalog.
     let work_marker = build_fork_marker(
         config,
         req,
@@ -1466,13 +2500,18 @@ priv fn finalize_restored_fork(
     exec_comment_on_database(mut admin, spec.work_db_name, work_marker.encode_json())?
     upsert_owned_catalog_record(config.state_dir, work_marker.to_catalog_record())?
 
+    let work_drop_spec = VerifiedDropSpec {
+        allow_provisional: false
+        ..prov_work_drop_spec.clone()
+    }
+
     // Write and verify optional IsolationSentinel via app_role BEFORE any handoff swap!
     let sentinel_verified = false
     if req.sentinel is .Some(s) {
         let (ok, sent_pids) = write_and_verify_fork_sentinel_with_pids(config, spec.work_db_name, s)?
         wait_for_own_backends_exit(mut admin, sent_pids.view_of())
         if !ok {
-            rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+            rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
             return btm.core.RestoreOutcome.SentinelMismatch {
                 sentinel_key: s.sentinel_key.clone()
                 reason: "isolation sentinel verification failed on fork '${spec.work_db_name}'"
@@ -1485,22 +2524,53 @@ priv fn finalize_restored_fork(
     let (ready, probe_pid) = probe_database_select_one_with_pid(config, spec.work_db_name, true)
     wait_for_own_backends_exit(mut admin, [probe_pid])
     if !ready {
-        rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+        rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
         fail btm.core.AdapterError.TransientFailure {
             operation: "verify_fork_readiness"
             reason: "application role '${config.app_role.user}' could not execute readiness probe on fork '${spec.work_db_name}'"
         }
     }
 
-    // P1.4(2): If this is an OwnershipHandoff, execute the non-destructive swap ONLY AFTER
-    // the staged replacement passed creation, digest validation, grants, sentinel, and readiness!
+    // P1.1 + P1.4(2): Non-destructive journaled OwnershipHandoff.
+    // `old_fork.retire_db_name` is NEVER dropped until ALL canonical-name validation, catalog
+    // swap, generation persistence, and `CommittedReadyToDisposeOld` journal durability succeed!
     if spec.handoff_old is .Some(old_fork) {
+        let final_marker = build_fork_marker(
+            config,
+            req,
+            spec,
+            spec.final_fork_db_name,
+            fork_snap.schema_fingerprint,
+            fork_snap.content_digest,
+        )
+        final_marker.validate()?
+
+        let journal_retiring = HandoffJournalEntry {
+            journal_version: 1
+            handoff_id: old_fork.handoff_id.clone()
+            cluster_identity: spec.live_cluster_id.clone()
+            source_identity: config.source_identity.clone()
+            final_fork_db_name: spec.final_fork_db_name.clone()
+            old_oid: old_fork.old_oid
+            old_marker: old_fork.old_marker.clone()
+            old_ownership: old_fork.previous_ownership.clone()
+            retire_db_name: old_fork.retire_db_name.clone()
+            work_db_name: spec.work_db_name.clone()
+            work_oid: spec.work_db_oid
+            work_intent_id: spec.work_intent_id.clone()
+            new_marker: final_marker.clone()
+            new_ownership: req.destination.ownership.clone()
+            new_generation: req.fencing.generation
+            phase: .RetiringOld
+        }
+        save_handoff_journal(config.state_dir, journal_retiring)?
+
+        // Phase 1: Rename old fork -> retire_db_name (refuses cleanly on 55006, zero eviction!).
         match exec_rename_database(mut admin, spec.final_fork_db_name, old_fork.retire_db_name)? {
             .Renamed => ()
             .ObjectInUse { sqlstate, message } => {
-                // Old fork has active connections -> clean up staged replacement and preserve
-                // the existing owned fork 100% intact without terminating any session!
-                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+                clear_handoff_journal(config.state_dir)?
+                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
                 return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                     destination_identity: dest_id.clone()
                     current_owner_id: old_fork.old_marker.owner_id.clone()
@@ -1508,7 +2578,8 @@ priv fn finalize_restored_fork(
                 }
             }
             .AlreadyExists { sqlstate, message } => {
-                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+                clear_handoff_journal(config.state_dir)?
+                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "handoff_retire_rename"
                     reason: "retirement database name collision '${old_fork.retire_db_name}' (SQLSTATE $sqlstate: $message)"
@@ -1516,20 +2587,29 @@ priv fn finalize_restored_fork(
             }
         }
 
-        // Promote staged replacement into the canonical fork database name.
+        // Phase 2: Journal PromotingNew and promote staged replacement -> final_fork_db_name.
+        let journal_promoting = HandoffJournalEntry {
+            phase: .PromotingNew
+            ..journal_retiring.clone()
+        }
+        save_handoff_journal(config.state_dir, journal_promoting)?
+
         let promote_res = try exec_rename_database(mut admin, spec.work_db_name, spec.final_fork_db_name)
         let promoted = promote_res is .Ok(.Renamed)
         if !promoted {
             let promote_detail = format_rename_failure_detail(promote_res)
-            // Inspect the exact rollback-rename result and positively verify live catalog OID
-            // before claiming restoration. NEVER drop old_fork.retire_db_name on failure!
             let rb_outcome = rollback_retired_fork_after_promote_failure(
                 mut admin,
                 old_fork.retire_db_name,
                 spec.final_fork_db_name,
                 old_fork.old_oid,
             )
-            rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, spec.work_db_name)
+            if rb_outcome is .RestoredVerified { .. } {
+                match (try clear_handoff_journal(config.state_dir)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "handoff_promote_rename"
                 reason: format_handoff_promote_failure(
@@ -1541,33 +2621,112 @@ priv fn finalize_restored_fork(
             }
         }
 
-        // Block new connections to the retiring database while keeping zero eviction.
-        match (try exec_set_allow_connections(mut admin, old_fork.retire_db_name, false)) {
-            .Ok(_) | .Err(_) => ()
+        // Phase 3: Journal VerifyingCanonical — execute ALL fallible marker, readiness, sentinel,
+        // catalog, and generation persistence work WHILE retire_db_name IS STILL PRESERVED INTACT!
+        let journal_verifying = HandoffJournalEntry {
+            phase: .VerifyingCanonical
+            ..journal_promoting
+        }
+        save_handoff_journal(config.state_dir, journal_verifying)?
+
+        let verify_and_commit_res: Result<(), btm.core.AdapterError> = try {
+            exec_set_allow_connections(mut admin, old_fork.retire_db_name, false)?
+            exec_comment_on_database(mut admin, spec.final_fork_db_name, final_marker.encode_json())?
+
+            // Verify canonical-name readiness via separate app_role connection!
+            let canon_ready = match spec.probe_mode {
+                .LiveAppRole => {
+                    let (ok, cp_pid) = probe_database_select_one_with_pid(config, spec.final_fork_db_name, true)
+                    wait_for_own_backends_exit(mut admin, [cp_pid])
+                    ok
+                }
+                .SimulateProbeFailure => false
+            }
+            if !canon_ready {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "verify_promoted_fork_readiness"
+                    reason: "application role '${config.app_role.user}' failed readiness probe on promoted fork '${spec.final_fork_db_name}'"
+                }
+            }
+
+            // Re-verify IsolationSentinel on the canonical promoted fork name if present.
+            if req.sentinel is .Some(s) {
+                let (fk_ok, src_ok, reason, sent_pid) = query_sentinel_isolation_with_pid(
+                    config,
+                    spec.final_fork_db_name,
+                    s,
+                )?
+                wait_for_own_backends_exit(mut admin, [sent_pid])
+                if !fk_ok || !src_ok {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "verify_promoted_fork_sentinel"
+                        reason: "promoted fork '${spec.final_fork_db_name}' failed canonical sentinel check: $reason"
+                    }
+                }
+            }
+
+            // Atomically update OwnedDatabaseCatalog preserving retired record for OID-verified disposal.
+            let retired_cat_record = OwnedDatabaseRecord {
+                database_name: old_fork.retire_db_name.clone()
+                ..old_fork.old_marker.to_catalog_record()
+            }
+            swap_owned_catalog_handoff_preserving_retired(
+                config.state_dir,
+                OwnedCatalogKey {
+                    cluster_identity: spec.live_cluster_id.clone()
+                    database_name: spec.work_db_name.clone()
+                },
+                final_marker.to_catalog_record(),
+                retired_cat_record,
+            )?
+
+            // Persist generation advancement durably before committing handoff.
+            advance_persisted_quiescence_generation_durably(
+                config,
+                req.fencing.generation,
+            )?
+
+            // Commit point: durably record CommittedReadyToDisposeOld BEFORE dropping retire_db_name!
+            let journal_committed = HandoffJournalEntry {
+                phase: .CommittedReadyToDisposeOld
+                ..journal_verifying.clone()
+            }
+            save_handoff_journal(config.state_dir, journal_committed)?
+            .Ok(())
+        } catch {
+            err => .Err(err)
         }
 
-        // Write final COMMENT ON DATABASE binding canonical final_fork_db_name + work_db_oid.
-        let final_marker = build_fork_marker(
-            config,
-            req,
-            spec,
-            spec.final_fork_db_name,
-            fork_snap.schema_fingerprint,
-            fork_snap.content_digest,
-        )
-        final_marker.validate()?
-        exec_comment_on_database(mut admin, spec.final_fork_db_name, final_marker.encode_json())?
-        swap_owned_catalog_handoff(
-            config.state_dir,
-            OwnedCatalogKey {
-                cluster_identity: spec.live_cluster_id.clone()
-                database_name: spec.work_db_name.clone()
-            },
-            final_marker.to_catalog_record(),
-        )?
-        remove_pending_create_intent(config.state_dir, spec.work_db_name)?
+        if verify_and_commit_res is .Err(verify_err) {
+            let rb = rollback_verifying_canonical_handoff(
+                config,
+                mut admin,
+                journal_verifying,
+                work_marker,
+            )
+            match rb {
+                .RestoredVerified { canonical_db_name, verified_oid } => {
+                    match (try clear_handoff_journal(config.state_dir)) {
+                        .Ok(_) | .Err(_) => ()
+                    }
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "handoff_canonical_verification"
+                        reason: "canonical verification failed ($verify_err); restored previous owned fork '$canonical_db_name' (verified oid=$verified_oid)"
+                    }
+                }
+                .RestoredUnverified { preserved_retire_db_name, detail, .. }
+                | .RollbackFailed { preserved_retire_db_name, detail, .. } => {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "handoff_canonical_verification"
+                        reason: "canonical verification failed ($verify_err); rollback ALSO failed ($detail); previous owned fork preserved intact at '$preserved_retire_db_name' with retained handoff journal"
+                    }
+                }
+            }
+        }
 
-        // Dispose retired old fork via verified OID + previous ownership gate (plain DROP DATABASE).
+        // Phase 4 (Post-Commit): handoff is durably committed! Clear staged intent and dispose
+        // retired old fork via the full verified private-retire + post-rename OID drop gate.
+        remove_pending_create_intent_exact(config.state_dir, work_intent_key)?
         let retire_drop_spec = VerifiedDropSpec {
             live_database_name: old_fork.retire_db_name.clone()
             expected_marker_database_name: spec.final_fork_db_name.clone()
@@ -1577,26 +2736,27 @@ priv fn finalize_restored_fork(
             expected_checkpoint_id: old_fork.old_marker.checkpoint_id.clone()
             expected_ownership: old_fork.previous_ownership.clone()
             require_admin_template_owner: false
+            allow_provisional: false
         }
-        match exec_drop_verified_owned_database(config, mut admin, retire_drop_spec)? {
-            .Dropped | .DoesNotExist => ()
-            .ObjectInUse { sqlstate, message } => {
-                fail btm.core.AdapterError.TransientFailure {
-                    operation: "drop_retired_fork"
-                    reason: "retired fork '${old_fork.retire_db_name}' reported in use (SQLSTATE $sqlstate: $message)"
-                }
+        match exec_verified_private_retire_and_drop(config, mut admin, retire_drop_spec)? {
+            .Dropped | .DoesNotExist => {
+                remove_owned_catalog_record(
+                    config.state_dir,
+                    OwnedCatalogKey {
+                        cluster_identity: spec.live_cluster_id.clone()
+                        database_name: old_fork.retire_db_name.clone()
+                    },
+                )?
+                clear_handoff_journal(config.state_dir)?
             }
-        }
-
-        // Confirm app_role connects cleanly under the canonical fork database name.
-        if !probe_database_select_one(config, spec.final_fork_db_name, true) {
-            fail btm.core.AdapterError.TransientFailure {
-                operation: "verify_promoted_fork_readiness"
-                reason: "application role '${config.app_role.user}' failed readiness probe on promoted fork '${spec.final_fork_db_name}'"
+            .ObjectInUse { .. } | .OwnershipLost { .. } => {
+                // Keep CommittedReadyToDisposeOld journal on disk for startup reconciliation;
+                // the committed new fork is already live and verified.
+                ()
             }
         }
     } else {
-        remove_pending_create_intent(config.state_dir, spec.work_db_name)?
+        remove_pending_create_intent_exact(config.state_dir, work_intent_key)?
     }
 
     btm.core.RestoreOutcome.Restored {
@@ -1615,8 +2775,11 @@ priv struct RestorePlanSpec {
     locator_expectation: TemplateLocatorExpectation
     wanted_schema_fingerprint: str
     intent_seq: u64
+    probe_mode: HandoffCanonicalProbeMode
 }
 
+/// Runs a restore or journaled handoff against a live maintenance connection while the caller
+/// holds `pg_mutation.lock` (and `pg_quiescence.lock` for handoffs) + PG advisory lock.
 priv fn restore_with_admin(
     config: AdapterConfig,
     mut admin: pg.Conn,
@@ -1635,13 +2798,19 @@ priv fn restore_with_admin(
     let dest_id = req.destination.destination_identity
     let tpl_db_name = plan.locator_expectation.database_name
     let art_schema = plan.locator_expectation.expected_schema_fingerprint
-    let verification_digest = plan.locator_expectation.verification_digest
     let fork_db_name = derive_managed_db_name(.PostgresClone, config.source_database, dest_id)
     let fork_owner_role = config.effective_template_owner_role()
     let live_cluster_id = query_cluster_identity(mut admin)?
 
-    // 1. Verify ALL 7 template locator fields, admin-only owner, live OID, checkpoint_id,
-    //    and OwnedDatabaseCatalog against LIVE PostgreSQL state!
+    // Refuse new handoff if a prior unfinished handoff journal exists on disk!
+    if req.ownership_handoff.is_some() && load_handoff_journal(config.state_dir)?.is_some() {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "unfinished handoff journal exists in '${config.state_dir}'; run reconcile_on_startup before starting a new handoff"
+        }
+    }
+
+    // 1. Verify ALL 7 template locator fields, non-provisional state, admin-only owner,
+    //    live OID, checkpoint_id, and OwnedDatabaseCatalog against LIVE PostgreSQL state!
     let tpl_chk = verify_live_template_locator(config, mut admin, plan.locator_expectation)?
     if !tpl_chk.valid {
         return btm.core.RestoreOutcome.IntegrityFailed {
@@ -1660,7 +2829,7 @@ priv fn restore_with_admin(
     }
 
     // 3. Check live destination occupancy & verified non-destructive OwnershipHandoff.
-    //    P1.4(2): NEVER drop the previous owned fork before the replacement is staged & verified!
+    //    P0.2: Require durable OwnedDatabaseCatalog record AND recomputed clone digest!
     let handoff_old: Option<HandoffOldFork> = .None
     if query_database_info(mut admin, fork_db_name)? is .Some(existing) {
         let live_marker_opt: Option<DatabaseOwnershipMarker> = if existing.comment is .Some(raw) {
@@ -1691,16 +2860,39 @@ priv fn restore_with_admin(
                 database_name: fork_db_name.clone()
             },
         )?
-        let catalog_ok = if cat_opt is .Some(cat) {
-            cat.database_oid == existing.oid
-                && cat.owner_role == existing.owner_role
-                && cat.generation == live_marker.generation
-                && cat.checkpoint_id == live_marker.checkpoint_id
-                && cat.owner_id == live_marker.owner_id
-        } else {
-            true
+        // P0.2: Missing durable catalog record FAILS CLOSED!
+        let .Some(cat) = cat_opt else {
+            if req.ownership_handoff.is_some() {
+                return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                    destination_identity: dest_id.clone()
+                    reason: "durable OwnedDatabaseCatalog record missing for existing fork '$fork_db_name' (oid=${existing.oid}); refusing destructive handoff"
+                }
+            }
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: live_marker.owner_id.clone()
+                reason: "destination database '$fork_db_name' lacks durable OwnedDatabaseCatalog proof"
+            }
         }
-        let ownership_intact = live_marker.database_oid == existing.oid
+        let catalog_ok = !cat.provisional
+            && cat.database_oid == existing.oid
+            && cat.owner_role == existing.owner_role
+            && cat.generation == live_marker.generation
+            && cat.checkpoint_id == live_marker.checkpoint_id
+            && cat.owner_id == live_marker.owner_id
+            && cat.resource_kind == live_marker.resource_kind
+            && cat.resource_identity == live_marker.resource_identity
+            && cat.verification_digest == live_marker.verification_digest
+        let digest_ok = verify_marker_digest_for_db(
+            config,
+            live_cluster_id,
+            existing,
+            live_marker,
+            fork_db_name,
+            false,
+        )
+        let ownership_intact = !live_marker.provisional
+            && live_marker.database_oid == existing.oid
             && live_marker.cluster_identity == live_cluster_id
             && live_marker.database_name == fork_db_name
             && live_marker.owner_role == existing.owner_role
@@ -1708,11 +2900,12 @@ priv fn restore_with_admin(
             && (live_marker.resource_kind is .PostgresClone)
             && live_marker.resource_identity == dest_id
             && catalog_ok
+            && digest_ok
         if !ownership_intact {
             if req.ownership_handoff.is_some() {
                 return btm.core.RestoreOutcome.RefusedOwnershipLost {
                     destination_identity: dest_id.clone()
-                    reason: "live fork database ownership, OID, or owner_role drifted; refusing handoff"
+                    reason: "live fork database ownership, OID, catalog record, or clone digest drifted; refusing handoff"
                 }
             }
             return btm.core.RestoreOutcome.RefusedDestinationOccupied {
@@ -1735,11 +2928,13 @@ priv fn restore_with_admin(
             }
         }
         let tag = random_short_hex()?
+        let ho_nonce = random_intent_nonce()?
         handoff_old = .Some(HandoffOldFork {
             old_oid: existing.oid
             old_marker: live_marker
             previous_ownership: handoff.previous_ownership.clone()
             retire_db_name: derive_handoff_temp_db_name("btm_ret", config.source_database, plan.intent_seq, tag)
+            handoff_id: "pg_ho_${plan.intent_seq}_${ho_nonce}"
         })
     }
 
@@ -1752,9 +2947,15 @@ priv fn restore_with_admin(
         fork_db_name.clone()
     }
 
-    // 4. Record durable pre-create intent BEFORE CREATE DATABASE <work_db> TEMPLATE <tpl>.
+    // 4. Record restart-unique pre-create intent BEFORE CREATE DATABASE <work_db> TEMPLATE <tpl>.
+    let nonce = random_intent_nonce()?
+    let work_intent_id = "pg_intent_fk_${plan.intent_seq}_${nonce}"
+    let work_intent_key = IntentKey {
+        intent_id: work_intent_id.clone()
+        database_name: work_db_name.clone()
+    }
     let pending_intent = PendingCreateIntent {
-        intent_id: "pg_intent_fk_${plan.intent_seq}"
+        intent_id: work_intent_id.clone()
         kind: .PostgresClone
         cluster_identity: live_cluster_id.clone()
         source_identity: config.source_identity.clone()
@@ -1772,7 +2973,7 @@ priv fn restore_with_admin(
     match exec_create_database_from_template(mut admin, work_db_name, tpl_db_name, fork_owner_role)? {
         .Created => ()
         .AlreadyExists { .. } => {
-            remove_pending_create_intent(config.state_dir, work_db_name)?
+            remove_pending_create_intent_exact(config.state_dir, work_intent_key)?
             return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                 destination_identity: dest_id.clone()
                 current_owner_id: "unknown"
@@ -1780,7 +2981,7 @@ priv fn restore_with_admin(
             }
         }
         .ObjectInUse { sqlstate, message } => {
-            remove_pending_create_intent(config.state_dir, work_db_name)?
+            remove_pending_create_intent_exact(config.state_dir, work_intent_key)?
             fail btm.core.AdapterError.TransientFailure {
                 operation: "clone_from_template"
                 reason: "immutable template '$tpl_db_name' reported in use (SQLSTATE $sqlstate: $message)"
@@ -1789,7 +2990,7 @@ priv fn restore_with_admin(
     }
 
     // Phase A (Pre-marking): revoke PUBLIC/app_role, capture live OID, write provisional marker
-    // while ALLOW_CONNECTIONS is still false. Never drop an unmarked DB on failure!
+    // (`provisional: true`) + catalog entry while ALLOW_CONNECTIONS is still false.
     let work_oid_res: Result<u64, btm.core.AdapterError> = try {
         exec_revoke_database_connect(mut admin, work_db_name, config.app_role.user)?
         let .Some(init_info) = query_database_info(mut admin, work_db_name)? else {
@@ -1831,7 +3032,7 @@ priv fn restore_with_admin(
     let work_oid = match work_oid_res {
         .Ok(oid) => oid
         .Err(err) => {
-            match (try mark_pending_create_intent_manual(config.state_dir, work_db_name)) {
+            match (try mark_pending_create_intent_manual_exact(config.state_dir, work_intent_key)) {
                 .Ok(_) | .Err(_) => ()
             }
             fail err
@@ -1848,12 +3049,13 @@ priv fn restore_with_admin(
             final_fork_db_name: fork_db_name
             work_db_name: work_db_name.clone()
             work_db_oid: work_oid
+            work_intent_id: work_intent_id.clone()
             fork_owner_role: fork_owner_role.clone()
             artifact_id: art.artifact_id.clone()
             artifact_schema: art_schema.clone()
             expected_content_digest: tpl_chk.content_digest
-            verification_digest: verification_digest.clone()
             handoff_old
+            probe_mode: plan.probe_mode
         },
     )
     match finalize_res {
@@ -1868,9 +3070,131 @@ priv fn restore_with_admin(
                 expected_checkpoint_id: req.checkpoint_id.value.clone()
                 expected_ownership: req.destination.ownership.clone()
                 require_admin_template_owner: false
+                allow_provisional: true
             }
-            rollback_verified_owned_db_best_effort(config, mut admin, drop_spec, work_db_name)
+            rollback_verified_owned_db_best_effort(config, mut admin, drop_spec, work_intent_key)
             fail err
+        }
+    }
+}
+
+priv fn release_opt_state_lock(move lock_opt: Option<StateLock>) needs { std.sys.Fs } {
+    match move lock_opt {
+        .Some(l) => StateLock.release(move l)
+        .None => ()
+    }
+}
+
+/// Testable entry point executing a full restore/handoff with a specified
+/// `HandoffCanonicalProbeMode` (e.g. `SimulateProbeFailure`) so canonical-name readiness
+/// rollback and previous-fork preservation can be tested deterministically on live PG 16.
+pub fn execute_restore_with_probe_mode(
+    config: AdapterConfig,
+    req: btm.core.RestoreRequest,
+    current_generation: u64,
+    intent_seq: u64,
+    probe_mode: HandoffCanonicalProbeMode,
+) -> btm.core.RestoreOutcome needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    config.validate()?
+    if btm.core.check_adapter_restore_preconditions(
+        config.source_identity,
+        req.expected_source_identity,
+        req.destination,
+        req.fencing,
+        current_generation,
+        [.PostgresClone],
+        req.ownership_handoff,
+    )? is .Some(refusal) {
+        return refusal
+    }
+    let art = req.materialized.artifact
+    btm.core.validate_artifact_for_adapter(art, [.PostgresTemplate])?
+    let .Some(art_schema) = art.schema_fingerprint else {
+        return btm.core.RestoreOutcome.MissingSchemaEvidence {
+            artifact_id: art.artifact_id.clone()
+            reason: "artifact missing required schema_fingerprint"
+        }
+    }
+    let .Some(want_schema) = req.expected_schema_fingerprint else {
+        return btm.core.RestoreOutcome.MissingSchemaEvidence {
+            artifact_id: art.artifact_id.clone()
+            reason: "expected_schema_fingerprint must be supplied so schema drift cannot be bypassed"
+        }
+    }
+    let .PostgresImmutableTemplate {
+        cluster_identity,
+        database_name: tpl_db_name,
+        owner_role: tpl_owner_role,
+        ownership_generation: tpl_owner_gen,
+        allow_connections_disabled,
+        is_template_flag_false,
+        verification_digest,
+    } = req.materialized.source else {
+        return btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art.artifact_id.clone()
+            reason: "PostgreSQL restore requires PublishedArtifactSource.PostgresImmutableTemplate"
+        }
+    }
+    req.materialized.validate()?
+
+    let q_lock_opt: Option<StateLock> = if req.ownership_handoff.is_some() {
+        .Some(StateLock.acquire_quiescence(config.state_dir)?)
+    } else {
+        .None
+    }
+    defer release_opt_state_lock(move q_lock_opt)
+    let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+    defer StateLock.release(move mut_lock)
+    let admin = connect_admin_maintenance(config)?
+    defer admin.close()
+    let cid = query_cluster_identity(mut admin)?
+    acquire_pg_advisory_lock(mut admin, cid, config.source_database)?
+    let out_res = try restore_with_admin(
+        config,
+        mut admin,
+        req,
+        RestorePlanSpec {
+            locator_expectation: TemplateLocatorExpectation {
+                cluster_identity: cluster_identity.clone()
+                database_name: tpl_db_name.clone()
+                owner_role: tpl_owner_role.clone()
+                ownership_generation: tpl_owner_gen
+                allow_connections_disabled
+                is_template_flag_false
+                verification_digest: verification_digest.clone()
+                expected_artifact_digest: art.digest.clone()
+                expected_schema_fingerprint: art_schema.clone()
+                expected_checkpoint_id: .Some(req.checkpoint_id.value.clone())
+            }
+            wanted_schema_fingerprint: want_schema.clone()
+            intent_seq
+            probe_mode
+        },
+    )
+    release_pg_advisory_lock_best_effort(mut admin, cid, config.source_database)
+    out_res?
+}
+
+priv fn mk_ownership_lost_cleanup(
+    req: btm.core.CleanupRequest,
+    reason: str,
+) -> btm.core.CleanupOutcome {
+    btm.core.CleanupOutcome.OwnershipLost {
+        record: btm.core.UnresolvedCleanupRecord {
+            resource_kind: req.ownership.resource_kind
+            resource_identity: req.ownership.resource_identity.clone()
+            owner: req.ownership.owner.clone()
+            generation: req.ownership.generation
+            reason: reason.clone()
+            cause: .OwnershipLost { requires_operator_reclaim: true }
         }
     }
 }
@@ -1880,7 +3204,12 @@ priv fn cleanup_with_admin(
     mut admin: pg.Conn,
     req: btm.core.CleanupRequest,
     prev_cleaned: Option<btm.core.OwnershipMarker>,
-) -> btm.core.CleanupOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { btm.core.AdapterError } {
+) -> btm.core.CleanupOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
     let rid = req.ownership.resource_identity
     let live_cluster_id = query_cluster_identity(mut admin)?
     let derived_name = derive_managed_db_name(req.ownership.resource_kind, config.source_database, rid)
@@ -1916,21 +3245,7 @@ priv fn cleanup_with_admin(
         }
     }
 
-    let .Some(raw_comment) = live_info.comment else {
-        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
-            resource_identity: rid.clone()
-            reason: "database '${live_info.database_name}' (oid=${live_info.oid}) has no canonical BTM ownership COMMENT ON DATABASE; refusing to drop foreign or unowned database"
-        }
-    }
-    let decoded_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
-    let .Ok(live_marker) = decoded_res else {
-        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
-            resource_identity: rid.clone()
-            reason: "database '${live_info.database_name}' carries a non-BTM or corrupt COMMENT ON DATABASE; refusing to drop"
-        }
-    }
-
-    // Cross-check durable OID-bound OwnedDatabaseCatalog record when present.
+    // Look up durable OID-bound OwnedDatabaseCatalog record (mandatory under P0.2!).
     let cat_opt = lookup_owned_catalog_record(
         config.state_dir,
         OwnedCatalogKey {
@@ -1938,65 +3253,100 @@ priv fn cleanup_with_admin(
             database_name: live_info.database_name.clone()
         },
     )?
-    let catalog_ok = if cat_opt is .Some(cat) {
-        cat.database_oid == live_info.oid
-            && cat.owner_role == live_info.owner_role
-            && cat.generation == live_marker.generation
-            && cat.checkpoint_id == live_marker.checkpoint_id
-            && cat.owner_id == live_marker.owner_id
-            && cat.resource_kind == live_marker.resource_kind
-            && cat.resource_identity == live_marker.resource_identity
-            && cat.verification_digest == live_marker.verification_digest
-    } else {
-        true
+
+    let .Some(raw_comment) = live_info.comment else {
+        if cat_opt is .Some(_) {
+            return mk_ownership_lost_cleanup(
+                req,
+                "owned database '${live_info.database_name}' (oid=${live_info.oid}) lost its canonical COMMENT ON DATABASE or was replaced by an unmarked foreign database; preserved intact for operator inspection",
+            )
+        }
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "database '${live_info.database_name}' (oid=${live_info.oid}) has no canonical BTM ownership COMMENT ON DATABASE; refusing to drop foreign or unowned database"
+        }
+    }
+    let decoded_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+    let .Ok(live_marker) = decoded_res else {
+        if cat_opt is .Some(_) {
+            return mk_ownership_lost_cleanup(
+                req,
+                "owned database '${live_info.database_name}' carries a corrupt or non-BTM COMMENT ON DATABASE; preserved intact",
+            )
+        }
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "database '${live_info.database_name}' carries a non-BTM or corrupt COMMENT ON DATABASE; refusing to drop"
+        }
     }
 
-    // For immutable templates, verify admin-only owner, hardening flags, and recomputed
-    // verification_digest (binding OID + checkpoint_id) so tampered markers are always refused!
-    let template_ok = if req.ownership.resource_kind is .PostgresTemplate {
-        let recomputed = compute_template_verification_digest(TemplateDigestInput {
-            cluster_identity: live_cluster_id.clone()
-            database_name: live_info.database_name.clone()
-            database_oid: live_info.oid
-            owner_role: live_info.owner_role.clone()
-            ownership_generation: live_marker.generation
-            checkpoint_id: live_marker.checkpoint_id.clone()
-            allow_connections_disabled: !live_info.allow_connections
-            is_template_flag_false: !live_info.is_template
-            schema_fingerprint: live_marker.schema_fingerprint.clone()
-            content_digest: live_marker.content_digest.clone()
-        })
-        !live_info.is_template
-            && live_info.owner_role == config.admin_role.user
-            && live_info.owner_role != config.app_role.user
-            && recomputed == live_marker.verification_digest
-    } else {
-        true
+    // P0.2: Missing durable OwnedDatabaseCatalog record FAILS CLOSED with OwnershipLost!
+    let .Some(cat) = cat_opt else {
+        return mk_ownership_lost_cleanup(
+            req,
+            "durable OwnedDatabaseCatalog record missing for '${live_info.database_name}' (oid=${live_info.oid}); refusing destructive cleanup without durable catalog proof",
+        )
     }
 
-    // Verify EVERY live ownership, OID, catalog, and marker field BEFORE DROP DATABASE.
-    let live_matches = live_marker.database_oid == live_info.oid
+    let catalog_matches = !cat.provisional
+        && !live_marker.provisional
+        && cat.database_oid == live_info.oid
+        && cat.owner_role == live_info.owner_role
+        && cat.generation == live_marker.generation
+        && cat.checkpoint_id == live_marker.checkpoint_id
+        && cat.owner_id == live_marker.owner_id
+        && cat.resource_kind == live_marker.resource_kind
+        && cat.resource_identity == live_marker.resource_identity
+        && cat.verification_digest == live_marker.verification_digest
+
+    // Recompute and verify full canonical verification_digest for BOTH templates AND clones!
+    let digest_ok = verify_marker_digest_for_db(
+        config,
+        live_cluster_id,
+        live_info,
+        live_marker,
+        live_info.database_name,
+        false,
+    )
+    let live_intact = live_marker.database_oid == live_info.oid
         && live_marker.cluster_identity == live_cluster_id
         && live_marker.database_name == live_info.database_name
         && live_marker.owner_role == live_info.owner_role
         && live_marker.source_identity == config.source_identity
-        && live_marker.to_ownership_marker().matches(req.ownership)
-        && catalog_ok
-        && template_ok
+        && catalog_matches
+        && digest_ok
 
-    if !live_matches {
+    if !live_intact {
+        return mk_ownership_lost_cleanup(
+            req,
+            "live PostgreSQL ownership, OID (${live_info.oid}), catalog record, checkpoint_id, owner_role ('${live_info.owner_role}'), or verification_digest drifted; preserving database '${live_info.database_name}' intact",
+        )
+    }
+
+    if !live_marker.to_ownership_marker().matches(req.ownership) {
         return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
             resource_identity: rid.clone()
-            reason: "live PostgreSQL ownership, OID (${live_info.oid}), checkpoint_id, owner_role ('${live_info.owner_role}'), or generation (${live_marker.generation}) drifted from proven ownership; preserving database '${live_info.database_name}'"
+            reason: "presented OwnershipMarker does not match verified live ownership of '${live_info.database_name}'"
         }
     }
 
-    // Plain DROP DATABASE (NEVER WITH (FORCE) — never evict active connections!).
+    // P0.1: Execute full private-retire + post-rename OID verification + plain DROP DATABASE gate!
+    let drop_spec = VerifiedDropSpec {
+        live_database_name: live_info.database_name.clone()
+        expected_marker_database_name: live_info.database_name.clone()
+        expected_cluster_identity: live_cluster_id.clone()
+        expected_oid: live_info.oid
+        expected_owner_role: live_info.owner_role.clone()
+        expected_checkpoint_id: live_marker.checkpoint_id.clone()
+        expected_ownership: req.ownership.clone()
+        require_admin_template_owner: req.ownership.resource_kind is .PostgresTemplate
+        allow_provisional: false
+    }
     let cat_key = OwnedCatalogKey {
         cluster_identity: live_cluster_id
         database_name: live_info.database_name.clone()
     }
-    match exec_drop_database(mut admin, live_info.database_name)? {
+    match exec_verified_private_retire_and_drop(config, mut admin, drop_spec)? {
         .Dropped => {
             remove_owned_catalog_record(config.state_dir, cat_key)?
             btm.core.CleanupOutcome.Cleaned {
@@ -2022,6 +3372,7 @@ priv fn cleanup_with_admin(
                 }
             }
         }
+        .OwnershipLost { reason } => mk_ownership_lost_cleanup(req, reason)
     }
 }
 
@@ -2030,6 +3381,8 @@ priv fn cleanup_with_admin(
 /// Maintains a dedicated administrative/maintenance connection strictly to
 /// `config.maintenance_database` (NEVER connected to `config.source_database`), separate from
 /// `config.app_role` connections used for application state, fork grants, and sentinel checks.
+/// All mutating operations are serialized cross-process via BOTH host-side `pg_mutation.lock`
+/// AND cluster-scoped `pg_advisory_lock`.
 pub layer DbAdapter.Postgres(
     move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
 ): btm.core.DbAdapter needs {
@@ -2116,7 +3469,7 @@ pub layer DbAdapter.Postgres(
 
     fn capture(req: btm.core.CaptureRequest) -> btm.core.CaptureOutcome fails { btm.core.AdapterError } {
         req.validate()?
-        let (config, art_seq, intent_seq, mem_frozen, mem_active_tok) = std.sync.Shared.with_mutex(state) { mut st =>
+        let (config, art_seq, intent_seq) = std.sync.Shared.with_mutex(state) { mut st =>
             btm.core.validate_adapter_capture_binding(
                 st.config.source_identity,
                 req.source_identity,
@@ -2129,16 +3482,39 @@ pub layer DbAdapter.Postgres(
             st.next_art_seq = a_seq + 1
             let i_seq = st.next_intent_seq
             st.next_intent_seq = i_seq + 1
-            (st.config.clone(), a_seq, i_seq, st.frozen, st.active_token.clone())
+            (st.config.clone(), a_seq, i_seq)
         }
+        let q_lock_opt: Option<StateLock> = if req.require_quiesced {
+            .Some(StateLock.acquire_quiescence(config.state_dir)?)
+        } else {
+            .None
+        }
+        defer release_opt_state_lock(move q_lock_opt)
+        let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+        defer StateLock.release(move mut_lock)
+
         let freeze_baseline: Option<FreezeSourceBaseline> = if req.require_quiesced {
+            sync_quiescence_from_disk_locked(state, config.state_dir)?
+            let (mem_frozen, mem_active_tok) = std.sync.Shared.with_mutex(state) { st =>
+                (st.frozen, st.active_token.clone())
+            }
             .Some(verify_active_freeze_baseline(config, req, mem_frozen, mem_active_tok)?)
         } else {
             .None
         }
         let dest_id = req.staging_destination.destination_identity
         let admin = checkout_admin_conn(admin_slot, config)?
-        let res = try capture_with_admin(config, mut admin, req, art_seq, intent_seq, freeze_baseline)
+        let res: Result<btm.core.CaptureOutcome, btm.core.AdapterError> = match (try query_cluster_identity(mut admin)) {
+            .Ok(cid) => match (try acquire_pg_advisory_lock(mut admin, cid, config.source_database)) {
+                .Ok(_) => {
+                    let r = try capture_with_admin(config, mut admin, req, art_seq, intent_seq, freeze_baseline)
+                    release_pg_advisory_lock_best_effort(mut admin, cid, config.source_database)
+                    r
+                }
+                .Err(err) => .Err(err)
+            }
+            .Err(err) => .Err(err)
+        }
         checkin_admin_conn(admin_slot, move admin)
         match res {
             .Ok(outcome) => {
@@ -2277,8 +3653,7 @@ pub layer DbAdapter.Postgres(
                 reason: "materialized PostgresImmutableTemplate diverges from artifact.locator or artifact.digest"
             }
         }
-        // P1.4(1): Enforce full MaterializedArtifact validation (non-empty lease_id,
-        // store_generation >= 1, cp_ checkpoint prefix, and source/artifact binding).
+        // P1.4(1): Enforce full MaterializedArtifact validation.
         req.materialized.validate()?
 
         // Validate optional sentinel identities up front before touching any DB.
@@ -2293,53 +3668,61 @@ pub layer DbAdapter.Postgres(
             }
         }
 
-        let admin = checkout_admin_conn(admin_slot, config)?
-        let res = try restore_with_admin(
-            config,
-            mut admin,
-            req,
-            RestorePlanSpec {
-                locator_expectation: TemplateLocatorExpectation {
-                    cluster_identity: cluster_identity.clone()
-                    database_name: tpl_db_name.clone()
-                    owner_role: tpl_owner_role.clone()
-                    ownership_generation: tpl_owner_gen
-                    allow_connections_disabled
-                    is_template_flag_false
-                    verification_digest: verification_digest.clone()
-                    expected_artifact_digest: art.digest.clone()
-                    expected_schema_fingerprint: art_schema.clone()
-                    expected_checkpoint_id: .Some(req.checkpoint_id.value.clone())
-                }
-                wanted_schema_fingerprint: want_schema.clone()
-                intent_seq
-            },
-        )
-        checkin_admin_conn(admin_slot, move admin)
-        match res {
-            .Ok(outcome) => {
-                if outcome is .Restored { .. } {
-                    let updated_q: Option<btm.core.PersistedParticipantRecoveryState> =
-                        std.sync.Shared.with_mutex(state) { mut st =>
-                            let _ = st.cleaned_history.remove(dest_id)
-                            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
-                                st.current_generation = req.fencing.generation
-                                .Some(st.to_persisted_quiescence())
-                            } else {
-                                .None
-                            }
-                        }
-                    if updated_q is .Some(q_state) {
-                        let q_path = quiescence_state_path(config.state_dir)
-                        if (try std.sys.Fs.exists(q_path)) is .Ok(true) {
-                            save_persisted_quiescence_state(config.state_dir, q_state)?
-                        }
-                    }
-                }
-                outcome
-            }
-            .Err(err) => fail err
+        // Strict lock order: pg_quiescence.lock (if handoff) -> pg_mutation.lock -> PG advisory lock.
+        let q_lock_opt: Option<StateLock> = if req.ownership_handoff.is_some() {
+            .Some(StateLock.acquire_quiescence(config.state_dir)?)
+        } else {
+            .None
         }
+        defer release_opt_state_lock(move q_lock_opt)
+        let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+        defer StateLock.release(move mut_lock)
+
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res: Result<btm.core.RestoreOutcome, btm.core.AdapterError> =
+            match (try query_cluster_identity(mut admin)) {
+                .Ok(cid) => match (try acquire_pg_advisory_lock(mut admin, cid, config.source_database)) {
+                    .Ok(_) => {
+                        let r = try restore_with_admin(
+                            config,
+                            mut admin,
+                            req,
+                            RestorePlanSpec {
+                                locator_expectation: TemplateLocatorExpectation {
+                                    cluster_identity: cluster_identity.clone()
+                                    database_name: tpl_db_name.clone()
+                                    owner_role: tpl_owner_role.clone()
+                                    ownership_generation: tpl_owner_gen
+                                    allow_connections_disabled
+                                    is_template_flag_false
+                                    verification_digest: verification_digest.clone()
+                                    expected_artifact_digest: art.digest.clone()
+                                    expected_schema_fingerprint: art_schema.clone()
+                                    expected_checkpoint_id: .Some(req.checkpoint_id.value.clone())
+                                }
+                                wanted_schema_fingerprint: want_schema.clone()
+                                intent_seq
+                                probe_mode: .LiveAppRole
+                            },
+                        )
+                        release_pg_advisory_lock_best_effort(mut admin, cid, config.source_database)
+                        r
+                    }
+                    .Err(err) => .Err(err)
+                }
+                .Err(err) => .Err(err)
+            }
+        checkin_admin_conn(admin_slot, move admin)
+
+        if res is .Ok(.Restored { .. }) {
+            std.sync.Shared.with_mutex(state) { mut st =>
+                let _ = st.cleaned_history.remove(dest_id)
+                if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                    st.current_generation = req.fencing.generation
+                }
+            }
+        }
+        res?
     }
 
     fn verify_isolation_sentinel(
@@ -2473,9 +3856,23 @@ pub layer DbAdapter.Postgres(
                 reason: "PostgreSQL adapter cleanup requires PostgresTemplate or PostgresClone"
             }
         }
+        let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+        defer StateLock.release(move mut_lock)
+
         let rid = req.ownership.resource_identity
         let admin = checkout_admin_conn(admin_slot, config)?
-        let res = try cleanup_with_admin(config, mut admin, req, prev_cleaned)
+        let res: Result<btm.core.CleanupOutcome, btm.core.AdapterError> =
+            match (try query_cluster_identity(mut admin)) {
+                .Ok(cid) => match (try acquire_pg_advisory_lock(mut admin, cid, config.source_database)) {
+                    .Ok(_) => {
+                        let r = try cleanup_with_admin(config, mut admin, req, prev_cleaned)
+                        release_pg_advisory_lock_best_effort(mut admin, cid, config.source_database)
+                        r
+                    }
+                    .Err(err) => .Err(err)
+                }
+                .Err(err) => .Err(err)
+            }
         checkin_admin_conn(admin_slot, move admin)
         match res {
             .Ok(outcome) => {
@@ -2496,6 +3893,12 @@ priv struct FreezeBaselineCapture {
     source_oid: u64
     schema_fingerprint: str
     content_digest: str
+    db_tup_inserted: u64
+    db_tup_updated: u64
+    db_tup_deleted: u64
+    rel_stats_digest: str
+    sequence_count: u64
+    large_object_count: u64
     wal_lsn: Option<str>
 }
 
@@ -2545,7 +3948,8 @@ priv fn capture_freeze_source_baseline(
     }
     let wal_lsn = query_current_wal_lsn(mut admin)
 
-    // Synchronous deterministic read-only snapshot of user schemas and PK-ordered table rows.
+    // Synchronous deterministic read-only snapshot of user schemas, partitions, sequences,
+    // PK-ordered rows, zero-column counts, per-relation stats, and large objects.
     let (snap, inspect_pid) = match (try inspect_database_snapshot_with_pid(config, config.source_database, false)) {
         .Ok(pair) => pair
         .Err(err) => return FreezeProbeResult.Unavailable {
@@ -2583,18 +3987,62 @@ priv fn capture_freeze_source_baseline(
         }
     }
 
+    // Record source-scoped pg_stat_database write counters AFTER our read-only inspect exited.
+    let db_stats = match (try query_database_activity_stats(mut admin, src_info.oid)) {
+        .Ok(s) => s
+        .Err(err) => return FreezeProbeResult.Unavailable {
+            reason: "failed to query source database activity counters: $err"
+        }
+    }
+
     FreezeProbeResult.Ready(FreezeBaselineCapture {
         cluster_identity
         source_oid: src_info.oid
         schema_fingerprint: snap.schema_fingerprint
         content_digest: snap.content_digest
+        db_tup_inserted: db_stats.tup_inserted
+        db_tup_updated: db_stats.tup_updated
+        db_tup_deleted: db_stats.tup_deleted
+        rel_stats_digest: snap.rel_stats_digest
+        sequence_count: snap.sequence_count
+        large_object_count: snap.large_object_count
         wal_lsn
     })
 }
 
+/// Synchronizes in-memory `AdapterState` with the durable `PersistedQuiescenceBundle` while
+/// the caller holds cross-process `pg_quiescence.lock`, ensuring competing processes and
+/// concurrent threads observe the latest committed freeze/resume state before mutating.
+priv fn sync_quiescence_from_disk_locked(
+    state: view std.sync.Shared<std.sync.Mutex<AdapterState>>,
+    state_dir: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let .Some(bundle) = load_persisted_quiescence_bundle(state_dir)? else {
+        return
+    }
+    let p = bundle.participant
+    std.sync.Shared.with_mutex(state) { mut st =>
+        if p.participant_id == st.config.participant_id
+            && p.target_identity == st.config.source_identity
+        {
+            if p.next_token_seq > st.next_token_seq {
+                st.next_token_seq = p.next_token_seq
+            }
+            if p.persisted_generation >= st.current_generation {
+                st.current_generation = p.persisted_generation
+                st.frozen = p.frozen
+                st.active_token = p.active_token.clone()
+                st.last_resumed_token = p.last_resumed_token.clone()
+                st.ownership_lost = p.ownership_lost
+            }
+        }
+    }
+}
+
 /// Real PostgreSQL 16 implementation of `btm.core.QuiescenceParticipant`
-/// (`BarrierParticipantKind.Database`) backed by live read-only `pg_stat_activity` inspection,
-/// durable freeze-time source baseline capture, and atomic on-disk `PersistedParticipantRecoveryState`.
+/// (`BarrierParticipantKind.Database`) serializing complete `freeze`/`resume`/`reconcile_after_restart`
+/// transitions across threads and processes via `pg_quiescence.lock` and ONE coherent atomic
+/// `PersistedQuiescenceBundle` (`pg_quiescence_state.json`).
 pub layer QuiescenceParticipant.Postgres(
     move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
 ): btm.core.QuiescenceParticipant needs {
@@ -2622,6 +4070,14 @@ pub layer QuiescenceParticipant.Postgres(
         req: btm.core.QuiescenceRequest,
     ) -> btm.core.QuiescenceOutcome fails { btm.core.AdapterError } {
         req.validate()?
+        let config_init = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+
+        // P1.3: Hold cross-process pg_quiescence.lock across the ENTIRE freeze transition!
+        let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
+        defer StateLock.release(move q_lock)
+
+        sync_quiescence_from_disk_locked(state, config_init.state_dir)?
+
         let (config, cur_gen, already_frozen, active_id) = std.sync.Shared.with_mutex(state) { st =>
             req.fencing.verify_against(st.config.source_identity, st.current_generation)?
             if req.participant_id != st.config.participant_id
@@ -2668,7 +4124,7 @@ pub layer QuiescenceParticipant.Postgres(
             1735200000001u64
         }
 
-        let (tok, persisted_snapshot) = std.sync.Shared.with_mutex(state) { mut st =>
+        let (tok, persisted_snapshot) = std.sync.Shared.with_mutex(state) { st =>
             if st.frozen {
                 fail btm.core.AdapterError.PreconditionFailed {
                     reason: "participant '${st.config.participant_id}' became frozen concurrently"
@@ -2706,20 +4162,30 @@ pub layer QuiescenceParticipant.Postgres(
         }
 
         let baseline = FreezeSourceBaseline {
-            baseline_version: 1
+            baseline_version: 2
             token: tok.clone()
             cluster_identity: baseline_cap.cluster_identity
             source_database: config.source_database.clone()
             source_oid: baseline_cap.source_oid
             schema_fingerprint: baseline_cap.schema_fingerprint
             content_digest: baseline_cap.content_digest
+            db_tup_inserted: baseline_cap.db_tup_inserted
+            db_tup_updated: baseline_cap.db_tup_updated
+            db_tup_deleted: baseline_cap.db_tup_deleted
+            rel_stats_digest: baseline_cap.rel_stats_digest
+            sequence_count: baseline_cap.sequence_count
+            large_object_count: baseline_cap.large_object_count
             wal_lsn: baseline_cap.wal_lsn
         }
-        baseline.validate()?
+        let bundle = PersistedQuiescenceBundle {
+            bundle_version: 1
+            participant: persisted_snapshot.clone()
+            freeze_baseline: .Some(baseline)
+        }
+        bundle.validate()?
 
-        // Persist BOTH freeze baseline AND quiescence state durably BEFORE committing in-memory freeze!
-        save_freeze_baseline(config.state_dir, baseline)?
-        save_persisted_quiescence_state(config.state_dir, persisted_snapshot)?
+        // Persist ONE single coherent atomic recovery record BEFORE committing in-memory freeze!
+        save_persisted_quiescence_bundle(config.state_dir, bundle)?
 
         std.sync.Shared.with_mutex(state) { mut st =>
             st.next_token_seq = persisted_snapshot.next_token_seq
@@ -2734,6 +4200,14 @@ pub layer QuiescenceParticipant.Postgres(
         fencing: btm.core.FencingToken,
     ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
         token.validate()?
+        let config_init = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+
+        // P1.3: Hold cross-process pg_quiescence.lock across the ENTIRE resume transition!
+        let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
+        defer StateLock.release(move q_lock)
+
+        sync_quiescence_from_disk_locked(state, config_init.state_dir)?
+
         let (config, decision, next_persist) = std.sync.Shared.with_mutex(state) { st =>
             fencing.verify_against(st.config.source_identity, st.current_generation)?
             if st.ownership_lost {
@@ -2802,8 +4276,13 @@ pub layer QuiescenceParticipant.Postgres(
         }
 
         if next_persist is .Some(persisted) {
-            save_persisted_quiescence_state(config.state_dir, persisted)?
-            clear_freeze_baseline(config.state_dir)?
+            // Atomically write thawed state + freeze_baseline: .None in ONE coherent commit!
+            let bundle = PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: persisted.clone()
+                freeze_baseline: .None
+            }
+            save_persisted_quiescence_bundle(config.state_dir, bundle)?
             std.sync.Shared.with_mutex(state) { mut st =>
                 st.frozen = false
                 st.last_resumed_token = persisted.last_resumed_token.clone()
@@ -2818,6 +4297,12 @@ pub layer QuiescenceParticipant.Postgres(
         fencing: btm.core.FencingToken,
     ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
         token.validate()?
+        let config_init = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+
+        // P1.3: Hold cross-process pg_quiescence.lock across restart reconciliation!
+        let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
+        defer StateLock.release(move q_lock)
+
         let (config, decision, next_persist) = std.sync.Shared.with_mutex(state) { st =>
             fencing.verify_against(st.config.source_identity, st.current_generation)?
             if fencing.generation <= token.fencing.generation {
@@ -2892,17 +4377,26 @@ pub layer QuiescenceParticipant.Postgres(
             )
         }
 
-        // Also reconcile any pending pre-create intents on restart recovery (never dropping unmarked DBs).
-        let admin = checkout_admin_conn(admin_slot, config)?
-        let intent_res = try reconcile_pending_creates_with_conn(config, mut admin)
-        checkin_admin_conn(admin_slot, move admin)
-        if intent_res is .Err(err) {
-            fail err
+        // Also run startup reconciliation (handoff journal + pending intents) under strict
+        // lock order: pg_quiescence.lock (already held) -> pg_mutation.lock -> PG advisory lock!
+        {
+            let mut_lock = StateLock.acquire_mutation(config.state_dir)?
+            defer StateLock.release(move mut_lock)
+            let admin = checkout_admin_conn(admin_slot, config)?
+            let rec_res = try reconcile_on_startup_with_conn_locked(config, mut admin)
+            checkin_admin_conn(admin_slot, move admin)
+            if rec_res is .Err(err) {
+                fail err
+            }
         }
 
         if next_persist is .Some(persisted) {
-            save_persisted_quiescence_state(config.state_dir, persisted)?
-            clear_freeze_baseline(config.state_dir)?
+            let bundle = PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: persisted.clone()
+                freeze_baseline: .None
+            }
+            save_persisted_quiescence_bundle(config.state_dir, bundle)?
             std.sync.Shared.with_mutex(state) { mut st =>
                 st.frozen = false
                 st.last_resumed_token = persisted.last_resumed_token.clone()

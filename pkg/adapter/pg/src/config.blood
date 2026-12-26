@@ -1,0 +1,644 @@
+namespace btm.adapter.pg
+
+/// Current canonical JSON version for PostgreSQL `COMMENT ON DATABASE` ownership markers.
+pub const OWNERSHIP_MARKER_VERSION: u32 = 1
+
+/// Maximum PostgreSQL identifier length (`NAMEDATALEN - 1`).
+pub const MAX_IDENT_LEN: u64 = 63
+
+/// Normalizes `"localhost"` (any ASCII case, with or without trailing dot) to `"127.0.0.1"`
+/// for Blood `pkg/pg`'s IPv4 TCP dialer. Other hostnames and IPv4 literals pass through trimmed.
+pub fn normalize_host(raw_host: str) -> str {
+    let trimmed = raw_host.trim()
+    if std.text.eq_ignore_ascii_case(trimmed, "localhost")
+        || std.text.eq_ignore_ascii_case(trimmed, "localhost.")
+    {
+        return "127.0.0.1"
+    }
+    trimmed
+}
+
+/// Role credentials used by either the dedicated admin/maintenance connection or the
+/// separate application role. `std.Show` always redacts `password`.
+@derive(Eq)
+pub struct RoleCredentials {
+    pub user: str
+    pub password: str = ""
+}
+
+impl std.Show for RoleCredentials {
+    fn show(x: Self, mut s: str) {
+        s.push("RoleCredentials { user: \"")
+        s.push(x.user)
+        s.push("\", password: \"<REDACTED>\" }")
+    }
+}
+
+/// Validates a non-empty PostgreSQL identifier name (database or role) without control bytes,
+/// NUL bytes, leading/trailing spaces, or length exceeding `NAMEDATALEN - 1`.
+pub fn is_valid_ident(raw: str) -> bool {
+    let n = raw.len()
+    if n == 0 || n > MAX_IDENT_LEN {
+        return false
+    }
+    if raw.byte(0) == ' ' || raw.byte(n - 1) == ' ' {
+        return false
+    }
+    for i in 0..n {
+        let b = raw.byte(i)
+        if b < 32u8 || b == 127u8 || b == '"' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_trimmed_non_empty(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    let first = s.byte(0)
+    let last = s.byte(s.len() - 1)
+    if first == ' ' || last == ' ' {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Configuration for the real PostgreSQL `DbAdapter` and `QuiescenceParticipant`.
+///
+/// Enforces strict separation between:
+/// - `maintenance_database` (e.g. `"postgres"`) and `source_database`, so the dedicated
+///   administrative connection NEVER connects to the source DB being cloned; and
+/// - `admin_role` (DDL/template/clone/cleanup) and `app_role` (session state & fork queries).
+@derive(Eq, Show)
+pub struct AdapterConfig {
+    pub host: str
+    pub port: u16 = 5432u16
+    pub sslmode: pg.SslMode = .Disable
+    pub connect_timeout_ms: u64 = 10_000u64
+    pub maintenance_database: str = "postgres"
+    pub source_database: str
+    pub source_identity: str
+    pub admin_role: RoleCredentials
+    pub app_role: RoleCredentials
+    pub template_owner_role: str = ""
+    pub state_dir: str
+    pub initial_generation: u64 = 1
+    pub participant_id: str = "pg_db_participant"
+}
+
+/// Returns the IPv4-normalized PostgreSQL host (`localhost` -> `127.0.0.1`).
+pub fn AdapterConfig.effective_host(config: AdapterConfig) -> str {
+    normalize_host(config.host)
+}
+
+/// Returns the PostgreSQL role that owns created immutable templates and disposable forks.
+pub fn AdapterConfig.effective_template_owner_role(config: AdapterConfig) -> str {
+    if config.template_owner_role.trim().is_empty() {
+        config.admin_role.user.clone()
+    } else {
+        config.template_owner_role.trim()
+    }
+}
+
+/// Validates every safety and separation invariant on `AdapterConfig`.
+pub fn AdapterConfig.validate(config: AdapterConfig) fails { btm.core.AdapterError } {
+    let eff_host = config.effective_host()
+    if !is_trimmed_non_empty(eff_host) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.host"
+            reason: "host must be a trimmed non-empty hostname or IPv4 address"
+        }
+    }
+    if config.port == 0u16 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.port"
+            reason: "port must be > 0"
+        }
+    }
+    if !is_valid_ident(config.maintenance_database) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.maintenance_database"
+            reason: "maintenance_database must be a valid PostgreSQL identifier (1..=63 bytes)"
+        }
+    }
+    if !is_valid_ident(config.source_database) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.source_database"
+            reason: "source_database must be a valid PostgreSQL identifier (1..=63 bytes)"
+        }
+    }
+    if config.maintenance_database == config.source_database {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "maintenance_database '${config.maintenance_database}' must differ from source_database so the admin connection never connects to the source DB being cloned"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(config.source_identity) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.source_identity"
+            reason: "source_identity must be a valid canonical target identity"
+        }
+    }
+    if !is_valid_ident(config.admin_role.user) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.admin_role.user"
+            reason: "admin_role.user must be a valid PostgreSQL role identifier"
+        }
+    }
+    if !is_valid_ident(config.app_role.user) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.app_role.user"
+            reason: "app_role.user must be a valid PostgreSQL role identifier"
+        }
+    }
+    if config.admin_role.user == config.app_role.user {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "admin_role.user '${config.admin_role.user}' must be separate from app_role.user"
+        }
+    }
+    let owner_role = config.effective_template_owner_role()
+    if !is_valid_ident(owner_role) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.template_owner_role"
+            reason: "template_owner_role must be a valid PostgreSQL role identifier"
+        }
+    }
+    if !is_trimmed_non_empty(config.state_dir) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.state_dir"
+            reason: "state_dir must be a non-empty path for durable pre-create intents and recovery state"
+        }
+    }
+    if config.initial_generation == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.initial_generation"
+            reason: "initial_generation must be >= 1"
+        }
+    }
+    if !bdev.contract.is_valid_opaque_id(config.participant_id) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "pg_config.participant_id"
+            reason: "participant_id must be a valid opaque identifier"
+        }
+    }
+}
+
+/// Returns true for system, maintenance, or source databases that cleanup must NEVER drop.
+pub fn is_reserved_database(db_name: str, config: AdapterConfig) -> bool {
+    db_name == "postgres"
+        || db_name == "template0"
+        || db_name == "template1"
+        || db_name == config.maintenance_database
+        || db_name == config.source_database
+}
+
+/// Sanitizes up to `max_len` ASCII characters from `raw` into lowercase `[a-z0-9_]`
+/// for readable PostgreSQL database naming.
+priv fn sanitize_ident_fragment(raw: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(max_len)
+    let prev_us = false
+    for i in 0..raw.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let b = raw.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b)
+            prev_us = false
+        } else if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+            prev_us = false
+        } else if b >= '0' && b <= '9' {
+            out.push_byte(b)
+            prev_us = false
+        } else if !prev_us && out.len() > 0 {
+            out.push_byte('_')
+            prev_us = true
+        }
+    }
+    let text = out.to_str() ?? ""
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '_' {
+        end -= 1
+    }
+    if end == 0 {
+        "res"
+    } else {
+        text[0..end].clone()
+    }
+}
+
+/// Derives a deterministic, collision-resistant, PostgreSQL-safe database name (`<= 50` bytes,
+/// lowercase `[a-z0-9_]`, starting with `'b'`, valid `OpaqueId`) for a managed template or fork.
+pub fn derive_managed_db_name(
+    kind: btm.core.DisposableResourceKind,
+    source_database: str,
+    resource_identity: str,
+) -> str {
+    let prefix = match kind {
+        .PostgresTemplate => "btm_tpl_"
+        _ => "btm_fk_"
+    }
+    let src_hash_full = btm.core.sha256_str_digest(source_database)
+    let src_tag = src_hash_full[7..15]
+    let frag = sanitize_ident_fragment(resource_identity, 16)
+    let id_hash_full = btm.core.sha256_str_digest("${kind}|${source_database}|${resource_identity}")
+    let id_tag = id_hash_full[7..23]
+    "${prefix}${src_tag}_${frag}_${id_tag}"
+}
+
+priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    buf.push_u64_be(s.len())
+    buf.push_str(s)
+}
+
+priv fn push_bool(mut buf: std.bytes.Bytes, v: bool) {
+    buf.push_byte(if v { 1u8 } else { 0u8 })
+}
+
+/// Structured input to `compute_template_verification_digest` so fields and flags cannot be
+/// accidentally transposed at call sites.
+@derive(Eq, Show)
+pub struct TemplateDigestInput {
+    pub cluster_identity: str
+    pub database_name: str
+    pub owner_role: str
+    pub ownership_generation: u64
+    pub allow_connections_disabled: bool
+    pub is_template_flag_false: bool
+    pub schema_fingerprint: str
+    pub content_digest: str
+}
+
+/// Computes the canonical `sha256:<64-hex>` verification digest bound into
+/// `ArtifactLocator.PostgresImmutableTemplate.verification_digest` and `ArtifactEntry.digest`.
+///
+/// Binds live cluster identity, database name, owner role, ownership generation, both catalog
+/// hardening flags (`datallowconn == false`, `datistemplate == false`), canonical schema
+/// fingerprint, and canonical PK-ordered content digest.
+pub fn compute_template_verification_digest(input: TemplateDigestInput) -> str {
+    let buf = std.bytes.Bytes.with_capacity(384)
+    push_len_str(mut buf, "btm.pg.template.v1")
+    push_len_str(mut buf, input.cluster_identity)
+    push_len_str(mut buf, input.database_name)
+    push_len_str(mut buf, input.owner_role)
+    buf.push_u64_be(input.ownership_generation)
+    push_bool(mut buf, input.allow_connections_disabled)
+    push_bool(mut buf, input.is_template_flag_false)
+    push_len_str(mut buf, input.schema_fingerprint)
+    push_len_str(mut buf, input.content_digest)
+    btm.core.sha256_hex_digest(buf.view_of())
+}
+
+/// Canonical JSON ownership marker persisted on every owned PostgreSQL template and fork
+/// database via `COMMENT ON DATABASE <db> IS '<json>'` (`pg_shdescription`).
+@derive(Eq, Show, std.Json)
+pub struct DatabaseOwnershipMarker {
+    pub marker_version: u32 = OWNERSHIP_MARKER_VERSION
+    pub disposable: bool = true
+    pub owner_id: str
+    pub run_id: str
+    @std.Json(omit_empty) pub fork_id: Option<str> = .None
+    pub created_by_run: str
+    pub resource_kind: btm.core.DisposableResourceKind
+    pub resource_identity: str
+    pub source_identity: str
+    pub generation: u64
+    pub cluster_identity: str
+    pub database_name: str
+    pub owner_role: str
+    pub checkpoint_id: str
+    pub schema_fingerprint: str
+    pub content_digest: str
+    pub verification_digest: str
+}
+
+/// Projects `DatabaseOwnershipMarker` back to a `btm.core.OwnershipMarker`.
+pub fn DatabaseOwnershipMarker.to_ownership_marker(
+    m: DatabaseOwnershipMarker,
+) -> btm.core.OwnershipMarker {
+    let fid: Option<bdev.contract.ForkId> = if m.fork_id is .Some(raw) {
+        .Some(bdev.contract.ForkId { value: raw.clone() })
+    } else {
+        .None
+    }
+    btm.core.OwnershipMarker {
+        disposable: m.disposable
+        owner: btm.core.ResourceOwner {
+            owner_id: m.owner_id.clone()
+            run_id: bdev.contract.RunId { value: m.run_id.clone() }
+            fork_id: fid
+        }
+        resource_kind: m.resource_kind
+        resource_identity: m.resource_identity.clone()
+        generation: m.generation
+    }
+}
+
+/// Validates structural invariants of a decoded `DatabaseOwnershipMarker`.
+pub fn DatabaseOwnershipMarker.validate(
+    m: DatabaseOwnershipMarker,
+) fails { btm.core.AdapterError } {
+    if m.marker_version != OWNERSHIP_MARKER_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "unsupported PostgreSQL ownership marker version ${m.marker_version}"
+        }
+    }
+    m.to_ownership_marker().validate()?
+    if !bdev.contract.is_valid_opaque_id(m.created_by_run) || m.created_by_run != m.run_id {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "ownership marker created_by_run must match run_id"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(m.source_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid source_identity in PostgreSQL ownership marker"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(m.cluster_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid cluster_identity in PostgreSQL ownership marker"
+        }
+    }
+    if !is_valid_ident(m.database_name) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid database_name in PostgreSQL ownership marker"
+        }
+    }
+    if !is_valid_ident(m.owner_role) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid owner_role in PostgreSQL ownership marker"
+        }
+    }
+    if !bdev.contract.is_valid_prefixed_id(m.checkpoint_id, "cp_") {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid checkpoint_id in PostgreSQL ownership marker"
+        }
+    }
+    if !bdev.contract.is_valid_digest(m.schema_fingerprint) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid schema_fingerprint in PostgreSQL ownership marker"
+        }
+    }
+    if !bdev.contract.is_valid_digest(m.content_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid content_digest in PostgreSQL ownership marker"
+        }
+    }
+    if !bdev.contract.is_valid_digest(m.verification_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: m.database_name.clone()
+            reason: "invalid verification_digest in PostgreSQL ownership marker"
+        }
+    }
+}
+
+/// Encodes `m` as canonical compact JSON suitable for `COMMENT ON DATABASE`.
+pub fn DatabaseOwnershipMarker.encode_json(m: DatabaseOwnershipMarker) -> str {
+    std.json.encode(m)
+}
+
+/// Decodes and validates a `DatabaseOwnershipMarker` from a `shobj_description` string.
+pub fn DatabaseOwnershipMarker.decode_json(
+    raw: str,
+) -> DatabaseOwnershipMarker fails { btm.core.AdapterError } {
+    let decoded = try {
+        std.json.decode<DatabaseOwnershipMarker>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_database_comment"
+            reason: "failed to decode PostgreSQL ownership marker JSON: $err"
+        }
+    }
+    decoded.validate()?
+    decoded
+}
+
+/// Lifecycle status of a durable pre-create intent covering the `CREATE DATABASE` ->
+/// `COMMENT ON DATABASE` crash window.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum CreateIntentStatus {
+    PendingCreate
+}
+
+/// Durable pre-create intent persisted atomically BEFORE `CREATE DATABASE` so a crash
+/// between `CREATE DATABASE` and `COMMENT ON DATABASE` is diagnosable and safely recoverable
+/// without stranding unowned templates or dropping foreign databases.
+@derive(Eq, Show, std.Json)
+pub struct PendingCreateIntent {
+    pub intent_id: str
+    pub kind: btm.core.DisposableResourceKind
+    pub cluster_identity: str
+    pub source_identity: str
+    pub source_database: str
+    pub database_name: str
+    pub resource_identity: str
+    pub owner_role: str
+    pub ownership: btm.core.OwnershipMarker
+    pub checkpoint_id: str
+    pub created_by_run: str
+    pub status: CreateIntentStatus = .PendingCreate
+}
+
+/// On-disk JSON envelope for pending pre-create intents.
+@derive(Eq, Show, std.Json)
+pub struct IntentLedger {
+    pub version: u32 = 1
+    pub intents: Vec<PendingCreateIntent> = []
+}
+
+/// Outcome for each pending pre-create intent processed by `reconcile_pending_creates`.
+@derive(Eq, Show, std.Json)
+pub enum IntentReconcileOutcome {
+    IntentAbsentCleaned {
+        database_name: str
+        resource_identity: str
+    }
+    UnmarkedDatabaseReclaimed {
+        database_name: str
+        resource_identity: str
+    }
+    AlreadyMarkedVerified {
+        database_name: str
+        resource_identity: str
+    }
+    RefusedForeignConflict {
+        database_name: str
+        resource_identity: str
+        reason: str
+    }
+}
+
+/// Path to the durable pre-create intent ledger under `state_dir`.
+pub fn intent_ledger_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pg_create_intents.json")
+}
+
+/// Path to the durable quiescence recovery state file under `state_dir`.
+pub fn quiescence_state_path(state_dir: str) -> str {
+    std.path.join(state_dir, "pg_quiescence_state.json")
+}
+
+/// Loads `IntentLedger` from `state_dir`, returning an empty ledger when no file exists yet.
+pub fn load_intent_ledger(
+    state_dir: str,
+) -> IntentLedger needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = intent_ledger_path(state_dir)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_intent_ledger"
+            reason: "failed to stat pre-create intent ledger '$path': $err"
+        }
+    }
+    if !exists {
+        return IntentLedger {}
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_intent_ledger"
+            reason: "failed to read pre-create intent ledger '$path': $kind"
+        }
+        std.Malformed { at } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_create_intents"
+            reason: "pre-create intent ledger contains invalid UTF-8 at byte $at"
+        }
+    }
+    try {
+        std.json.decode<IntentLedger>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_create_intents"
+            reason: "failed to decode pre-create intent ledger JSON: $err"
+        }
+    }
+}
+
+/// Atomically persists `IntentLedger` under `state_dir` via `std.sys.Fs.write`
+/// (sibling temp file + fsync + atomic rename + parent dir fsync).
+pub fn save_intent_ledger(
+    state_dir: str,
+    ledger: IntentLedger,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        let path = intent_ledger_path(state_dir)
+        let encoded = std.json.encode(ledger)
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "save_intent_ledger"
+            reason: "failed to persist pre-create intent ledger: $err"
+        }
+    }
+}
+
+/// Records or updates a single pre-create intent durably before `CREATE DATABASE`.
+pub fn record_pending_create_intent(
+    state_dir: str,
+    intent: PendingCreateIntent,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let ledger = load_intent_ledger(state_dir)?
+    let next_intents: Vec<PendingCreateIntent> = []
+    for existing in ledger.intents {
+        if existing.database_name != intent.database_name {
+            next_intents.push(existing.clone())
+        }
+    }
+    next_intents.push(intent.clone())
+    save_intent_ledger(state_dir, IntentLedger { version: 1, intents: next_intents })?
+}
+
+/// Removes a completed or rolled-back pre-create intent for `database_name` durably.
+pub fn remove_pending_create_intent(
+    state_dir: str,
+    database_name: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let ledger = load_intent_ledger(state_dir)?
+    let next_intents: Vec<PendingCreateIntent> = []
+    for existing in ledger.intents {
+        if existing.database_name != database_name {
+            next_intents.push(existing.clone())
+        }
+    }
+    save_intent_ledger(state_dir, IntentLedger { version: 1, intents: next_intents })?
+}
+
+/// Atomically persists `PersistedParticipantRecoveryState` to `state_dir`.
+pub fn save_persisted_quiescence_state(
+    state_dir: str,
+    state: btm.core.PersistedParticipantRecoveryState,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    state.validate()?
+    try {
+        std.sys.Fs.make_dir_all(state_dir)?
+        let path = quiescence_state_path(state_dir)
+        let encoded = std.json.encode(state)
+        std.sys.Fs.write(path, std.bytes.of_str(encoded))?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "save_persisted_quiescence_state"
+            reason: "failed to persist PostgreSQL quiescence state: $err"
+        }
+    }
+}
+
+/// Reads and validates `PersistedParticipantRecoveryState` from `state_dir`, if present.
+pub fn load_persisted_quiescence_state(
+    state_dir: str,
+) -> Option<btm.core.PersistedParticipantRecoveryState> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = quiescence_state_path(state_dir)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_persisted_quiescence_state"
+            reason: "failed to stat quiescence state file '$path': $err"
+        }
+    }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail btm.core.AdapterError.TransientFailure {
+            operation: "load_persisted_quiescence_state"
+            reason: "failed to read quiescence state file '$path': $kind"
+        }
+        std.Malformed { at } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_quiescence_state"
+            reason: "quiescence state file contains invalid UTF-8 at byte $at"
+        }
+    }
+    let decoded = try {
+        std.json.decode<btm.core.PersistedParticipantRecoveryState>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "pg_quiescence_state"
+            reason: "failed to decode persisted quiescence state JSON: $err"
+        }
+    }
+    decoded.validate()?
+    .Some(decoded)
+}

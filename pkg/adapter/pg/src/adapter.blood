@@ -1,0 +1,1972 @@
+namespace btm.adapter.pg
+
+/// Mutable runtime state shared between `DbAdapter.Postgres` and `QuiescenceParticipant.Postgres`.
+///
+/// Durable PostgreSQL ownership markers live in PostgreSQL's own catalog (`pg_database` +
+/// `shobj_description`), durable pre-create intents live in `<state_dir>/pg_create_intents.json`,
+/// and durable quiescence recovery state lives in `<state_dir>/pg_quiescence_state.json`.
+pub struct AdapterState {
+    pub config: AdapterConfig
+    pub current_generation: u64
+    pub next_art_seq: u64
+    pub next_intent_seq: u64
+    pub next_token_seq: u64
+    pub frozen: bool
+    pub active_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub last_resumed_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub ownership_lost: bool
+    pub cleaned_history: Map<str, btm.core.OwnershipMarker>
+}
+
+/// Constructs a validated fresh `AdapterState` from `config`.
+pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.AdapterError } {
+    config.validate()?
+    AdapterState {
+        current_generation: config.initial_generation
+        config: config.clone()
+        next_art_seq: 1
+        next_intent_seq: 1
+        next_token_seq: 1
+        frozen: false
+        active_token: .None
+        last_resumed_token: .None
+        ownership_lost: false
+        cleaned_history: Map.new()
+    }
+}
+
+/// Loads post-restart `AdapterState` from `<state_dir>/pg_quiescence_state.json`, validating
+/// persisted recovery state and enforcing a strictly-higher post-restart `new_generation` while
+/// preserving monotonic `next_token_seq`.
+pub fn AdapterState.open_from_persisted(
+    config: AdapterConfig,
+    new_generation: u64,
+) -> AdapterState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    config.validate()?
+    if new_generation == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "new_generation"
+            reason: "new_generation must be >= 1"
+        }
+    }
+    let maybe_saved = load_persisted_quiescence_state(config.state_dir)?
+    let .Some(saved) = maybe_saved else {
+        let st = AdapterState.new(AdapterConfig {
+            initial_generation: new_generation
+            ..config.clone()
+        })?
+        return st
+    }
+    if saved.participant_id != config.participant_id
+        || !(saved.participant_kind is .Database)
+        || saved.target_identity != config.source_identity
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: saved.participant_id.clone()
+            reason: "persisted quiescence state identity does not match AdapterConfig"
+        }
+    }
+    if new_generation <= saved.persisted_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: config.source_identity.clone()
+            expected: saved.persisted_generation + 1
+            actual: new_generation
+        }
+    }
+    AdapterState {
+        config: AdapterConfig {
+            initial_generation: new_generation
+            ..config.clone()
+        }
+        current_generation: new_generation
+        next_art_seq: 1
+        next_intent_seq: 1
+        next_token_seq: saved.next_token_seq
+        frozen: saved.frozen
+        active_token: saved.active_token
+        last_resumed_token: saved.last_resumed_token
+        ownership_lost: saved.ownership_lost
+        cleaned_history: Map.new()
+    }
+}
+
+/// Projects `AdapterState`'s quiescence recovery fields into `PersistedParticipantRecoveryState`.
+pub fn AdapterState.to_persisted_quiescence(
+    st: AdapterState,
+) -> btm.core.PersistedParticipantRecoveryState {
+    btm.core.PersistedParticipantRecoveryState {
+        participant_id: st.config.participant_id.clone()
+        participant_kind: .Database
+        target_identity: st.config.source_identity.clone()
+        persisted_generation: st.current_generation
+        next_token_seq: st.next_token_seq
+        frozen: st.frozen
+        active_token: st.active_token.clone()
+        last_resumed_token: st.last_resumed_token.clone()
+        ownership_lost: st.ownership_lost
+    }
+}
+
+priv fn release_state_mutex(move s: std.sync.Shared<std.sync.Mutex<AdapterState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn close_admin_slot(move slot: std.sync.Mutex<Option<pg.Conn>>) needs { std.sys.Net, std.sys.Poll } {
+    let maybe_conn = std.sync.Mutex.into_inner<Option<pg.Conn>>(move slot)
+    match move maybe_conn {
+        .Some(conn) => conn.close()
+        .None => ()
+    }
+}
+
+/// Borrows or reconnects the dedicated administrative connection targeting
+/// `config.maintenance_database` (NEVER `config.source_database`).
+priv fn checkout_admin_conn(
+    slot: view std.sync.Mutex<Option<pg.Conn>>,
+    config: AdapterConfig,
+) -> pg.Conn needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let cached: Option<pg.Conn> = std.sync.Mutex.with<Option<pg.Conn>, Option<pg.Conn>>(slot) { mut cell =>
+        std.mem.replace<Option<pg.Conn>>(mut cell, .None)
+    }
+    match move cached {
+        .Some(conn) => {
+            if conn.check_idle() {
+                return conn
+            }
+            conn.close()
+        }
+        .None => ()
+    }
+    connect_admin_maintenance(config)?
+}
+
+/// Returns a healthy dedicated maintenance connection to `slot`, or closes it if unhealthy.
+priv fn checkin_admin_conn(
+    slot: view std.sync.Mutex<Option<pg.Conn>>,
+    move conn: pg.Conn,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conn.is_closed() || !(conn.tx_status() is .Idle) {
+        conn.close()
+        return
+    }
+    let displaced: Option<pg.Conn> = std.sync.Mutex.with<Option<pg.Conn>, Option<pg.Conn>>(slot) { mut cell =>
+        std.mem.replace<Option<pg.Conn>>(mut cell, .Some(move conn))
+    }
+    match move displaced {
+        .Some(old) => old.close()
+        .None => ()
+    }
+}
+
+/// Best-effort rollback of a newly created, unmarked database owned by `owner_role`.
+/// If rollback cannot complete (e.g. connection lost), the durable pre-create intent stays
+/// in `<state_dir>/pg_create_intents.json` for `reconcile_pending_creates`.
+priv fn rollback_unmarked_db_if_safe(
+    state_dir: str,
+    mut admin: pg.Conn,
+    db_name: str,
+    owner_role: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let info_opt = match (try query_database_info(mut admin, db_name)) {
+        .Ok(v) => v
+        .Err(_) => return
+    }
+    let .Some(cur_info) = info_opt else {
+        match (try remove_pending_create_intent(state_dir, db_name)) {
+            .Ok(_) | .Err(_) => ()
+        }
+        return
+    }
+    if cur_info.comment.is_none() && cur_info.owner_role == owner_role && !cur_info.is_template {
+        match (try exec_drop_database(mut admin, db_name)) {
+            .Ok(.Dropped | .DoesNotExist) => {
+                match (try remove_pending_create_intent(state_dir, db_name)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            .Ok(.ObjectInUse { .. }) | .Err(_) => ()
+        }
+    }
+}
+
+/// Reconciles durable pre-create intents recorded BEFORE `CREATE DATABASE` so a crash strictly
+/// between `CREATE DATABASE` and `COMMENT ON DATABASE` is diagnosable and recoverable without
+/// stranding unmarked databases or ever dropping foreign databases.
+pub fn reconcile_pending_creates(
+    config: AdapterConfig,
+) -> Vec<IntentReconcileOutcome> needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    config.validate()?
+    let ledger = load_intent_ledger(config.state_dir)?
+    if ledger.intents.is_empty() {
+        return []
+    }
+    let conn = connect_admin_maintenance(config)?
+    defer conn.close()
+    reconcile_pending_creates_with_conn(config, mut conn)?
+}
+
+priv fn reconcile_pending_creates_with_conn(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+) -> Vec<IntentReconcileOutcome> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let ledger = load_intent_ledger(config.state_dir)?
+    if ledger.intents.is_empty() {
+        return []
+    }
+    let live_cluster_id = query_cluster_identity(mut conn)?
+    let outcomes: Vec<IntentReconcileOutcome> = []
+    let remaining: Vec<PendingCreateIntent> = []
+
+    for intent in ledger.intents {
+        if intent.cluster_identity != live_cluster_id {
+            remaining.push(intent.clone())
+            continue
+        }
+        if is_reserved_database(intent.database_name, config) {
+            outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                database_name: intent.database_name.clone()
+                resource_identity: intent.resource_identity.clone()
+                reason: "pre-create intent names a reserved database; refusing to touch"
+            })
+            continue
+        }
+        let info_opt = query_database_info(mut conn, intent.database_name)?
+        let .Some(info) = info_opt else {
+            outcomes.push(IntentReconcileOutcome.IntentAbsentCleaned {
+                database_name: intent.database_name.clone()
+                resource_identity: intent.resource_identity.clone()
+            })
+            continue
+        }
+        match info.comment {
+            .None => {
+                // Exact creation->marking crash gap: DB exists with NO comment and matches our
+                // recorded owner_role + cluster_identity! Refuse if owner_role does not match.
+                if info.owner_role != intent.owner_role || info.is_template {
+                    outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                        database_name: intent.database_name.clone()
+                        resource_identity: intent.resource_identity.clone()
+                        reason: "unmarked database owner_role '${info.owner_role}' or datistemplate=${info.is_template} diverges from pre-create intent owner_role '${intent.owner_role}'"
+                    })
+                    continue
+                }
+                match exec_drop_database(mut conn, intent.database_name)? {
+                    .Dropped | .DoesNotExist => {
+                        outcomes.push(IntentReconcileOutcome.UnmarkedDatabaseReclaimed {
+                            database_name: intent.database_name.clone()
+                            resource_identity: intent.resource_identity.clone()
+                        })
+                    }
+                    .ObjectInUse { sqlstate, message } => {
+                        remaining.push(intent.clone())
+                        outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                            database_name: intent.database_name.clone()
+                            resource_identity: intent.resource_identity.clone()
+                            reason: "unmarked database is in use (SQLSTATE $sqlstate: $message); keeping intent without evicting sessions"
+                        })
+                    }
+                }
+            }
+            .Some(raw_comment) => {
+                let decoded_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+                match decoded_res {
+                    .Ok(marker) => {
+                        let matches_intent = marker.cluster_identity == live_cluster_id
+                            && marker.database_name == intent.database_name
+                            && marker.owner_role == intent.owner_role
+                            && info.owner_role == intent.owner_role
+                            && marker.to_ownership_marker().matches(intent.ownership)
+                        if matches_intent {
+                            if intent.kind is .PostgresTemplate
+                                && (info.allow_connections || info.is_template)
+                            {
+                                exec_harden_immutable_template(mut conn, intent.database_name)?
+                            }
+                            outcomes.push(IntentReconcileOutcome.AlreadyMarkedVerified {
+                                database_name: intent.database_name.clone()
+                                resource_identity: intent.resource_identity.clone()
+                            })
+                        } else {
+                            outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                                database_name: intent.database_name.clone()
+                                resource_identity: intent.resource_identity.clone()
+                                reason: "database already carries a different ownership marker; refusing to drop foreign database"
+                            })
+                        }
+                    }
+                    .Err(_) => {
+                        outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                            database_name: intent.database_name.clone()
+                            resource_identity: intent.resource_identity.clone()
+                            reason: "database carries a non-BTM comment; refusing to drop foreign database"
+                        })
+                    }
+                }
+            }
+        }
+    }
+
+    save_intent_ledger(config.state_dir, IntentLedger { version: 1, intents: remaining })?
+    outcomes
+}
+
+/// Resolves a target or disposable resource identity to a live PostgreSQL `CatalogDbInfo`.
+priv fn resolve_live_db_info(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+    cluster_id: str,
+    identity: str,
+) -> Option<CatalogDbInfo> needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    if identity == config.source_identity {
+        return query_database_info(mut conn, config.source_database)?
+    }
+    let fk_name = derive_managed_db_name(.PostgresClone, config.source_database, identity)
+    if query_database_info(mut conn, fk_name)? is .Some(info) {
+        return .Some(info)
+    }
+    let tpl_name = derive_managed_db_name(.PostgresTemplate, config.source_database, identity)
+    if query_database_info(mut conn, tpl_name)? is .Some(info) {
+        return .Some(info)
+    }
+    find_database_by_resource_identity(mut conn, cluster_id, identity)?
+}
+
+priv struct TemplateLocatorExpectation {
+    cluster_identity: str
+    database_name: str
+    owner_role: str
+    ownership_generation: u64
+    allow_connections_disabled: bool
+    is_template_flag_false: bool
+    verification_digest: str
+    expected_artifact_digest: str
+    expected_schema_fingerprint: str
+}
+
+priv struct LiveTemplateCheck {
+    valid: bool
+    computed_digest: str
+    schema_fingerprint: str
+    content_digest: str
+    reason: str
+}
+
+/// Verifies ALL 7 fields of `ArtifactLocator.PostgresImmutableTemplate` against live
+/// PostgreSQL catalog state (`pg_control_system()`, `pg_database`, `pg_get_userbyid`,
+/// `shobj_description`) and recomputed `verification_digest`.
+priv fn verify_live_template_locator(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+    exp: TemplateLocatorExpectation,
+) -> LiveTemplateCheck needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let live_cluster_id = query_cluster_identity(mut conn)?
+    let info_opt = query_database_info(mut conn, exp.database_name)?
+    let .Some(info) = info_opt else {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest: btm.core.sha256_str_digest("missing-pg-template")
+            schema_fingerprint: exp.expected_schema_fingerprint.clone()
+            content_digest: ""
+            reason: "immutable PostgreSQL template database '${exp.database_name}' not found in cluster"
+        }
+    }
+    let .Some(raw_comment) = info.comment else {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest: btm.core.sha256_str_digest("unmarked-pg-template")
+            schema_fingerprint: exp.expected_schema_fingerprint.clone()
+            content_digest: ""
+            reason: "template database '${exp.database_name}' lacks canonical ownership COMMENT ON DATABASE"
+        }
+    }
+    let marker_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+    let .Ok(marker) = marker_res else {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest: btm.core.sha256_str_digest("corrupt-pg-template-comment")
+            schema_fingerprint: exp.expected_schema_fingerprint.clone()
+            content_digest: ""
+            reason: "template database '${exp.database_name}' carries corrupt or non-canonical ownership marker"
+        }
+    }
+
+    let live_allow_conn_disabled = !info.allow_connections
+    let live_is_tpl_false = !info.is_template
+    let computed_digest = compute_template_verification_digest(TemplateDigestInput {
+        cluster_identity: live_cluster_id.clone()
+        database_name: info.database_name.clone()
+        owner_role: info.owner_role.clone()
+        ownership_generation: marker.generation
+        allow_connections_disabled: live_allow_conn_disabled
+        is_template_flag_false: live_is_tpl_false
+        schema_fingerprint: marker.schema_fingerprint.clone()
+        content_digest: marker.content_digest.clone()
+    })
+
+    if live_cluster_id != exp.cluster_identity || marker.cluster_identity != exp.cluster_identity {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "cluster_identity mismatch: expected '${exp.cluster_identity}', live '$live_cluster_id'"
+        }
+    }
+    if info.database_name != exp.database_name || marker.database_name != exp.database_name {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template database_name mismatch"
+        }
+    }
+    if info.owner_role != exp.owner_role || marker.owner_role != exp.owner_role {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template owner_role mismatch: expected '${exp.owner_role}', live '${info.owner_role}'"
+        }
+    }
+    if marker.generation != exp.ownership_generation {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template ownership_generation mismatch: expected ${exp.ownership_generation}, live ${marker.generation}"
+        }
+    }
+    if !live_allow_conn_disabled || !exp.allow_connections_disabled {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template hardening violated: datallowconn must be false (allow_connections_disabled=true)"
+        }
+    }
+    if !live_is_tpl_false || !exp.is_template_flag_false {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template hardening violated: datistemplate must be false (is_template_flag_false=true)"
+        }
+    }
+    if !(marker.resource_kind is .PostgresTemplate) || marker.source_identity != config.source_identity {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template marker resource_kind or source_identity does not match this adapter"
+        }
+    }
+    if marker.schema_fingerprint != exp.expected_schema_fingerprint {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template schema_fingerprint diverges from artifact metadata"
+        }
+    }
+    if computed_digest != exp.verification_digest
+        || computed_digest != exp.expected_artifact_digest
+        || marker.verification_digest != exp.verification_digest
+    {
+        return LiveTemplateCheck {
+            valid: false
+            computed_digest
+            schema_fingerprint: marker.schema_fingerprint
+            content_digest: marker.content_digest
+            reason: "template verification_digest mismatch against live catalog metadata"
+        }
+    }
+    LiveTemplateCheck {
+        valid: true
+        computed_digest
+        schema_fingerprint: marker.schema_fingerprint
+        content_digest: marker.content_digest
+        reason: "all 7 immutable PostgreSQL template locator fields and verification_digest verified against live catalog"
+    }
+}
+
+priv fn describe_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    identity: str,
+) -> btm.core.DbDescriptor needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let cluster_id = query_cluster_identity(mut admin)?
+    let info_opt = resolve_live_db_info(config, mut admin, cluster_id, identity)?
+    let .Some(info) = info_opt else {
+        fail btm.core.AdapterError.NotFound { resource: identity.clone() }
+    }
+    let active_cnt = count_active_sessions(mut admin, info.database_name)?
+    let schema_fp = if info.allow_connections {
+        let snap = inspect_database_snapshot(config, info.database_name, false)?
+        snap.schema_fingerprint
+    } else if info.comment is .Some(raw) {
+        let marker = DatabaseOwnershipMarker.decode_json(raw)?
+        marker.schema_fingerprint
+    } else {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: info.database_name.clone()
+            reason: "database has datallowconn=false without ownership marker"
+        }
+    }
+    btm.core.DbDescriptor {
+        engine: .Postgres
+        identity: identity.clone()
+        schema_fingerprint: schema_fp
+        supports_template_clone: true
+        active_connection_count: active_cnt
+    }
+}
+
+priv fn is_ready_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    identity: str,
+) -> btm.core.ReadinessCheck needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError } {
+    let cluster_id = query_cluster_identity(mut admin)?
+    let info_opt = resolve_live_db_info(config, mut admin, cluster_id, identity)?
+    let .Some(info) = info_opt else {
+        return btm.core.ReadinessCheck {
+            target_identity: identity.clone()
+            ready: false
+            schema_fingerprint: ""
+            detail: "PostgreSQL database not found for identity '$identity'"
+        }
+    }
+    if !info.allow_connections {
+        let fp = if info.comment is .Some(raw) {
+            match (try DatabaseOwnershipMarker.decode_json(raw)) {
+                .Ok(m) => m.schema_fingerprint
+                .Err(_) => ""
+            }
+        } else {
+            ""
+        }
+        return btm.core.ReadinessCheck {
+            target_identity: identity.clone()
+            ready: false
+            schema_fingerprint: fp
+            detail: "database '${info.database_name}' has datallowconn=false (immutable template)"
+        }
+    }
+    let app_ok = probe_database_select_one(config, info.database_name, true)
+    if !app_ok {
+        return btm.core.ReadinessCheck {
+            target_identity: identity.clone()
+            ready: false
+            schema_fingerprint: ""
+            detail: "application role '${config.app_role.user}' failed readiness probe on '${info.database_name}'"
+        }
+    }
+    let snap = inspect_database_snapshot(config, info.database_name, false)?
+    btm.core.ReadinessCheck {
+        target_identity: identity.clone()
+        ready: true
+        schema_fingerprint: snap.schema_fingerprint
+        detail: "PostgreSQL database '${info.database_name}' reachable and ready"
+    }
+}
+
+priv struct CaptureFinalizeSpec {
+    cluster_identity: str
+    template_db_name: str
+    owner_role: str
+    artifact_seq: u64
+}
+
+priv fn finalize_captured_template(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    req: btm.core.CaptureRequest,
+    spec: CaptureFinalizeSpec,
+) -> btm.core.CaptureOutcome needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let dest_id = req.staging_destination.destination_identity
+
+    // Immediately revoke PUBLIC access and ensure IS_TEMPLATE false.
+    exec_template_pre_harden(mut admin, spec.template_db_name)?
+
+    // Compute canonical schema_fingerprint & PK-ordered content_digest directly from the
+    // freshly created template (strictly point-in-time, zero connection to source_database!).
+    let snap = inspect_database_snapshot(config, spec.template_db_name, false)?
+
+    // Harden as owner-only & immutable: ALLOW_CONNECTIONS false AND IS_TEMPLATE false.
+    exec_harden_immutable_template(mut admin, spec.template_db_name)?
+
+    let verification_digest = compute_template_verification_digest(TemplateDigestInput {
+        cluster_identity: spec.cluster_identity.clone()
+        database_name: spec.template_db_name.clone()
+        owner_role: spec.owner_role.clone()
+        ownership_generation: req.fencing.generation
+        allow_connections_disabled: true
+        is_template_flag_false: true
+        schema_fingerprint: snap.schema_fingerprint.clone()
+        content_digest: snap.content_digest.clone()
+    })
+    let fork_id_opt: Option<str> = if req.staging_destination.ownership.owner.fork_id is .Some(fid) {
+        .Some(fid.value.clone())
+    } else {
+        .None
+    }
+    let marker = DatabaseOwnershipMarker {
+        marker_version: OWNERSHIP_MARKER_VERSION
+        disposable: true
+        owner_id: req.staging_destination.ownership.owner.owner_id.clone()
+        run_id: req.staging_destination.ownership.owner.run_id.value.clone()
+        fork_id: fork_id_opt
+        created_by_run: req.staging_destination.ownership.owner.run_id.value.clone()
+        resource_kind: .PostgresTemplate
+        resource_identity: dest_id.clone()
+        source_identity: config.source_identity.clone()
+        generation: req.fencing.generation
+        cluster_identity: spec.cluster_identity.clone()
+        database_name: spec.template_db_name.clone()
+        owner_role: spec.owner_role.clone()
+        checkpoint_id: req.checkpoint_id.value.clone()
+        schema_fingerprint: snap.schema_fingerprint.clone()
+        content_digest: snap.content_digest.clone()
+        verification_digest: verification_digest.clone()
+    }
+    marker.validate()?
+    let marker_json = marker.encode_json()
+    exec_comment_on_database(mut admin, spec.template_db_name, marker_json)?
+
+    // Re-verify live pg_database flags (datallowconn = false AND datistemplate = false)
+    // and persisted shobj_description before clearing the pre-create intent.
+    let .Some(live_info) = query_database_info(mut admin, spec.template_db_name)? else {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "verify_created_template"
+            reason: "newly created template '${spec.template_db_name}' missing from pg_database"
+        }
+    }
+    if live_info.allow_connections || live_info.is_template || live_info.owner_role != spec.owner_role {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "template '${spec.template_db_name}' failed live hardening verification (datallowconn=${live_info.allow_connections}, datistemplate=${live_info.is_template}, owner=${live_info.owner_role})"
+        }
+    }
+    if live_info.comment != .Some(marker_json) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "verify_created_template"
+            reason: "template '${spec.template_db_name}' live COMMENT ON DATABASE did not match written marker"
+        }
+    }
+
+    // Durable intent is now safely marked and verified; remove pending intent.
+    remove_pending_create_intent(config.state_dir, spec.template_db_name)?
+
+    let art = btm.core.ArtifactEntry {
+        artifact_id: "art_pg_tpl_${spec.artifact_seq}"
+        kind: .PostgresTemplate
+        logical_name: "postgres-primary"
+        relative_path: "db/${spec.template_db_name}.ref"
+        digest: verification_digest.clone()
+        size_bytes: live_info.size_bytes
+        required: true
+        verified: true
+        redacted: true
+        locator: .PostgresImmutableTemplate {
+            cluster_identity: spec.cluster_identity.clone()
+            database_name: spec.template_db_name.clone()
+            owner_role: spec.owner_role.clone()
+            ownership_generation: req.fencing.generation
+            allow_connections_disabled: true
+            is_template_flag_false: true
+            verification_digest: verification_digest.clone()
+        }
+        schema_fingerprint: .Some(snap.schema_fingerprint.clone())
+    }
+    art.validate()?
+    btm.core.CaptureOutcome.Captured {
+        artifact: art
+        schema_fingerprint: snap.schema_fingerprint
+    }
+}
+
+priv fn capture_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    req: btm.core.CaptureRequest,
+    art_seq: u64,
+    intent_seq: u64,
+) -> btm.core.CaptureOutcome needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let dest_id = req.staging_destination.destination_identity
+    let tpl_db_name = derive_managed_db_name(.PostgresTemplate, config.source_database, dest_id)
+    let owner_role = config.effective_template_owner_role()
+    let cluster_id = query_cluster_identity(mut admin)?
+
+    // Check live catalog for destination occupancy before creating.
+    if query_database_info(mut admin, tpl_db_name)? is .Some(existing) {
+        let occ_owner = if existing.comment is .Some(raw) {
+            match (try DatabaseOwnershipMarker.decode_json(raw)) {
+                .Ok(m) => m.owner_id
+                .Err(_) => existing.owner_role.clone()
+            }
+        } else {
+            existing.owner_role.clone()
+        }
+        return btm.core.CaptureOutcome.RefusedStagingOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: occ_owner
+            reason: "template destination database '$tpl_db_name' already exists"
+        }
+    }
+
+    // Record durable pre-create intent strictly BEFORE CREATE DATABASE so a crash in the
+    // creation -> COMMENT ON DATABASE window is diagnosable and recoverable.
+    let pending_intent = PendingCreateIntent {
+        intent_id: "pg_intent_tpl_${intent_seq}"
+        kind: .PostgresTemplate
+        cluster_identity: cluster_id.clone()
+        source_identity: config.source_identity.clone()
+        source_database: config.source_database.clone()
+        database_name: tpl_db_name.clone()
+        resource_identity: dest_id.clone()
+        owner_role: owner_role.clone()
+        ownership: req.staging_destination.ownership.clone()
+        checkpoint_id: req.checkpoint_id.value.clone()
+        created_by_run: req.staging_destination.ownership.owner.run_id.value.clone()
+        status: .PendingCreate
+    }
+    record_pending_create_intent(config.state_dir, pending_intent)?
+
+    // Execute CREATE DATABASE <tpl> TEMPLATE <src> OWNER <owner_role> directly via simple_query.
+    // Never opens a connection to source_database beforehand and NEVER terminates competing sessions.
+    match exec_create_database_from_template(mut admin, tpl_db_name, config.source_database, owner_role)? {
+        .ObjectInUse { sqlstate, message } => {
+            if (try query_database_info(mut admin, tpl_db_name)) is .Ok(.None) {
+                remove_pending_create_intent(config.state_dir, tpl_db_name)?
+            }
+            let observed = count_active_sessions(mut admin, config.source_database) ?? 0u64
+            let reported_count = if observed > 0u64 { observed } else { 1u64 }
+            return btm.core.CaptureOutcome.RefusedUnknownConnections {
+                unknown_connection_count: reported_count
+                reason: "PostgreSQL SQLSTATE $sqlstate (object_in_use) during CREATE DATABASE TEMPLATE: $message"
+            }
+        }
+        .AlreadyExists { .. } => {
+            remove_pending_create_intent(config.state_dir, tpl_db_name)?
+            return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: "unknown"
+                reason: "template destination database '$tpl_db_name' already exists (SQLSTATE 42P04)"
+            }
+        }
+        .Created => ()
+    }
+
+    let finalize_res = try finalize_captured_template(
+        config,
+        mut admin,
+        req,
+        CaptureFinalizeSpec {
+            cluster_identity: cluster_id
+            template_db_name: tpl_db_name.clone()
+            owner_role: owner_role.clone()
+            artifact_seq: art_seq
+        },
+    )
+    match finalize_res {
+        .Ok(out) => out
+        .Err(err) => {
+            rollback_unmarked_db_if_safe(config.state_dir, mut admin, tpl_db_name, owner_role)
+            fail err
+        }
+    }
+}
+
+priv struct ForkFinalizeSpec {
+    live_cluster_id: str
+    template_db_name: str
+    fork_db_name: str
+    fork_owner_role: str
+    artifact_id: str
+    artifact_schema: str
+    expected_content_digest: str
+    verification_digest: str
+}
+
+priv fn finalize_restored_fork(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    req: btm.core.RestoreRequest,
+    spec: ForkFinalizeSpec,
+) -> btm.core.RestoreOutcome needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let dest_id = req.destination.destination_identity
+    let fork_snap = inspect_database_snapshot(config, spec.fork_db_name, false)?
+    if fork_snap.schema_fingerprint != spec.artifact_schema
+        || fork_snap.content_digest != spec.expected_content_digest
+    {
+        rollback_unmarked_db_if_safe(config.state_dir, mut admin, spec.fork_db_name, spec.fork_owner_role)
+        return btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: spec.artifact_id.clone()
+            reason: "cloned fork schema or row content digest diverged from verified template digest"
+        }
+    }
+
+    // Explicit app-role database, schema, table, sequence, and default privilege grants.
+    grant_fork_app_privileges(config, mut admin, spec.fork_db_name)?
+
+    let fork_id_opt: Option<str> = if req.destination.ownership.owner.fork_id is .Some(fid) {
+        .Some(fid.value.clone())
+    } else {
+        .None
+    }
+    let fork_marker = DatabaseOwnershipMarker {
+        marker_version: OWNERSHIP_MARKER_VERSION
+        disposable: true
+        owner_id: req.destination.ownership.owner.owner_id.clone()
+        run_id: req.destination.ownership.owner.run_id.value.clone()
+        fork_id: fork_id_opt
+        created_by_run: req.destination.ownership.owner.run_id.value.clone()
+        resource_kind: .PostgresClone
+        resource_identity: dest_id.clone()
+        source_identity: config.source_identity.clone()
+        generation: req.fencing.generation
+        cluster_identity: spec.live_cluster_id.clone()
+        database_name: spec.fork_db_name.clone()
+        owner_role: spec.fork_owner_role.clone()
+        checkpoint_id: req.checkpoint_id.value.clone()
+        schema_fingerprint: fork_snap.schema_fingerprint.clone()
+        content_digest: fork_snap.content_digest.clone()
+        verification_digest: spec.verification_digest.clone()
+    }
+    fork_marker.validate()?
+    exec_comment_on_database(mut admin, spec.fork_db_name, fork_marker.encode_json())?
+    remove_pending_create_intent(config.state_dir, spec.fork_db_name)?
+
+    // Write and verify optional IsolationSentinel via app_role.
+    let sentinel_verified = false
+    if req.sentinel is .Some(s) {
+        let ok = write_and_verify_fork_sentinel(config, spec.fork_db_name, s)?
+        if !ok {
+            return btm.core.RestoreOutcome.SentinelMismatch {
+                sentinel_key: s.sentinel_key.clone()
+                reason: "isolation sentinel verification failed on fork '${spec.fork_db_name}'"
+            }
+        }
+        sentinel_verified = true
+    }
+
+    // Verify live readiness via separate app_role connection.
+    let ready = probe_database_select_one(config, spec.fork_db_name, true)
+    if !ready {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "verify_fork_readiness"
+            reason: "application role '${config.app_role.user}' could not execute readiness probe on fork '${spec.fork_db_name}'"
+        }
+    }
+
+    btm.core.RestoreOutcome.Restored {
+        destination_identity: dest_id.clone()
+        readiness: btm.core.ReadinessCheck {
+            target_identity: dest_id.clone()
+            ready: true
+            schema_fingerprint: fork_snap.schema_fingerprint
+            detail: "disposable PostgreSQL fork '${spec.fork_db_name}' cloned from immutable template '${spec.template_db_name}' with explicit app-role grants"
+        }
+        sentinel_verified
+    }
+}
+
+priv struct RestorePlanSpec {
+    locator_expectation: TemplateLocatorExpectation
+    wanted_schema_fingerprint: str
+    intent_seq: u64
+}
+
+priv fn restore_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    req: btm.core.RestoreRequest,
+    plan: RestorePlanSpec,
+) -> btm.core.RestoreOutcome needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let art = req.materialized.artifact
+    let dest_id = req.destination.destination_identity
+    let tpl_db_name = plan.locator_expectation.database_name
+    let art_schema = plan.locator_expectation.expected_schema_fingerprint
+    let verification_digest = plan.locator_expectation.verification_digest
+    let fork_db_name = derive_managed_db_name(.PostgresClone, config.source_database, dest_id)
+    let fork_owner_role = config.effective_template_owner_role()
+    let live_cluster_id = query_cluster_identity(mut admin)?
+
+    // 1. Verify ALL 7 template locator fields against LIVE pg_database + shobj_description + cluster_identity!
+    let tpl_chk = verify_live_template_locator(config, mut admin, plan.locator_expectation)?
+    if !tpl_chk.valid {
+        return btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art.artifact_id.clone()
+            reason: tpl_chk.reason
+        }
+    }
+
+    // 2. Enforce allow_schema_migration == false default strictly.
+    if plan.wanted_schema_fingerprint != art_schema && !req.allow_schema_migration {
+        return btm.core.RestoreOutcome.RefusedMigrationRequired {
+            current_schema: plan.wanted_schema_fingerprint.clone()
+            artifact_schema: art_schema.clone()
+            reason: "schema fingerprint mismatch requires explicit allow_schema_migration: true"
+        }
+    }
+
+    // 3. Check live destination occupancy & verified OwnershipHandoff.
+    if query_database_info(mut admin, fork_db_name)? is .Some(existing) {
+        let live_marker_opt: Option<DatabaseOwnershipMarker> = if existing.comment is .Some(raw) {
+            match (try DatabaseOwnershipMarker.decode_json(raw)) {
+                .Ok(m) => .Some(m)
+                .Err(_) => .None
+            }
+        } else {
+            .None
+        }
+        let .Some(live_marker) = live_marker_opt else {
+            if req.ownership_handoff.is_some() {
+                return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                    destination_identity: dest_id.clone()
+                    reason: "existing fork database '$fork_db_name' lost its canonical ownership marker; refusing handoff"
+                }
+            }
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: existing.owner_role.clone()
+                reason: "destination database '$fork_db_name' already exists without canonical ownership marker"
+            }
+        }
+        let ownership_intact = live_marker.cluster_identity == live_cluster_id
+            && live_marker.database_name == fork_db_name
+            && live_marker.owner_role == existing.owner_role
+            && live_marker.source_identity == config.source_identity
+            && (live_marker.resource_kind is .PostgresClone)
+            && live_marker.resource_identity == dest_id
+        if !ownership_intact {
+            if req.ownership_handoff.is_some() {
+                return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                    destination_identity: dest_id.clone()
+                    reason: "live fork database ownership or owner_role drifted; refusing handoff"
+                }
+            }
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: live_marker.owner_id.clone()
+                reason: "destination database '$fork_db_name' is occupied with drifted ownership"
+            }
+        }
+        let .Some(handoff) = req.ownership_handoff else {
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: live_marker.owner_id.clone()
+                reason: "disposable fork destination '$dest_id' is already occupied by '${live_marker.owner_id}'; explicit verified OwnershipHandoff required"
+            }
+        }
+        if !live_marker.to_ownership_marker().matches(handoff.previous_ownership) {
+            return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                destination_identity: dest_id.clone()
+                reason: "live fork ownership does not match ownership_handoff.previous_ownership"
+            }
+        }
+        // Drop old verified owned fork cleanly (plain DROP DATABASE, never terminating sessions).
+        match exec_drop_database(mut admin, fork_db_name)? {
+            .Dropped | .DoesNotExist => ()
+            .ObjectInUse { sqlstate, message } => {
+                return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                    destination_identity: dest_id.clone()
+                    current_owner_id: live_marker.owner_id.clone()
+                    reason: "existing fork database '$fork_db_name' has active connections (SQLSTATE $sqlstate: $message); refusing to evict"
+                }
+            }
+        }
+    }
+
+    // 4. Record durable pre-create intent BEFORE CREATE DATABASE <fork> TEMPLATE <tpl>.
+    let pending_intent = PendingCreateIntent {
+        intent_id: "pg_intent_fk_${plan.intent_seq}"
+        kind: .PostgresClone
+        cluster_identity: live_cluster_id.clone()
+        source_identity: config.source_identity.clone()
+        source_database: tpl_db_name.clone()
+        database_name: fork_db_name.clone()
+        resource_identity: dest_id.clone()
+        owner_role: fork_owner_role.clone()
+        ownership: req.destination.ownership.clone()
+        checkpoint_id: req.checkpoint_id.value.clone()
+        created_by_run: req.destination.ownership.owner.run_id.value.clone()
+        status: .PendingCreate
+    }
+    record_pending_create_intent(config.state_dir, pending_intent)?
+
+    match exec_create_database_from_template(mut admin, fork_db_name, tpl_db_name, fork_owner_role)? {
+        .Created => ()
+        .AlreadyExists { .. } => {
+            remove_pending_create_intent(config.state_dir, fork_db_name)?
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: "unknown"
+                reason: "fork database '$fork_db_name' concurrently created (SQLSTATE 42P04)"
+            }
+        }
+        .ObjectInUse { sqlstate, message } => {
+            remove_pending_create_intent(config.state_dir, fork_db_name)?
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "clone_from_template"
+                reason: "immutable template '$tpl_db_name' reported in use (SQLSTATE $sqlstate: $message)"
+            }
+        }
+    }
+
+    let finalize_res = try finalize_restored_fork(
+        config,
+        mut admin,
+        req,
+        ForkFinalizeSpec {
+            live_cluster_id
+            template_db_name: tpl_db_name.clone()
+            fork_db_name: fork_db_name.clone()
+            fork_owner_role: fork_owner_role.clone()
+            artifact_id: art.artifact_id.clone()
+            artifact_schema: art_schema.clone()
+            expected_content_digest: tpl_chk.content_digest
+            verification_digest: verification_digest.clone()
+        },
+    )
+    match finalize_res {
+        .Ok(out) => out
+        .Err(err) => {
+            rollback_unmarked_db_if_safe(config.state_dir, mut admin, fork_db_name, fork_owner_role)
+            fail err
+        }
+    }
+}
+
+priv fn cleanup_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    req: btm.core.CleanupRequest,
+    prev_cleaned: Option<btm.core.OwnershipMarker>,
+) -> btm.core.CleanupOutcome needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let rid = req.ownership.resource_identity
+    let live_cluster_id = query_cluster_identity(mut admin)?
+    let derived_name = derive_managed_db_name(req.ownership.resource_kind, config.source_database, rid)
+
+    // Re-query LIVE pg_database + shobj_description before trusting any cache!
+    let live_info_opt: Option<CatalogDbInfo> =
+        if query_database_info(mut admin, derived_name)? is .Some(info) {
+            .Some(info)
+        } else if find_database_by_resource_identity(mut admin, live_cluster_id, rid)? is .Some(info) {
+            .Some(info)
+        } else if is_valid_ident(rid) {
+            query_database_info(mut admin, rid)?
+        } else {
+            .None
+        }
+
+    let .Some(live_info) = live_info_opt else {
+        if prev_cleaned is .Some(prev_marker) && prev_marker.matches(req.ownership) {
+            return btm.core.CleanupOutcome.AlreadyCleaned {
+                resource_identity: rid.clone()
+            }
+        }
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "PostgreSQL database for '$rid' does not exist and was not previously owned by this adapter"
+        }
+    }
+
+    if is_reserved_database(live_info.database_name, config) {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "refusing to drop reserved or source database '${live_info.database_name}'"
+        }
+    }
+
+    let .Some(raw_comment) = live_info.comment else {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "database '${live_info.database_name}' has no canonical BTM ownership COMMENT ON DATABASE; refusing to drop foreign or unowned database"
+        }
+    }
+    let decoded_res = try DatabaseOwnershipMarker.decode_json(raw_comment)
+    let .Ok(live_marker) = decoded_res else {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "database '${live_info.database_name}' carries a non-BTM or corrupt COMMENT ON DATABASE; refusing to drop"
+        }
+    }
+
+    // Verify EVERY live ownership & catalog field BEFORE DROP DATABASE.
+    let live_matches = live_marker.cluster_identity == live_cluster_id
+        && live_marker.database_name == live_info.database_name
+        && live_marker.owner_role == live_info.owner_role
+        && live_marker.source_identity == config.source_identity
+        && live_marker.to_ownership_marker().matches(req.ownership)
+        && (!(req.ownership.resource_kind is .PostgresTemplate) || !live_info.is_template)
+
+    if !live_matches {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "live PostgreSQL ownership, owner_role ('${live_info.owner_role}'), or generation (${live_marker.generation}) drifted from presented OwnershipMarker; preserving database '${live_info.database_name}'"
+        }
+    }
+
+    // Plain DROP DATABASE (NEVER WITH (FORCE) — never evict active connections!).
+    match exec_drop_database(mut admin, live_info.database_name)? {
+        .Dropped => btm.core.CleanupOutcome.Cleaned {
+            resource_identity: rid.clone()
+        }
+        .DoesNotExist => btm.core.CleanupOutcome.AlreadyCleaned {
+            resource_identity: rid.clone()
+        }
+        .ObjectInUse { sqlstate, message } => btm.core.CleanupOutcome.TransientFailure {
+            record: btm.core.UnresolvedCleanupRecord {
+                resource_kind: req.ownership.resource_kind
+                resource_identity: rid.clone()
+                owner: req.ownership.owner.clone()
+                generation: req.ownership.generation
+                reason: "database '${live_info.database_name}' is in use (SQLSTATE $sqlstate: $message); refusing to terminate sessions"
+                cause: .TransientFailure {
+                    retryable: true
+                    retry_count: req.attempt_number
+                }
+            }
+        }
+    }
+}
+
+/// Real PostgreSQL 16 implementation of `btm.core.DbAdapter` over Blood's `pkg/pg`.
+///
+/// Maintains a dedicated administrative/maintenance connection strictly to
+/// `config.maintenance_database` (NEVER connected to `config.source_database`), separate from
+/// `config.app_role` connections used for application state, fork grants, and sentinel checks.
+pub layer DbAdapter.Postgres(
+    move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+): btm.core.DbAdapter needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} {
+    defer release_state_mutex(move state)
+    let admin_slot: std.sync.Mutex<Option<pg.Conn>> = std.sync.Mutex.new<Option<pg.Conn>>(.None)
+    defer close_admin_slot(move admin_slot)
+
+    fn describe(identity: str) -> btm.core.DbDescriptor fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_target_identity(identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "identity"
+                reason: "identity must be a valid canonical target identity"
+            }
+        }
+        let config = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try describe_with_admin(config, mut admin, identity)
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(v) => v
+            .Err(err) => fail err
+        }
+    }
+
+    fn is_ready(identity: str) -> btm.core.ReadinessCheck fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_target_identity(identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "identity"
+                reason: "identity must be a valid canonical target identity"
+            }
+        }
+        let config = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try is_ready_with_admin(config, mut admin, identity)
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(v) => v
+            .Err(err) => fail err
+        }
+    }
+
+    fn check_quiesce_readiness(
+        source_identity: str,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.DbQuiesceReadiness fails { btm.core.AdapterError } {
+        let (config, cur_gen) = std.sync.Shared.with_mutex(state) { st =>
+            (st.config.clone(), st.current_generation)
+        }
+        fencing.verify_against(config.source_identity, cur_gen)?
+        if source_identity != config.source_identity {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "check_quiesce_readiness source '$source_identity' does not match adapter source '${config.source_identity}'"
+            }
+        }
+        let admin_res = try checkout_admin_conn(admin_slot, config)
+        let .Ok(admin) = admin_res else {
+            return btm.core.DbQuiesceReadiness.Unavailable {
+                reason: "unable to reach PostgreSQL maintenance database '${config.maintenance_database}'"
+            }
+        }
+        let cnt_res = try count_active_sessions(mut admin, config.source_database)
+        checkin_admin_conn(admin_slot, move admin)
+        let conn_count = match cnt_res {
+            .Ok(c) => c
+            .Err(err) => fail err
+        }
+        if conn_count > 0 {
+            btm.core.DbQuiesceReadiness.RefusedUnknownConnections {
+                count: conn_count
+                reason: "detected $conn_count active or open session(s) connected to source database '${config.source_database}'; refusing to evict"
+            }
+        } else {
+            btm.core.DbQuiesceReadiness.ReadyToFreeze
+        }
+    }
+
+    fn capture(req: btm.core.CaptureRequest) -> btm.core.CaptureOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        let (config, art_seq, intent_seq) = std.sync.Shared.with_mutex(state) { mut st =>
+            btm.core.validate_adapter_capture_binding(
+                st.config.source_identity,
+                req.source_identity,
+                req.staging_destination,
+                req.fencing,
+                st.current_generation,
+                [.PostgresTemplate],
+            )?
+            let a_seq = st.next_art_seq
+            st.next_art_seq = a_seq + 1
+            let i_seq = st.next_intent_seq
+            st.next_intent_seq = i_seq + 1
+            (st.config.clone(), a_seq, i_seq)
+        }
+        let dest_id = req.staging_destination.destination_identity
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try capture_with_admin(config, mut admin, req, art_seq, intent_seq)
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(outcome) => {
+                if outcome is .Captured { .. } {
+                    std.sync.Shared.with_mutex(state) { mut st =>
+                        let _ = st.cleaned_history.remove(dest_id)
+                    }
+                }
+                outcome
+            }
+            .Err(err) => fail err
+        }
+    }
+
+    fn validate_artifact(
+        artifact: btm.core.ArtifactEntry,
+    ) -> btm.core.ArtifactValidation fails { btm.core.AdapterError } {
+        btm.core.validate_artifact_for_adapter(artifact, [.PostgresTemplate])?
+        let .Some(schema_fp) = artifact.schema_fingerprint else {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "artifact.schema_fingerprint"
+                reason: "PostgresTemplate artifact missing required schema_fingerprint"
+            }
+        }
+        let .PostgresImmutableTemplate {
+            cluster_identity,
+            database_name,
+            owner_role,
+            ownership_generation,
+            allow_connections_disabled,
+            is_template_flag_false,
+            verification_digest,
+        } = artifact.locator else {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "artifact.locator"
+                reason: "PostgresTemplate artifact requires ArtifactLocator.PostgresImmutableTemplate"
+            }
+        }
+        let config = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try verify_live_template_locator(
+            config,
+            mut admin,
+            TemplateLocatorExpectation {
+                cluster_identity: cluster_identity.clone()
+                database_name: database_name.clone()
+                owner_role: owner_role.clone()
+                ownership_generation
+                allow_connections_disabled
+                is_template_flag_false
+                verification_digest: verification_digest.clone()
+                expected_artifact_digest: artifact.digest.clone()
+                expected_schema_fingerprint: schema_fp.clone()
+            },
+        )
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(chk) => btm.core.ArtifactValidation {
+                artifact_id: artifact.artifact_id.clone()
+                valid: chk.valid
+                computed_digest: chk.computed_digest
+                schema_fingerprint: chk.schema_fingerprint
+                reason: chk.reason
+            }
+            .Err(err) => fail err
+        }
+    }
+
+    fn restore_to_disposable(
+        req: btm.core.RestoreRequest,
+    ) -> btm.core.RestoreOutcome fails { btm.core.AdapterError } {
+        let (config, cur_gen, intent_seq) = std.sync.Shared.with_mutex(state) { mut st =>
+            let i_seq = st.next_intent_seq
+            st.next_intent_seq = i_seq + 1
+            (st.config.clone(), st.current_generation, i_seq)
+        }
+        if btm.core.check_adapter_restore_preconditions(
+            config.source_identity,
+            req.expected_source_identity,
+            req.destination,
+            req.fencing,
+            cur_gen,
+            [.PostgresClone],
+            req.ownership_handoff,
+        )? is .Some(refusal) {
+            return refusal
+        }
+        let art = req.materialized.artifact
+        btm.core.validate_artifact_for_adapter(art, [.PostgresTemplate])?
+
+        let .Some(art_schema) = art.schema_fingerprint else {
+            return btm.core.RestoreOutcome.MissingSchemaEvidence {
+                artifact_id: art.artifact_id.clone()
+                reason: "artifact missing required schema_fingerprint"
+            }
+        }
+        let .Some(want_schema) = req.expected_schema_fingerprint else {
+            return btm.core.RestoreOutcome.MissingSchemaEvidence {
+                artifact_id: art.artifact_id.clone()
+                reason: "expected_schema_fingerprint must be supplied so schema drift cannot be bypassed"
+            }
+        }
+        if req.materialized.checkpoint_id != req.checkpoint_id {
+            return btm.core.RestoreOutcome.IntegrityFailed {
+                artifact_id: art.artifact_id.clone()
+                reason: "materialized checkpoint_id does not match restore request checkpoint_id"
+            }
+        }
+        let .PostgresImmutableTemplate {
+            cluster_identity,
+            database_name: tpl_db_name,
+            owner_role: tpl_owner_role,
+            ownership_generation: tpl_owner_gen,
+            allow_connections_disabled,
+            is_template_flag_false,
+            verification_digest,
+        } = req.materialized.source else {
+            return btm.core.RestoreOutcome.IntegrityFailed {
+                artifact_id: art.artifact_id.clone()
+                reason: "PostgreSQL restore requires PublishedArtifactSource.PostgresImmutableTemplate"
+            }
+        }
+        let expected_loc = btm.core.ArtifactLocator.PostgresImmutableTemplate {
+            cluster_identity: cluster_identity.clone()
+            database_name: tpl_db_name.clone()
+            owner_role: tpl_owner_role.clone()
+            ownership_generation: tpl_owner_gen
+            allow_connections_disabled
+            is_template_flag_false
+            verification_digest: verification_digest.clone()
+        }
+        if art.locator != expected_loc {
+            return btm.core.RestoreOutcome.IntegrityFailed {
+                artifact_id: art.artifact_id.clone()
+                reason: "materialized PostgresImmutableTemplate diverges from artifact.locator"
+            }
+        }
+
+        // Validate optional sentinel identities up front before touching any DB.
+        let dest_id = req.destination.destination_identity
+        if req.sentinel is .Some(s) {
+            s.validate()?
+            if s.source_identity != config.source_identity || s.fork_identity != dest_id {
+                return btm.core.RestoreOutcome.SentinelMismatch {
+                    sentinel_key: s.sentinel_key.clone()
+                    reason: "sentinel source_identity or fork_identity does not match restore target"
+                }
+            }
+        }
+
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try restore_with_admin(
+            config,
+            mut admin,
+            req,
+            RestorePlanSpec {
+                locator_expectation: TemplateLocatorExpectation {
+                    cluster_identity: cluster_identity.clone()
+                    database_name: tpl_db_name.clone()
+                    owner_role: tpl_owner_role.clone()
+                    ownership_generation: tpl_owner_gen
+                    allow_connections_disabled
+                    is_template_flag_false
+                    verification_digest: verification_digest.clone()
+                    expected_artifact_digest: art.digest.clone()
+                    expected_schema_fingerprint: art_schema.clone()
+                }
+                wanted_schema_fingerprint: want_schema.clone()
+                intent_seq
+            },
+        )
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(outcome) => {
+                if outcome is .Restored { .. } {
+                    let updated_q: Option<btm.core.PersistedParticipantRecoveryState> =
+                        std.sync.Shared.with_mutex(state) { mut st =>
+                            let _ = st.cleaned_history.remove(dest_id)
+                            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
+                                st.current_generation = req.fencing.generation
+                                .Some(st.to_persisted_quiescence())
+                            } else {
+                                .None
+                            }
+                        }
+                    if updated_q is .Some(q_state) {
+                        let q_path = quiescence_state_path(config.state_dir)
+                        if (try std.sys.Fs.exists(q_path)) is .Ok(true) {
+                            save_persisted_quiescence_state(config.state_dir, q_state)?
+                        }
+                    }
+                }
+                outcome
+            }
+            .Err(err) => fail err
+        }
+    }
+
+    fn verify_isolation_sentinel(
+        sentinel: btm.core.IsolationSentinel,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.SentinelVerification fails { btm.core.AdapterError } {
+        sentinel.validate()?
+        let (config, cur_gen) = std.sync.Shared.with_mutex(state) { st =>
+            (st.config.clone(), st.current_generation)
+        }
+        fencing.verify_against(config.source_identity, cur_gen)?
+        if sentinel.source_identity != config.source_identity {
+            return btm.core.SentinelVerification {
+                sentinel_key: sentinel.sentinel_key.clone()
+                verified: false
+                observed_fork_identity: sentinel.fork_identity.clone()
+                source_untouched: true
+                reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source '${config.source_identity}'"
+            }
+        }
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let lookup_res: Result<Option<CatalogDbInfo>, btm.core.AdapterError> = try {
+            let cluster_id = query_cluster_identity(mut admin)?
+            .Ok(resolve_live_db_info(config, mut admin, cluster_id, sentinel.fork_identity)?)
+        } catch {
+            err => .Err(err)
+        }
+        checkin_admin_conn(admin_slot, move admin)
+        let info_opt = match lookup_res {
+            .Ok(v) => v
+            .Err(err) => fail err
+        }
+        let .Some(fork_info) = info_opt else {
+            return btm.core.SentinelVerification {
+                sentinel_key: sentinel.sentinel_key.clone()
+                verified: false
+                observed_fork_identity: sentinel.fork_identity.clone()
+                source_untouched: true
+                reason: "fork database not found for '${sentinel.fork_identity}'"
+            }
+        }
+        if fork_info.database_name == config.source_database {
+            return btm.core.SentinelVerification {
+                sentinel_key: sentinel.sentinel_key.clone()
+                verified: false
+                observed_fork_identity: sentinel.fork_identity.clone()
+                source_untouched: false
+                reason: "fork database resolves to source database"
+            }
+        }
+        let (fork_ok, source_untouched, reason) = query_sentinel_isolation(config, fork_info.database_name, sentinel)?
+        btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: fork_ok && source_untouched
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason
+        }
+    }
+
+    fn diff_state(
+        left_identity: str,
+        right_identity: str,
+    ) -> btm.core.DbDiffSummary fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_target_identity(left_identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "left_identity"
+                reason: "left_identity must be a valid canonical target identity"
+            }
+        }
+        if !bdev.contract.is_valid_target_identity(right_identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "right_identity"
+                reason: "right_identity must be a valid canonical target identity"
+            }
+        }
+        let config = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let resolve_res: Result<(CatalogDbInfo, CatalogDbInfo), btm.core.AdapterError> = try {
+            let cluster_id = query_cluster_identity(mut admin)?
+            let .Some(l_info) = resolve_live_db_info(config, mut admin, cluster_id, left_identity)? else {
+                fail btm.core.AdapterError.NotFound { resource: left_identity.clone() }
+            }
+            let .Some(r_info) = resolve_live_db_info(config, mut admin, cluster_id, right_identity)? else {
+                fail btm.core.AdapterError.NotFound { resource: right_identity.clone() }
+            }
+            .Ok((l_info, r_info))
+        } catch {
+            err => .Err(err)
+        }
+        checkin_admin_conn(admin_slot, move admin)
+        let (left_info, right_info) = match resolve_res {
+            .Ok(pair) => pair
+            .Err(err) => fail err
+        }
+        if !left_info.allow_connections {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot diff immutable template '${left_info.database_name}' (datallowconn=false); clone to a disposable fork first"
+            }
+        }
+        if !right_info.allow_connections {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot diff immutable template '${right_info.database_name}' (datallowconn=false); clone to a disposable fork first"
+            }
+        }
+        if left_info.database_name == right_info.database_name {
+            let _ = inspect_database_snapshot(config, left_info.database_name, false)?
+            return btm.core.DbDiffSummary {
+                left_identity: left_identity.clone()
+                right_identity: right_identity.clone()
+                schema_equal: true
+                entries: []
+            }
+        }
+        let left_snap = inspect_database_snapshot(config, left_info.database_name, false)?
+        let right_snap = inspect_database_snapshot(config, right_info.database_name, false)?
+        compute_diff_summary(left_identity, left_snap, right_identity, right_snap)
+    }
+
+    fn cleanup_owned(
+        req: btm.core.CleanupRequest,
+    ) -> btm.core.CleanupOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        let (config, cur_gen, prev_cleaned) = std.sync.Shared.with_mutex(state) { st =>
+            (st.config.clone(), st.current_generation, st.cleaned_history.lookup(req.ownership.resource_identity))
+        }
+        req.fencing.verify_against(config.source_identity, cur_gen)?
+        if !(req.ownership.resource_kind is .PostgresTemplate | .PostgresClone) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "cleanup.ownership.resource_kind"
+                reason: "PostgreSQL adapter cleanup requires PostgresTemplate or PostgresClone"
+            }
+        }
+        let rid = req.ownership.resource_identity
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let res = try cleanup_with_admin(config, mut admin, req, prev_cleaned)
+        checkin_admin_conn(admin_slot, move admin)
+        match res {
+            .Ok(outcome) => {
+                if outcome is .Cleaned { .. } {
+                    std.sync.Shared.with_mutex(state) { mut st =>
+                        st.cleaned_history.insert(rid.clone(), req.ownership.clone())
+                    }
+                }
+                outcome
+            }
+            .Err(err) => fail err
+        }
+    }
+}
+
+/// Real PostgreSQL 16 implementation of `btm.core.QuiescenceParticipant`
+/// (`BarrierParticipantKind.Database`) backed by live read-only `pg_stat_activity` inspection
+/// over a dedicated maintenance connection and atomic on-disk `PersistedParticipantRecoveryState`.
+pub layer QuiescenceParticipant.Postgres(
+    move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+): btm.core.QuiescenceParticipant needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} {
+    defer release_state_mutex(move state)
+    let admin_slot: std.sync.Mutex<Option<pg.Conn>> = std.sync.Mutex.new<Option<pg.Conn>>(.None)
+    defer close_admin_slot(move admin_slot)
+
+    fn participant_id() -> str fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st => st.config.participant_id.clone() }
+    }
+
+    fn participant_kind() -> btm.core.BarrierParticipantKind fails { btm.core.AdapterError } {
+        .Database
+    }
+
+    fn freeze(
+        req: btm.core.QuiescenceRequest,
+    ) -> btm.core.QuiescenceOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        let (config, cur_gen, already_frozen, active_id) = std.sync.Shared.with_mutex(state) { st =>
+            req.fencing.verify_against(st.config.source_identity, st.current_generation)?
+            if req.participant_id != st.config.participant_id
+                || !(req.persisted_intent.participant_kind is .Database)
+            {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "quiescence request participant mismatch for '${st.config.participant_id}'"
+                }
+            }
+            let act = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
+            (st.config.clone(), st.current_generation, st.frozen, act)
+        }
+        if already_frozen {
+            return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+                active_token_id: active_id
+                reason: "PostgreSQL participant '${config.participant_id}' is already frozen; refusing to overwrite active token"
+            }
+        }
+
+        // Read-only live PostgreSQL readiness check on dedicated maintenance connection.
+        let admin_res = try checkout_admin_conn(admin_slot, config)
+        let .Ok(admin) = admin_res else {
+            return btm.core.QuiescenceOutcome.Unavailable {
+                reason: "unable to connect to PostgreSQL maintenance database '${config.maintenance_database}'"
+            }
+        }
+        let active_res = try count_active_sessions(mut admin, config.source_database)
+        checkin_admin_conn(admin_slot, move admin)
+        let active_count = match active_res {
+            .Ok(c) => c
+            .Err(err) => {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "failed to inspect PostgreSQL sessions: $err"
+                }
+            }
+        }
+        if active_count > 0 {
+            return btm.core.QuiescenceOutcome.RefusedActiveWork {
+                active_count
+                reason: "detected $active_count active or open session(s) on PostgreSQL source database '${config.source_database}'; refusing to evict"
+            }
+        }
+
+        // Compute wall timestamp in milliseconds (> 0).
+        let wall_ns = std.sys.Clock.wall().ns
+        let wall_ms: u64 = if wall_ns > 0i64 {
+            let ms = (wall_ns / 1_000_000i64).to_u64()
+            if ms == 0u64 { 1u64 } else { ms }
+        } else {
+            1735200000001u64
+        }
+
+        let (tok, persisted_snapshot) = std.sync.Shared.with_mutex(state) { mut st =>
+            if st.frozen {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "participant '${st.config.participant_id}' became frozen concurrently"
+                }
+            }
+            let seq = st.next_token_seq
+            let pid_digest = btm.core.sha256_str_digest(st.config.participant_id)
+            let pid_short = pid_digest[7..23]
+            let tok_id = "qtok_${pid_short}_g${cur_gen}_s${seq}"
+            let token = btm.core.QuiescenceRecoveryToken {
+                token_id: tok_id
+                barrier_id: req.barrier_id.clone()
+                participant_id: st.config.participant_id.clone()
+                participant_kind: .Database
+                target_identity: st.config.source_identity.clone()
+                persisted_intent_id: req.persisted_intent.intent_id.clone()
+                persisted_intent_digest: req.persisted_intent.intent_digest.clone()
+                fencing: req.fencing.clone()
+                frozen_at_ms: wall_ms + seq
+            }
+            token.validate()?
+            let next_persisted = btm.core.PersistedParticipantRecoveryState {
+                participant_id: st.config.participant_id.clone()
+                participant_kind: .Database
+                target_identity: st.config.source_identity.clone()
+                persisted_generation: st.current_generation
+                next_token_seq: seq + 1
+                frozen: true
+                active_token: .Some(token.clone())
+                last_resumed_token: st.last_resumed_token.clone()
+                ownership_lost: st.ownership_lost
+            }
+            next_persisted.validate()?
+            (token, next_persisted)
+        }
+
+        // Persist durably BEFORE committing in-memory freeze state.
+        save_persisted_quiescence_state(config.state_dir, persisted_snapshot)?
+
+        std.sync.Shared.with_mutex(state) { mut st =>
+            st.next_token_seq = persisted_snapshot.next_token_seq
+            st.frozen = true
+            st.active_token = .Some(tok.clone())
+        }
+        btm.core.QuiescenceOutcome.Frozen { recovery_token: tok }
+    }
+
+    fn resume(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        let (config, decision, next_persist) = std.sync.Shared.with_mutex(state) { st =>
+            fencing.verify_against(st.config.source_identity, st.current_generation)?
+            if st.ownership_lost {
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.config.participant_id.clone()
+                        reason: "PostgreSQL participant ownership lost before resume"
+                    },
+                    Option<btm.core.PersistedParticipantRecoveryState>.None,
+                )
+            }
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return (
+                        st.config.clone(),
+                        btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                            participant_id: st.config.participant_id.clone()
+                            reason: "frozen participant missing active recovery token"
+                        },
+                        Option<btm.core.PersistedParticipantRecoveryState>.None,
+                    )
+                }
+                if !token.matches_binding(active) || active.fencing.holder_id != fencing.holder_id {
+                    return (
+                        st.config.clone(),
+                        btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                            participant_id: st.config.participant_id.clone()
+                            reason: "presented recovery token does not match active freeze token '${active.token_id}'"
+                        },
+                        Option<btm.core.PersistedParticipantRecoveryState>.None,
+                    )
+                }
+                let next_p = btm.core.PersistedParticipantRecoveryState {
+                    participant_id: st.config.participant_id.clone()
+                    participant_kind: .Database
+                    target_identity: st.config.source_identity.clone()
+                    persisted_generation: st.current_generation
+                    next_token_seq: st.next_token_seq
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .Some(active.clone())
+                    ownership_lost: st.ownership_lost
+                }
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.Resumed { token: active.clone() },
+                    .Some(next_p),
+                )
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() },
+                    Option<btm.core.PersistedParticipantRecoveryState>.None,
+                )
+            }
+            (
+                st.config.clone(),
+                btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                    participant_id: st.config.participant_id.clone()
+                    reason: "token does not match active or last-resumed freeze token"
+                },
+                Option<btm.core.PersistedParticipantRecoveryState>.None,
+            )
+        }
+
+        if next_persist is .Some(persisted) {
+            save_persisted_quiescence_state(config.state_dir, persisted)?
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.frozen = false
+                st.last_resumed_token = persisted.last_resumed_token.clone()
+                st.active_token = .None
+            }
+        }
+        decision
+    }
+
+    fn reconcile_after_restart(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        let (config, decision, next_persist) = std.sync.Shared.with_mutex(state) { st =>
+            fencing.verify_against(st.config.source_identity, st.current_generation)?
+            if fencing.generation <= token.fencing.generation {
+                fail btm.core.AdapterError.StaleGeneration {
+                    target_identity: st.config.source_identity.clone()
+                    expected: token.fencing.generation + 1
+                    actual: fencing.generation
+                }
+            }
+            if st.ownership_lost {
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.config.participant_id.clone()
+                        reason: "PostgreSQL participant ownership lost across restart"
+                    },
+                    Option<btm.core.PersistedParticipantRecoveryState>.None,
+                )
+            }
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return (
+                        st.config.clone(),
+                        btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                            participant_id: st.config.participant_id.clone()
+                            reason: "deserialized frozen state missing active token"
+                        },
+                        Option<btm.core.PersistedParticipantRecoveryState>.None,
+                    )
+                }
+                if !token.matches_binding(active) {
+                    return (
+                        st.config.clone(),
+                        btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                            participant_id: st.config.participant_id.clone()
+                            reason: "restart token does not match persisted active freeze token"
+                        },
+                        Option<btm.core.PersistedParticipantRecoveryState>.None,
+                    )
+                }
+                let next_p = btm.core.PersistedParticipantRecoveryState {
+                    participant_id: st.config.participant_id.clone()
+                    participant_kind: .Database
+                    target_identity: st.config.source_identity.clone()
+                    persisted_generation: st.current_generation
+                    next_token_seq: st.next_token_seq
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .Some(active.clone())
+                    ownership_lost: st.ownership_lost
+                }
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.Resumed { token: active.clone() },
+                    .Some(next_p),
+                )
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return (
+                    st.config.clone(),
+                    btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() },
+                    Option<btm.core.PersistedParticipantRecoveryState>.None,
+                )
+            }
+            (
+                st.config.clone(),
+                btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                    participant_id: st.config.participant_id.clone()
+                    reason: "restart token does not match persisted active or already-reconciled token"
+                },
+                Option<btm.core.PersistedParticipantRecoveryState>.None,
+            )
+        }
+
+        // Also reconcile any pending pre-create intents on restart recovery.
+        let admin = checkout_admin_conn(admin_slot, config)?
+        let intent_res = try reconcile_pending_creates_with_conn(config, mut admin)
+        checkin_admin_conn(admin_slot, move admin)
+        if intent_res is .Err(err) {
+            fail err
+        }
+
+        if next_persist is .Some(persisted) {
+            save_persisted_quiescence_state(config.state_dir, persisted)?
+            std.sync.Shared.with_mutex(state) { mut st =>
+                st.frozen = false
+                st.last_resumed_token = persisted.last_resumed_token.clone()
+                st.active_token = .None
+            }
+        }
+        decision
+    }
+}

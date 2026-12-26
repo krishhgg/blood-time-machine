@@ -2,33 +2,38 @@
 """Isolated end-to-end verification helper for Blood Time Machine (bdev-tm).
 
 Implements the pstack verification lifecycle for the bdev-tm CLI:
-  - launch:  Build bdev-tm into an owned <run-dir>/bin/bdev-tm without touching
-             any developer ./bdev-tm binary or working-tree files at repo root.
-  - doctor:  Read-only readiness check verifying revision, binary SHA-256,
-             version JSON contract conformance, and zero mutations.
-  - drive:   Exercise mapped CLI feature groups in text and --json modes with
-             per-invocation SHA-256 content fingerprinting and independent
-             JSON Schema Draft 2020-12 validation.
-  - exec:    Run a single isolated bdev-tm command with full fingerprinting and
-             sanitized proof capture.
-  - cleanup: Remove <run-dir> safely (requiring its run ownership marker) while
-             preserving --evidence-dir untouched.
+  - launch:  Atomically claim a fresh <run-dir> and <evidence-dir>, build bdev-tm
+             into <run-dir>/bin/bdev-tm without touching repo-root ./bdev-tm or
+             human edits, and clean up partial <run-dir> on build failure.
+  - doctor:  Read-only readiness check verifying ownership, HEAD revision, binary
+             SHA-256, version JSON contract conformance, and zero mutations.
+  - drive:   Exercise all mapped CLI feature groups (120 cases, 82 JSON schema
+             checks) in text and --json/--format json modes with per-invocation
+             SHA-256 content fingerprinting and pre-write hygiene gating.
+  - exec:    Run a single isolated bdev-tm command with HEAD verification,
+             optional --expect-exit/--expect-json assertions, timeout capture,
+             and strict single-component --case path validation.
+  - cleanup: Re-verify non-symlink (st_dev, st_ino) and run_id ownership before
+             deleting <run-dir> while preserving <evidence-dir>.
   - all:     Run launch -> doctor -> drive inside try/finally so cleanup always
-             removes <run-dir> on both success and failure while preserving proof.
+             removes only a run directory claimed by this invocation.
 """
 
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
 import traceback
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -54,7 +59,46 @@ EXPECTED_CONTRACT_NAME = "blood-suite/v1"
 EXPECTED_SCHEMA_VERSION = "1.0.0"
 
 RUN_MARKER_FILENAME = ".btm-verify-run.json"
+RUN_MARKER_KIND = "blood-time-machine-verify-run"
+RUN_MARKER_VERSION = 2
+
+EVIDENCE_MARKER_FILENAME = ".btm-verify-evidence.json"
+EVIDENCE_MARKER_KIND = "blood-time-machine-verify-evidence"
+EVIDENCE_MARKER_VERSION = 1
+
 LOGICAL_BINARY_PATH = "<run-dir>/bin/bdev-tm"
+
+CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\Z")
+RUN_ID_RE = re.compile(r"^run_[0-9a-f]{24}\Z")
+
+# Documented safe exclusion list for working-tree fingerprinting: excludes git
+# internals and compiler/tool build caches while hashing all tracked, modified,
+# and untracked source/user files (including any repo-root ./bdev-tm binary).
+REPO_EXCLUDED_DIR_NAMES = frozenset(
+    {
+        ".git",
+        ".blood",
+        "__pycache__",
+        "node_modules",
+        ".pnpm-store",
+    }
+)
+REPO_EXCLUDED_TOP_LEVEL_DIRS = frozenset({"target", "build", "dist", "out"})
+REPO_EXCLUDED_FILE_SUFFIXES = (".k2", ".pyc")
+
+ALLOWED_EVIDENCE_TOP_LEVEL_ENTRIES = frozenset(
+    {
+        EVIDENCE_MARKER_FILENAME,
+        "launch.json",
+        "doctor.json",
+        "cleanup.json",
+        "summary.json",
+        "summary.md",
+        "hygiene-block.json",
+        "features",
+        "exec",
+    }
+)
 
 PLANNED_COMMANDS = [
     "save",
@@ -80,11 +124,19 @@ FEATURE_IDS = [
 
 
 class VerificationError(RuntimeError):
-    """Raised when a verification lifecycle check fails."""
+    """Raised when a verification lifecycle or safety check fails."""
+
+
+class HygieneBlockError(VerificationError):
+    """Raised when the pre-write hygiene gate blocks a raw leak before persistence."""
 
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def new_run_id() -> str:
+    return f"run_{uuid.uuid4().hex[:24]}"
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -102,6 +154,79 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def validate_case_id(case_id: str) -> str:
+    """Enforce strict single-component case identifiers (no traversal or separators)."""
+    if (
+        not case_id
+        or "\x00" in case_id
+        or "/" in case_id
+        or "\\" in case_id
+        or ".." in case_id
+        or not CASE_ID_RE.fullmatch(case_id)
+    ):
+        raise VerificationError(
+            "Invalid --case identifier: must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..' or path separators"
+        )
+    return case_id
+
+
+def _normalize_darwin_system_prefix(path: Path) -> Path:
+    """Map macOS root-level /tmp and /var system symlinks to /private/* before walking."""
+    if sys.platform != "darwin":
+        return path
+    parts = path.parts
+    if len(parts) >= 2 and parts[0] == "/" and parts[1] in {"tmp", "var"}:
+        root_link = Path("/") / parts[1]
+        try:
+            if root_link.is_symlink() and os.readlink(root_link) == f"private/{parts[1]}":
+                return Path("/private", *parts[1:])
+        except OSError:
+            pass
+    return path
+
+
+def _assert_no_symlink_in_path(raw_path: Path, label: str) -> Path:
+    """Reject symlinks at the target path or any existing parent component."""
+    if "\x00" in str(raw_path):
+        raise VerificationError(f"Refusing NUL byte in {label}")
+    if ".." in raw_path.parts:
+        raise VerificationError(f"Refusing '..' component in {label}")
+
+    abs_path = Path(os.path.abspath(str(raw_path)))
+    checked_path = _normalize_darwin_system_prefix(abs_path)
+
+    cur = Path("/")
+    for part in checked_path.parts[1:]:
+        cur = cur / part
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise VerificationError(f"Refusing symlink component in {label}")
+    return checked_path
+
+
+def assert_tree_has_no_symlinks(root: Path, label: str) -> None:
+    """Walk an existing directory tree without following symlinks and reject any symlink."""
+    if not os.path.lexists(root):
+        return
+    root_st = os.lstat(root)
+    if stat.S_ISLNK(root_st.st_mode):
+        raise VerificationError(f"Refusing symlinked {label}")
+    if not stat.S_ISDIR(root_st.st_mode):
+        return
+
+    stack = [root]
+    while stack:
+        current = stack.pop()
+        with os.scandir(current) as it:
+            for entry in it:
+                st = os.lstat(entry.path)
+                if stat.S_ISLNK(st.st_mode):
+                    raise VerificationError(f"Refusing symlink inside {label}")
+                if stat.S_ISDIR(st.st_mode):
+                    stack.append(Path(entry.path))
+
+
 def is_same_or_child(path: Path, base: Path) -> bool:
     resolved_path = path.resolve()
     resolved_base = base.resolve()
@@ -114,22 +239,25 @@ def _forbidden_roots() -> set[Path]:
         Path.home().resolve(),
         Path(tempfile.gettempdir()).resolve(),
     }
-    for candidate in ("/tmp", "/var/tmp", "/private/tmp"):
+    for candidate in ("/tmp", "/var/tmp", "/private/tmp", "/private/var/tmp"):
         p = Path(candidate)
         if p.exists():
             roots.add(p.resolve())
     return roots
 
 
-def validate_directory_boundaries(run_dir: Path, evidence_dir: Path) -> tuple[Path, Path]:
-    """Fail-closed validation ensuring run_dir and evidence_dir are safe and disjoint."""
-    if os.path.lexists(run_dir) and run_dir.is_symlink():
-        raise VerificationError("Refusing to use a symlink as --run-dir")
-    if os.path.lexists(evidence_dir) and evidence_dir.is_symlink():
-        raise VerificationError("Refusing to use a symlink as --evidence-dir")
+def validate_directory_boundaries(
+    run_dir: Path,
+    evidence_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[Path, Path]:
+    """Fail-closed validation ensuring run_dir and evidence_dir are safe, non-symlink, and disjoint."""
+    checked_run = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    checked_evidence = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
 
-    resolved_run = run_dir.resolve()
-    resolved_evidence = evidence_dir.resolve()
+    resolved_run = checked_run.resolve()
+    resolved_evidence = checked_evidence.resolve()
+    resolved_repo = repo_root.resolve()
     forbidden = _forbidden_roots()
 
     if resolved_run in forbidden:
@@ -137,31 +265,36 @@ def validate_directory_boundaries(run_dir: Path, evidence_dir: Path) -> tuple[Pa
     if resolved_evidence in forbidden:
         raise VerificationError("Refusing unsafe top-level directory as --evidence-dir")
 
-    if is_same_or_child(resolved_run, REPO_ROOT) or is_same_or_child(REPO_ROOT, resolved_run):
+    if is_same_or_child(resolved_run, resolved_repo) or is_same_or_child(resolved_repo, resolved_run):
         raise VerificationError("--run-dir must be outside the repository working tree")
-    if is_same_or_child(resolved_evidence, REPO_ROOT) or is_same_or_child(REPO_ROOT, resolved_evidence):
+    if is_same_or_child(resolved_evidence, resolved_repo) or is_same_or_child(resolved_repo, resolved_evidence):
         raise VerificationError("--evidence-dir must be outside the repository working tree")
 
     if is_same_or_child(resolved_evidence, resolved_run) or is_same_or_child(resolved_run, resolved_evidence):
         raise VerificationError("--evidence-dir and --run-dir must be strictly disjoint")
 
-    return resolved_run, resolved_evidence
+    return checked_run, checked_evidence
 
 
-def sanitize_text(text: str, run_dir: Path, evidence_dir: Path) -> str:
-    """Replace local filesystem paths with logical placeholders so evidence stays sanitized."""
-    replacements: list[tuple[str, str]] = []
+def sanitize_text(
+    text: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> str:
+    """Replace local filesystem paths with logical placeholders before inspection."""
     candidates = [
         (str(run_dir), "<run-dir>"),
         (str(run_dir.resolve()), "<run-dir>"),
         (str(evidence_dir), "<evidence-dir>"),
         (str(evidence_dir.resolve()), "<evidence-dir>"),
-        (str(REPO_ROOT), "<repo-root>"),
-        (str(REPO_ROOT.resolve()), "<repo-root>"),
+        (str(repo_root), "<repo-root>"),
+        (str(repo_root.resolve()), "<repo-root>"),
         (str(Path.home()), "<home>"),
         (str(Path.home().resolve()), "<home>"),
     ]
     seen: set[str] = set()
+    replacements: list[tuple[str, str]] = []
     for raw, label in sorted(candidates, key=lambda item: len(item[0]), reverse=True):
         if raw and raw not in seen:
             seen.add(raw)
@@ -173,10 +306,434 @@ def sanitize_text(text: str, run_dir: Path, evidence_dir: Path) -> str:
     return out
 
 
-def write_json(path: Path, payload: Any) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    rendered = json.dumps(payload, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
-    path.write_text(rendered, encoding="utf-8")
+def sanitize_value(
+    value: Any,
+    run_dir: Path,
+    evidence_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> Any:
+    if isinstance(value, str):
+        return sanitize_text(value, run_dir, evidence_dir, repo_root)
+    if isinstance(value, list):
+        return [sanitize_value(item, run_dir, evidence_dir, repo_root) for item in value]
+    if isinstance(value, dict):
+        return {
+            sanitize_text(str(k), run_dir, evidence_dir, repo_root): sanitize_value(
+                v, run_dir, evidence_dir, repo_root
+            )
+            for k, v in value.items()
+        }
+    return value
+
+
+def _open_dir_nofollow(path: Path, label: str) -> tuple[int, os.stat_result]:
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(str(path), flags)
+    except OSError as exc:
+        if exc.errno in {errno.ELOOP, errno.ENOTDIR}:
+            raise VerificationError(f"Refusing symlink or non-directory for {label}") from exc
+        raise VerificationError(f"Cannot open {label}: {exc.strerror or exc}") from exc
+    st = os.fstat(fd)
+    if not stat.S_ISDIR(st.st_mode):
+        os.close(fd)
+        raise VerificationError(f"{label} is not a directory")
+    return fd, st
+
+
+def _read_regular_json_in_dir(dir_fd: int, filename: str, label: str) -> Any:
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(filename, flags, dir_fd=dir_fd)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise VerificationError(f"Refusing symlinked {label}") from exc
+        raise VerificationError(f"Missing or unreadable {label}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise VerificationError(f"{label} is not a regular file")
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            fd = -1
+            return json.load(fh)
+    except json.JSONDecodeError as exc:
+        raise VerificationError(f"Malformed JSON in {label}") from exc
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+
+def _atomic_write_in_dir(
+    dir_fd: int,
+    filename: str,
+    text: str,
+    *,
+    exclusive: bool = False,
+    mode: int = 0o644,
+) -> None:
+    if "/" in filename or "\\" in filename or filename in {"", ".", ".."} or "\x00" in filename:
+        raise VerificationError("Invalid single-component filename for evidence write")
+
+    data = text.encode("utf-8")
+    nofollow = getattr(os, "O_NOFOLLOW", 0)
+
+    if exclusive:
+        fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, dir_fd=dir_fd)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return
+
+    try:
+        existing_st = os.lstat(filename, dir_fd=dir_fd)
+        if stat.S_ISLNK(existing_st.st_mode):
+            raise VerificationError(f"Refusing to overwrite symlinked file {filename!r}")
+        if not stat.S_ISREG(existing_st.st_mode):
+            raise VerificationError(f"Refusing to overwrite non-regular file {filename!r}")
+    except FileNotFoundError:
+        pass
+
+    tmp_name = f".tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
+    fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, dir_fd=dir_fd)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(tmp_name, filename, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+    except Exception:
+        if fd >= 0:
+            os.close(fd)
+        try:
+            os.unlink(tmp_name, dir_fd=dir_fd)
+        except OSError:
+            pass
+        raise
+
+
+def _create_dir_chain_nofollow(target: Path, label: str) -> None:
+    """Create target directory chain safely, rejecting any symlink component."""
+    checked = _assert_no_symlink_in_path(target, label)
+    cur = Path("/")
+    for part in checked.parts[1:]:
+        cur = cur / part
+        if os.path.lexists(cur):
+            st = os.lstat(cur)
+            if stat.S_ISLNK(st.st_mode):
+                raise VerificationError(f"Refusing symlink component in {label}")
+            if not stat.S_ISDIR(st.st_mode):
+                raise VerificationError(f"Non-directory component blocks {label}")
+        else:
+            os.mkdir(cur, 0o755)
+
+
+def claim_fresh_run_dir(run_dir: Path, run_id: str) -> tuple[int, int]:
+    """Atomically claim a fresh empty --run-dir bound to (st_dev, st_ino) and run_id."""
+    checked = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    _create_dir_chain_nofollow(checked.parent, "--run-dir parent")
+
+    if os.path.lexists(checked):
+        st_l = os.lstat(checked)
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISDIR(st_l.st_mode):
+            raise VerificationError("Refusing non-directory or symlinked --run-dir")
+    else:
+        os.mkdir(checked, 0o700)
+
+    run_fd, run_st = _open_dir_nofollow(checked, "--run-dir")
+    try:
+        if os.listdir(run_fd):
+            raise VerificationError(
+                "Refusing to launch into non-empty --run-dir (even if it contains an existing marker)"
+            )
+        marker = {
+            "marker_kind": RUN_MARKER_KIND,
+            "marker_version": RUN_MARKER_VERSION,
+            "run_id": run_id,
+            "run_dir_dev": run_st.st_dev,
+            "run_dir_ino": run_st.st_ino,
+            "state": "launching",
+            "created_at": utc_now_iso(),
+        }
+        rendered = json.dumps(marker, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        try:
+            _atomic_write_in_dir(run_fd, RUN_MARKER_FILENAME, rendered, exclusive=True, mode=0o600)
+        except FileExistsError as exc:
+            raise VerificationError("Refusing to adopt pre-existing run marker in --run-dir") from exc
+        return run_st.st_dev, run_st.st_ino
+    finally:
+        os.close(run_fd)
+
+
+def update_run_marker(run_dir: Path, expected_run_id: str, expected_identity: tuple[int, int], marker: dict[str, Any]) -> None:
+    """Verify run_dir identity and atomically update .btm-verify-run.json."""
+    checked = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    run_fd, run_st = _open_dir_nofollow(checked, "--run-dir")
+    try:
+        if (run_st.st_dev, run_st.st_ino) != expected_identity:
+            raise VerificationError("--run-dir identity changed during launch")
+        existing = _read_regular_json_in_dir(run_fd, RUN_MARKER_FILENAME, RUN_MARKER_FILENAME)
+        if existing.get("run_id") != expected_run_id:
+            raise VerificationError("--run-dir ownership changed during launch")
+        rendered = json.dumps(marker, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        _atomic_write_in_dir(run_fd, RUN_MARKER_FILENAME, rendered, exclusive=False, mode=0o600)
+    finally:
+        os.close(run_fd)
+
+
+def load_verified_run_marker(
+    run_dir: Path,
+    *,
+    require_ready: bool = True,
+    expected_run_id: str | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> tuple[dict[str, Any], tuple[int, int]]:
+    """Open --run-dir with O_NOFOLLOW and strictly verify (st_dev, st_ino), run_id, and marker."""
+    checked = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    run_fd, run_st = _open_dir_nofollow(checked, "--run-dir")
+    try:
+        identity = (run_st.st_dev, run_st.st_ino)
+        if expected_identity is not None and identity != expected_identity:
+            raise VerificationError("--run-dir device/inode identity does not match claimed directory")
+        marker = _read_regular_json_in_dir(run_fd, RUN_MARKER_FILENAME, RUN_MARKER_FILENAME)
+        if not isinstance(marker, dict):
+            raise VerificationError("Invalid run ownership marker structure")
+        if marker.get("marker_kind") != RUN_MARKER_KIND or marker.get("marker_version") != RUN_MARKER_VERSION:
+            raise VerificationError("Invalid or foreign run ownership marker in --run-dir")
+        run_id = marker.get("run_id")
+        if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+            raise VerificationError("Invalid run_id in run ownership marker")
+        if marker.get("run_dir_dev") != identity[0] or marker.get("run_dir_ino") != identity[1]:
+            raise VerificationError(
+                "Run ownership marker (st_dev, st_ino) does not match --run-dir; refusing foreign/copied marker"
+            )
+        if expected_run_id is not None and run_id != expected_run_id:
+            raise VerificationError("Run ownership marker run_id does not match claimed run")
+        if require_ready and marker.get("state") != "ready":
+            raise VerificationError(
+                f"Run directory is not ready (state={marker.get('state')!r}); clean up and re-run `--mode launch`"
+            )
+        return marker, identity
+    finally:
+        os.close(run_fd)
+
+
+def claim_fresh_evidence_dir(evidence_dir: Path, run_id: str) -> tuple[int, int]:
+    """Claim a fresh (missing or empty) --evidence-dir so prior proof and foreign files stay intact."""
+    checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
+    _create_dir_chain_nofollow(checked.parent, "--evidence-dir parent")
+
+    if os.path.lexists(checked):
+        st_l = os.lstat(checked)
+        if stat.S_ISLNK(st_l.st_mode) or not stat.S_ISDIR(st_l.st_mode):
+            raise VerificationError("Refusing non-directory or symlinked --evidence-dir")
+    else:
+        os.mkdir(checked, 0o755)
+
+    ev_fd, ev_st = _open_dir_nofollow(checked, "--evidence-dir")
+    try:
+        if os.listdir(ev_fd):
+            raise VerificationError(
+                "Refusing to overwrite non-empty --evidence-dir on launch (preserve existing files and prior proof)"
+            )
+        marker = {
+            "marker_kind": EVIDENCE_MARKER_KIND,
+            "marker_version": EVIDENCE_MARKER_VERSION,
+            "run_id": run_id,
+            "evidence_dir_dev": ev_st.st_dev,
+            "evidence_dir_ino": ev_st.st_ino,
+            "created_at": utc_now_iso(),
+        }
+        rendered = json.dumps(marker, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        try:
+            _atomic_write_in_dir(ev_fd, EVIDENCE_MARKER_FILENAME, rendered, exclusive=True, mode=0o644)
+        except FileExistsError as exc:
+            raise VerificationError("Refusing to adopt pre-existing evidence marker") from exc
+        return ev_st.st_dev, ev_st.st_ino
+    finally:
+        os.close(ev_fd)
+
+
+def load_verified_evidence_marker(
+    evidence_dir: Path,
+    *,
+    expected_run_id: str | None = None,
+) -> tuple[dict[str, Any], tuple[int, int]]:
+    """Verify --evidence-dir ownership, non-symlink tree, and allowed top-level entries."""
+    checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
+    assert_tree_has_no_symlinks(checked, "--evidence-dir")
+    ev_fd, ev_st = _open_dir_nofollow(checked, "--evidence-dir")
+    try:
+        identity = (ev_st.st_dev, ev_st.st_ino)
+        marker = _read_regular_json_in_dir(ev_fd, EVIDENCE_MARKER_FILENAME, EVIDENCE_MARKER_FILENAME)
+        if not isinstance(marker, dict):
+            raise VerificationError("Invalid evidence ownership marker structure")
+        if (
+            marker.get("marker_kind") != EVIDENCE_MARKER_KIND
+            or marker.get("marker_version") != EVIDENCE_MARKER_VERSION
+        ):
+            raise VerificationError("Invalid or foreign evidence ownership marker in --evidence-dir")
+        run_id = marker.get("run_id")
+        if not isinstance(run_id, str) or not RUN_ID_RE.fullmatch(run_id):
+            raise VerificationError("Invalid run_id in evidence ownership marker")
+        if marker.get("evidence_dir_dev") != identity[0] or marker.get("evidence_dir_ino") != identity[1]:
+            raise VerificationError("Evidence ownership marker (st_dev, st_ino) does not match --evidence-dir")
+        if expected_run_id is not None and run_id != expected_run_id:
+            raise VerificationError(
+                "--evidence-dir belongs to a different run_id; refusing to mix or overwrite another run's proof"
+            )
+        entries = set(os.listdir(ev_fd))
+        foreign = sorted(e for e in entries if e not in ALLOWED_EVIDENCE_TOP_LEVEL_ENTRIES and not e.startswith(".tmp-"))
+        if foreign:
+            raise VerificationError(
+                f"Refusing --evidence-dir containing unexpected/foreign entries: {len(foreign)} entry(s)"
+            )
+        return marker, identity
+    finally:
+        os.close(ev_fd)
+
+
+def _safe_write_under_evidence(
+    evidence_dir: Path,
+    rel_parts: tuple[str, ...],
+    text: str,
+    *,
+    expected_run_id: str | None = None,
+) -> None:
+    """Write text strictly inside owned --evidence-dir using dir_fd + O_NOFOLLOW at every level."""
+    if not rel_parts:
+        raise VerificationError("Empty relative destination path under --evidence-dir")
+    for part in rel_parts:
+        if not part or part in {".", ".."} or "/" in part or "\\" in part or "\x00" in part:
+            raise VerificationError("Invalid path component under --evidence-dir")
+
+    _, expected_identity = load_verified_evidence_marker(evidence_dir, expected_run_id=expected_run_id)
+    checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
+    cur_fd, root_st = _open_dir_nofollow(checked, "--evidence-dir")
+    try:
+        if (root_st.st_dev, root_st.st_ino) != expected_identity:
+            raise VerificationError("--evidence-dir identity changed before write")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        for subdir in rel_parts[:-1]:
+            try:
+                os.mkdir(subdir, 0o755, dir_fd=cur_fd)
+            except FileExistsError:
+                pass
+            try:
+                next_fd = os.open(subdir, os.O_RDONLY | o_dir | nofollow, dir_fd=cur_fd)
+            except OSError as exc:
+                raise VerificationError(f"Refusing symlink or non-directory component {subdir!r} inside --evidence-dir") from exc
+            os.close(cur_fd)
+            cur_fd = next_fd
+        _atomic_write_in_dir(cur_fd, rel_parts[-1], text, exclusive=False, mode=0o644)
+    finally:
+        os.close(cur_fd)
+
+
+def scan_serialized_in_memory(
+    rel_path: str,
+    serialized: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    repo_root: Path = REPO_ROOT,
+) -> list[tuple[str, str]]:
+    """Run check_hygiene rules plus raw local-path leak checks in memory before disk write."""
+    findings = list(check_hygiene.scan_path_and_text(rel_path, serialized, source_label="pre-write"))
+    home_variants = {str(Path.home()), str(Path.home().resolve())}
+    local_variants = {
+        str(run_dir),
+        str(run_dir.resolve()),
+        str(evidence_dir),
+        str(evidence_dir.resolve()),
+        str(repo_root),
+        str(repo_root.resolve()),
+    }
+    for home_p in home_variants:
+        if home_p and len(home_p) > 1 and home_p in serialized:
+            findings.append(("unredacted_home_path", f"[pre-write] {rel_path}: unredacted home path"))
+            break
+    for local_p in local_variants:
+        if local_p and len(local_p) > 1 and local_p in serialized:
+            findings.append(("unredacted_local_path", f"[pre-write] {rel_path}: unredacted local path"))
+            break
+    return findings
+
+
+def persist_sanitized_json(
+    evidence_dir: Path,
+    rel_parts: tuple[str, ...],
+    payload: Any,
+    *,
+    run_dir: Path,
+    run_id: str | None,
+    git_revision: str | None,
+    binary_sha256: str | None,
+    repo_root: Path = REPO_ROOT,
+) -> None:
+    """Sanitize and hygiene-scan JSON payload IN MEMORY before writing a single byte to disk."""
+    rel_path = "/".join(rel_parts)
+    sanitized = sanitize_value(payload, run_dir, evidence_dir, repo_root)
+    serialized = json.dumps(sanitized, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+    findings = scan_serialized_in_memory(rel_path, serialized, run_dir, evidence_dir, repo_root)
+    if findings:
+        matched_rules = sorted({rule for rule, _ in findings})
+        path_only_findings = check_hygiene.scan_path_and_text(rel_path, "", source_label="path")
+        safe_dest = ("hygiene-block.json",) if path_only_findings else rel_parts
+        safe_artifact_label = "<redacted-path>" if path_only_findings else rel_path
+        minimal_record = {
+            "timestamp": utc_now_iso(),
+            "run_id": run_id,
+            "git_revision": git_revision,
+            "binary_sha256": binary_sha256,
+            "passed": False,
+            "redacted_due_to_hygiene_block": True,
+            "blocked_artifact": safe_artifact_label,
+            "matched_rules": matched_rules,
+        }
+        minimal_serialized = json.dumps(minimal_record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
+        if scan_serialized_in_memory("/".join(safe_dest), minimal_serialized, run_dir, evidence_dir, repo_root):
+            raise HygieneBlockError(f"Pre-write hygiene gate blocked unsafe artifact (rules: {matched_rules})")
+        _safe_write_under_evidence(evidence_dir, safe_dest, minimal_serialized, expected_run_id=run_id)
+        raise HygieneBlockError(
+            f"Pre-write hygiene gate blocked raw leak before persisting {safe_artifact_label} (rules: {matched_rules})"
+        )
+
+    _safe_write_under_evidence(evidence_dir, rel_parts, serialized, expected_run_id=run_id)
+
+
+def persist_sanitized_markdown(
+    evidence_dir: Path,
+    rel_parts: tuple[str, ...],
+    text: str,
+    *,
+    run_dir: Path,
+    run_id: str | None,
+    git_revision: str | None,
+    binary_sha256: str | None,
+    repo_root: Path = REPO_ROOT,
+) -> None:
+    """Sanitize and hygiene-scan Markdown summary IN MEMORY before writing a single byte to disk."""
+    rel_path = "/".join(rel_parts)
+    sanitized = sanitize_text(text, run_dir, evidence_dir, repo_root)
+    findings = scan_serialized_in_memory(rel_path, sanitized, run_dir, evidence_dir, repo_root)
+    if findings:
+        matched_rules = sorted({rule for rule, _ in findings})
+        minimal_md = (
+            "# Blood Time Machine CLI verification proof\n\n"
+            "- Result: FAIL\n"
+            f"- Run ID: `{run_id or 'n/a'}`\n"
+            f"- Git revision: `{git_revision or 'n/a'}`\n"
+            f"- Binary SHA-256: `{binary_sha256 or 'n/a'}`\n"
+            f"- Pre-write hygiene gate blocked raw leak; matched rules: `{', '.join(matched_rules)}`\n"
+        )
+        _safe_write_under_evidence(evidence_dir, rel_parts, minimal_md, expected_run_id=run_id)
+        raise HygieneBlockError(
+            f"Pre-write hygiene gate blocked raw leak before persisting {rel_path} (rules: {matched_rules})"
+        )
+
+    _safe_write_under_evidence(evidence_dir, rel_parts, sanitized, expected_run_id=run_id)
 
 
 def read_json(path: Path) -> Any:
@@ -184,10 +741,11 @@ def read_json(path: Path) -> Any:
 
 
 def verify_evidence_hygiene(evidence_dir: Path) -> dict[str, Any]:
-    """Scan every file written under --evidence-dir with scripts/check_hygiene.py rules."""
+    """Audit every persisted file under --evidence-dir with scripts/check_hygiene.py rules."""
     findings: list[dict[str, str]] = []
     scanned_files = 0
     if evidence_dir.exists():
+        assert_tree_has_no_symlinks(evidence_dir, "--evidence-dir")
         for path in sorted(evidence_dir.rglob("*")):
             if not path.is_file():
                 continue
@@ -206,17 +764,17 @@ def verify_evidence_hygiene(evidence_dir: Path) -> dict[str, Any]:
     }
 
 
-def git_info() -> dict[str, Any]:
+def git_info(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
     rev = subprocess.run(
         ["git", "rev-parse", "HEAD"],
-        cwd=str(REPO_ROOT),
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         check=True,
     ).stdout.strip()
     status = subprocess.run(
         ["git", "status", "--porcelain=v1", "-uall"],
-        cwd=str(REPO_ROOT),
+        cwd=str(repo_root),
         capture_output=True,
         text=True,
         check=True,
@@ -241,7 +799,7 @@ def find_blood_executable() -> str:
 
 
 def fingerprint_tree(root: Path) -> dict[str, Any]:
-    """Capture deterministic SHA-256 fingerprint of every path, mode, and byte content."""
+    """Capture SHA-256 fingerprint of every path, mode, byte payload, and symlink target hash."""
     entries: list[dict[str, Any]] = []
 
     def walk_dir(current: Path) -> None:
@@ -253,12 +811,13 @@ def fingerprint_tree(root: Path) -> dict[str, Any]:
             st = os.lstat(child.path)
             mode = oct(stat.S_IMODE(st.st_mode))
             if stat.S_ISLNK(st.st_mode):
+                target_bytes = os.readlink(child.path).encode("utf-8", errors="surrogateescape")
                 entries.append(
                     {
                         "path": rel,
                         "kind": "symlink",
                         "mode": mode,
-                        "target": os.readlink(child.path),
+                        "target_sha256": f"sha256:{sha256_bytes(target_bytes)}",
                     }
                 )
             elif stat.S_ISREG(st.st_mode):
@@ -300,13 +859,91 @@ def fingerprint_tree(root: Path) -> dict[str, Any]:
     }
 
 
+def fingerprint_repo_working_tree(repo_root: Path = REPO_ROOT) -> dict[str, Any]:
+    """Fingerprint actual SHA-256 content, mode, and symlink target hash across the working tree.
+
+    Excludes documented compiler/git/tool caches (.git, .blood, __pycache__,
+    node_modules, .pnpm-store, top-level target/build/dist/out, *.k2, *.pyc) while
+    covering all tracked, dirty, and untracked files plus repo-root ./bdev-tm.
+    Never returns file contents or raw symlink targets.
+    """
+    entries: list[dict[str, Any]] = []
+
+    def walk_repo(current: Path, depth: int) -> None:
+        with os.scandir(current) as it:
+            children = sorted(it, key=lambda entry: entry.name)
+        for child in children:
+            name = child.name
+            child_path = Path(child.path)
+            rel = child_path.relative_to(repo_root).as_posix()
+            st = os.lstat(child.path)
+            mode = oct(stat.S_IMODE(st.st_mode))
+            if stat.S_ISLNK(st.st_mode):
+                target_bytes = os.readlink(child.path).encode("utf-8", errors="surrogateescape")
+                entries.append(
+                    {
+                        "path_sha256": sha256_bytes(rel.encode("utf-8")),
+                        "kind": "symlink",
+                        "mode": mode,
+                        "target_sha256": f"sha256:{sha256_bytes(target_bytes)}",
+                    }
+                )
+            elif stat.S_ISDIR(st.st_mode):
+                if name in REPO_EXCLUDED_DIR_NAMES:
+                    continue
+                if depth == 0 and name in REPO_EXCLUDED_TOP_LEVEL_DIRS:
+                    continue
+                entries.append(
+                    {
+                        "path_sha256": sha256_bytes(rel.encode("utf-8")),
+                        "kind": "dir",
+                        "mode": mode,
+                    }
+                )
+                walk_repo(child_path, depth + 1)
+            elif stat.S_ISREG(st.st_mode):
+                if name.endswith(REPO_EXCLUDED_FILE_SUFFIXES):
+                    continue
+                entries.append(
+                    {
+                        "path_sha256": sha256_bytes(rel.encode("utf-8")),
+                        "kind": "file",
+                        "mode": mode,
+                        "size": st.st_size,
+                        "sha256": f"sha256:{sha256_file(child_path)}",
+                    }
+                )
+            else:
+                entries.append(
+                    {
+                        "path_sha256": sha256_bytes(rel.encode("utf-8")),
+                        "kind": "other",
+                        "mode": mode,
+                    }
+                )
+
+    walk_repo(repo_root, 0)
+    canonical = json.dumps(entries, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return {
+        "digest": f"sha256:{sha256_bytes(canonical)}",
+        "entry_count": len(entries),
+    }
+
+
 def _describe_file_state(path: Path) -> dict[str, Any]:
+    """Describe file state without ever exposing raw symlink targets or file contents."""
     if not os.path.lexists(path):
         return {"exists": False}
     st = os.lstat(path)
     mode = oct(stat.S_IMODE(st.st_mode))
     if stat.S_ISLNK(st.st_mode):
-        return {"exists": True, "kind": "symlink", "mode": mode, "target": os.readlink(path)}
+        target_bytes = os.readlink(path).encode("utf-8", errors="surrogateescape")
+        return {
+            "exists": True,
+            "kind": "symlink",
+            "mode": mode,
+            "target_sha256": f"sha256:{sha256_bytes(target_bytes)}",
+        }
     if stat.S_ISREG(st.st_mode):
         return {
             "exists": True,
@@ -318,12 +955,19 @@ def _describe_file_state(path: Path) -> dict[str, Any]:
     return {"exists": True, "kind": "dir" if stat.S_ISDIR(st.st_mode) else "other", "mode": mode}
 
 
-def snapshot_repo_guard(sentinel_file: Path | None) -> dict[str, Any]:
-    """Snapshot repo working-tree status, repo-root ./bdev-tm binary, and optional sentinel file."""
-    ginfo = git_info()
+def snapshot_repo_guard(
+    sentinel_file: Path | None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    """Snapshot working-tree content/mode fingerprint, git HEAD/status, repo-root binary, and sentinel."""
+    ginfo = git_info(repo_root)
+    wt = fingerprint_repo_working_tree(repo_root)
     state: dict[str, Any] = {
+        "git_revision": ginfo["revision"],
         "git_status_sha256": ginfo["status_sha256"],
-        "repo_root_binary": _describe_file_state(REPO_ROOT / EXPECTED_BINARY_NAME),
+        "working_tree_digest": wt["digest"],
+        "working_tree_entry_count": wt["entry_count"],
+        "repo_root_binary": _describe_file_state(repo_root / EXPECTED_BINARY_NAME),
     }
     if sentinel_file is not None:
         state["external_sentinel"] = _describe_file_state(sentinel_file)
@@ -366,46 +1010,66 @@ def build_isolated_env(run_dir: Path) -> dict[str, str]:
     }
 
 
+def _coerce_bytes(raw: bytes | str | None) -> bytes:
+    if raw is None:
+        return b""
+    if isinstance(raw, bytes):
+        return raw
+    return raw.encode("utf-8", errors="replace")
+
+
 def run_isolated_bdev(
     binary_path: Path,
     argv: list[str],
     run_dir: Path,
     evidence_dir: Path,
     sentinel_file: Path | None,
-    timeout_sec: int = 15,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     workspace_dir = run_dir / "workspace"
     env_root = run_dir / "env"
 
     ws_before = fingerprint_tree(workspace_dir)
     env_before = fingerprint_tree(env_root)
-    repo_before = snapshot_repo_guard(sentinel_file)
+    repo_before = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
 
-    proc = subprocess.run(
-        [str(binary_path), *argv],
-        cwd=str(workspace_dir),
-        env=build_isolated_env(run_dir),
-        capture_output=True,
-        text=False,
-        timeout=timeout_sec,
-        check=False,
-    )
+    timed_out = False
+    try:
+        proc = subprocess.run(
+            [str(binary_path), *argv],
+            cwd=str(workspace_dir),
+            env=build_isolated_env(run_dir),
+            capture_output=True,
+            text=False,
+            timeout=timeout_sec,
+            check=False,
+        )
+        returncode = proc.returncode
+        stdout_bytes = proc.stdout
+        stderr_bytes = proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        returncode = -1
+        stdout_bytes = _coerce_bytes(exc.stdout)
+        stderr_bytes = _coerce_bytes(exc.stderr)
 
+    # Always capture post-invocation fingerprints, even after subprocess timeout.
     ws_after = fingerprint_tree(workspace_dir)
     env_after = fingerprint_tree(env_root)
-    repo_after = snapshot_repo_guard(sentinel_file)
+    repo_after = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
 
     ws_diffs = diff_tree_entries(ws_before, ws_after)
     env_diffs = diff_tree_entries(env_before, env_after)
     repo_unchanged = repo_before["digest"] == repo_after["digest"]
 
-    stdout_bytes = proc.stdout
-    stderr_bytes = proc.stderr
-    stdout_text = sanitize_text(stdout_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir)
-    stderr_text = sanitize_text(stderr_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir)
+    stdout_text = sanitize_text(stdout_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir, repo_root)
+    stderr_text = sanitize_text(stderr_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir, repo_root)
 
     return {
-        "returncode": proc.returncode,
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "timeout_sec": timeout_sec,
         "stdout_bytes": stdout_bytes,
         "stderr_bytes": stderr_bytes,
         "stdout": stdout_text,
@@ -453,157 +1117,240 @@ def validate_json_envelope(raw_stdout: str, root_schema: dict[str, Any]) -> tupl
     }
 
 
-def load_run_marker(run_dir: Path, require_ready: bool = True) -> dict[str, Any]:
-    marker_path = run_dir / RUN_MARKER_FILENAME
-    if not marker_path.is_file():
-        raise VerificationError(
-            "Run ownership marker missing in --run-dir; run `--mode launch` first"
-        )
-    marker = read_json(marker_path)
-    if marker.get("marker_kind") != "blood-time-machine-verify-run":
-        raise VerificationError("Invalid run ownership marker in --run-dir")
-    if require_ready and marker.get("state") != "ready":
-        raise VerificationError(
-            f"Run directory is not ready (state={marker.get('state')!r}); clean up and re-run `--mode launch`"
-        )
-    return marker
+def mode_launch(
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    *,
+    cleanup_on_failure: bool = True,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    run_id = new_run_id()
+    ginfo = git_info(repo_root)
+    claimed_identity: tuple[int, int] | None = None
+    evidence_claimed = False
 
+    # Claim both directories atomically before writing any build output.
+    claimed_identity = claim_fresh_run_dir(run_dir, run_id)
+    try:
+        claim_fresh_evidence_dir(evidence_dir, run_id)
+        evidence_claimed = True
 
-def mode_launch(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -> dict[str, Any]:
-    if run_dir.exists():
-        existing_entries = list(run_dir.iterdir())
-        if existing_entries and not (run_dir / RUN_MARKER_FILENAME).is_file():
+        blood_bin = find_blood_executable()
+        blood_ver_proc = subprocess.run(
+            [blood_bin, "--version"],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        blood_version_line = blood_ver_proc.stdout.strip()
+
+        bin_dir = run_dir / "bin"
+        workspace_dir = run_dir / "workspace"
+        env_root = run_dir / "env"
+        for subdir in (
+            bin_dir,
+            workspace_dir / "nested",
+            env_root / "home",
+            env_root / "tmp",
+            env_root / "xdg_config",
+            env_root / "xdg_data",
+            env_root / "xdg_cache",
+        ):
+            subdir.mkdir(parents=True, exist_ok=True)
+
+        sentinel_a = workspace_dir / "sentinel.txt"
+        sentinel_a.write_text("blood-time-machine verification sentinel\n", encoding="utf-8")
+        os.chmod(sentinel_a, 0o644)
+        sentinel_b = workspace_dir / "nested" / "keep.txt"
+        sentinel_b.write_text("nested immutable content 0123456789\n", encoding="utf-8")
+        os.chmod(sentinel_b, 0o640)
+
+        repo_before = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
+        binary_path = bin_dir / EXPECTED_BINARY_NAME
+
+        build_proc = subprocess.run(
+            [blood_bin, "build", "bdev.main", "-o", str(binary_path)],
+            cwd=str(repo_root),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if build_proc.returncode != 0:
+            raw_detail = (build_proc.stderr or build_proc.stdout or "").strip()
+            detail = sanitize_text(raw_detail, run_dir, evidence_dir, repo_root)
+            fail_record = {
+                "phase": "launch",
+                "timestamp": utc_now_iso(),
+                "run_id": run_id,
+                "passed": False,
+                "git_revision": ginfo["revision"],
+                "git_dirty": ginfo["dirty"],
+                "blood_version": blood_version_line,
+                "build_command": ["blood", "build", "bdev.main", "-o", LOGICAL_BINARY_PATH],
+                "build_exit_code": build_proc.returncode,
+                "binary_path": LOGICAL_BINARY_PATH,
+                "binary_sha256": None,
+                "error": f"blood build failed (exit {build_proc.returncode}): {detail}",
+            }
+            try:
+                persist_sanitized_json(
+                    evidence_dir,
+                    ("launch.json",),
+                    fail_record,
+                    run_dir=run_dir,
+                    run_id=run_id,
+                    git_revision=ginfo["revision"],
+                    binary_sha256=None,
+                    repo_root=repo_root,
+                )
+            except HygieneBlockError:
+                pass
+            raise VerificationError(f"blood build failed (exit {build_proc.returncode})")
+
+        if not binary_path.is_file() or binary_path.is_symlink() or not os.access(binary_path, os.X_OK):
+            raise VerificationError("Built bdev-tm binary is missing, symlinked, or not executable")
+
+        repo_after = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
+        if repo_before["digest"] != repo_after["digest"]:
             raise VerificationError(
-                f"Refusing to launch into non-empty unowned --run-dir (missing {RUN_MARKER_FILENAME})"
+                "Launch build mutated repository working tree or pre-existing repo-root ./bdev-tm binary"
             )
 
-    blood_bin = find_blood_executable()
-    blood_ver_proc = subprocess.run(
-        [blood_bin, "--version"],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    blood_version_line = blood_ver_proc.stdout.strip()
+        binary_sha = f"sha256:{sha256_file(binary_path)}"
+        ws_fp = fingerprint_tree(workspace_dir)
+        env_fp = fingerprint_tree(env_root)
 
-    run_dir.mkdir(parents=True, exist_ok=True)
-    # Record ownership before populating subdirs or building so cleanup can always remove partial runs.
-    write_json(
-        run_dir / RUN_MARKER_FILENAME,
-        {
-            "marker_kind": "blood-time-machine-verify-run",
-            "state": "launching",
+        marker = {
+            "marker_kind": RUN_MARKER_KIND,
+            "marker_version": RUN_MARKER_VERSION,
+            "run_id": run_id,
+            "run_dir_dev": claimed_identity[0],
+            "run_dir_ino": claimed_identity[1],
+            "state": "ready",
             "created_at": utc_now_iso(),
-        },
-    )
+            "git_revision": ginfo["revision"],
+            "git_dirty": ginfo["dirty"],
+            "blood_version": blood_version_line,
+            "binary_rel_path": f"bin/{EXPECTED_BINARY_NAME}",
+            "binary_logical_path": LOGICAL_BINARY_PATH,
+            "binary_sha256": binary_sha,
+        }
+        update_run_marker(run_dir, run_id, claimed_identity, marker)
 
-    bin_dir = run_dir / "bin"
-    workspace_dir = run_dir / "workspace"
-    env_root = run_dir / "env"
-    for subdir in (
-        bin_dir,
-        workspace_dir / "nested",
-        env_root / "home",
-        env_root / "tmp",
-        env_root / "xdg_config",
-        env_root / "xdg_data",
-        env_root / "xdg_cache",
-    ):
-        subdir.mkdir(parents=True, exist_ok=True)
-
-    # Seed disposable workspace sentinels to prove content and permission invariance.
-    sentinel_a = workspace_dir / "sentinel.txt"
-    sentinel_a.write_text("blood-time-machine verification sentinel\n", encoding="utf-8")
-    os.chmod(sentinel_a, 0o644)
-    sentinel_b = workspace_dir / "nested" / "keep.txt"
-    sentinel_b.write_text("nested immutable content 0123456789\n", encoding="utf-8")
-    os.chmod(sentinel_b, 0o640)
-
-    repo_before = snapshot_repo_guard(sentinel_file)
-    binary_path = bin_dir / EXPECTED_BINARY_NAME
-
-    build_proc = subprocess.run(
-        [blood_bin, "build", "bdev.main", "-o", str(binary_path)],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    if build_proc.returncode != 0:
-        detail = sanitize_text(build_proc.stderr or build_proc.stdout, run_dir, evidence_dir)
-        raise VerificationError(f"blood build failed (exit {build_proc.returncode}): {detail.strip()}")
-
-    if not binary_path.is_file() or not os.access(binary_path, os.X_OK):
-        raise VerificationError("Built bdev-tm binary is missing or not executable")
-
-    repo_after = snapshot_repo_guard(sentinel_file)
-    if repo_before["digest"] != repo_after["digest"]:
-        raise VerificationError(
-            "Launch build mutated repository working tree or pre-existing repo-root ./bdev-tm binary"
+        evidence = {
+            "phase": "launch",
+            "timestamp": utc_now_iso(),
+            "run_id": run_id,
+            "passed": True,
+            "git_revision": ginfo["revision"],
+            "git_dirty": ginfo["dirty"],
+            "blood_version": blood_version_line,
+            "build_command": ["blood", "build", "bdev.main", "-o", LOGICAL_BINARY_PATH],
+            "binary_path": LOGICAL_BINARY_PATH,
+            "binary_sha256": binary_sha,
+            "repo_guard_unchanged": True,
+            "repo_root_binary_state": repo_after["state"]["repo_root_binary"],
+            "working_tree_digest": repo_after["state"]["working_tree_digest"],
+            "working_tree_entry_count": repo_after["state"]["working_tree_entry_count"],
+            "workspace_fingerprint": ws_fp["digest"],
+            "workspace_entry_count": ws_fp["entry_count"],
+            "env_fingerprint": env_fp["digest"],
+            "env_entry_count": env_fp["entry_count"],
+        }
+        persist_sanitized_json(
+            evidence_dir,
+            ("launch.json",),
+            evidence,
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=ginfo["revision"],
+            binary_sha256=binary_sha,
+            repo_root=repo_root,
         )
 
-    binary_sha = f"sha256:{sha256_file(binary_path)}"
-    ginfo = git_info()
-    ws_fp = fingerprint_tree(workspace_dir)
-    env_fp = fingerprint_tree(env_root)
+        print(
+            f"OK [launch:{run_id}]: built {LOGICAL_BINARY_PATH} ({binary_sha[:23]}...) at rev {ginfo['revision'][:12]}; "
+            "repo root untouched"
+        )
+        return evidence
+    except Exception as exc:
+        if evidence_claimed and not (evidence_dir / "launch.json").is_file():
+            fail_payload = {
+                "phase": "launch",
+                "timestamp": utc_now_iso(),
+                "run_id": run_id,
+                "passed": False,
+                "git_revision": ginfo["revision"],
+                "binary_path": LOGICAL_BINARY_PATH,
+                "binary_sha256": None,
+                "error": sanitize_text(str(exc), run_dir, evidence_dir, repo_root),
+            }
+            try:
+                persist_sanitized_json(
+                    evidence_dir,
+                    ("launch.json",),
+                    fail_payload,
+                    run_dir=run_dir,
+                    run_id=run_id,
+                    git_revision=ginfo["revision"],
+                    binary_sha256=None,
+                    repo_root=repo_root,
+                )
+            except HygieneBlockError:
+                pass
+        if cleanup_on_failure and claimed_identity is not None and run_dir.exists():
+            try:
+                if evidence_claimed:
+                    mode_cleanup(
+                        run_dir,
+                        evidence_dir,
+                        reason="launch_failure",
+                        expected_run_id=run_id,
+                        expected_identity=claimed_identity,
+                        repo_root=repo_root,
+                    )
+                    render_summary(
+                        evidence_dir,
+                        run_dir=run_dir,
+                        expected_run_id=run_id,
+                        expected_revision=ginfo["revision"],
+                        expected_binary_sha256=None,
+                        fatal_error=sanitize_text(str(exc), run_dir, evidence_dir, repo_root),
+                        repo_root=repo_root,
+                    )
+                else:
+                    _delete_verified_run_dir(run_dir, expected_run_id=run_id, expected_identity=claimed_identity)
+            except Exception:
+                pass
+        raise
 
-    marker = {
-        "marker_kind": "blood-time-machine-verify-run",
-        "state": "ready",
-        "created_at": utc_now_iso(),
-        "git_revision": ginfo["revision"],
-        "git_dirty": ginfo["dirty"],
-        "blood_version": blood_version_line,
-        "binary_rel_path": f"bin/{EXPECTED_BINARY_NAME}",
-        "binary_logical_path": LOGICAL_BINARY_PATH,
-        "binary_sha256": binary_sha,
-    }
-    write_json(run_dir / RUN_MARKER_FILENAME, marker)
 
-    evidence = {
-        "phase": "launch",
-        "timestamp": utc_now_iso(),
-        "passed": True,
-        "git_revision": ginfo["revision"],
-        "git_dirty": ginfo["dirty"],
-        "blood_version": blood_version_line,
-        "build_command": ["blood", "build", "bdev.main", "-o", LOGICAL_BINARY_PATH],
-        "binary_path": LOGICAL_BINARY_PATH,
-        "binary_sha256": binary_sha,
-        "repo_guard_unchanged": True,
-        "repo_root_binary_state": repo_after["state"]["repo_root_binary"],
-        "workspace_fingerprint": ws_fp["digest"],
-        "workspace_entry_count": ws_fp["entry_count"],
-        "env_fingerprint": env_fp["digest"],
-        "env_entry_count": env_fp["entry_count"],
-    }
-    write_json(evidence_dir / "launch.json", evidence)
+def mode_doctor(
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    *,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    run_id = marker["run_id"]
+    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    assert_tree_has_no_symlinks(run_dir, "--run-dir")
 
-    hygiene = verify_evidence_hygiene(evidence_dir)
-    if not hygiene["passed"]:
-        raise VerificationError(f"Launch evidence failed hygiene scan: {hygiene['findings']}")
-
-    print(
-        f"OK [launch]: built {LOGICAL_BINARY_PATH} ({binary_sha[:23]}...) at rev {ginfo['revision'][:12]}; "
-        "repo root untouched"
-    )
-    return evidence
-
-
-def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -> dict[str, Any]:
-    marker = load_run_marker(run_dir)
     binary_path = run_dir / marker["binary_rel_path"]
     failures: list[str] = []
 
-    current_git = git_info()
+    current_git = git_info(repo_root)
     if marker["git_revision"] != current_git["revision"]:
         failures.append(
             f"revision mismatch: run binary built at {marker['git_revision']}, repo HEAD is {current_git['revision']}"
         )
 
-    if not binary_path.is_file():
-        failures.append("built binary is missing from <run-dir>/bin/bdev-tm")
+    if not binary_path.is_file() or binary_path.is_symlink():
+        failures.append("built binary is missing or symlinked in <run-dir>/bin/bdev-tm")
         actual_sha = None
     elif not os.access(binary_path, os.X_OK):
         failures.append("built binary is not executable")
@@ -623,9 +1370,9 @@ def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -
         run_dir / "env" / "xdg_data",
         run_dir / "env" / "xdg_cache",
     ):
-        if not required_dir.is_dir():
+        if not required_dir.is_dir() or required_dir.is_symlink():
             rel = required_dir.relative_to(run_dir).as_posix()
-            failures.append(f"missing isolated directory <run-dir>/{rel}")
+            failures.append(f"missing or symlinked isolated directory <run-dir>/{rel}")
 
     probe_record: dict[str, Any] = {}
     if not failures:
@@ -636,8 +1383,19 @@ def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -
             run_dir,
             evidence_dir,
             sentinel_file,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
         )
-        parsed, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
+        if run_res["timed_out"]:
+            failures.append(f"doctor version probe timed out after {timeout_sec}s")
+            parsed, schema_res = None, {
+                "checked": True,
+                "valid": False,
+                "jsonschema_cross_checked": False,
+                "errors": ["subprocess timed out"],
+            }
+        else:
+            parsed, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
 
         if run_res["returncode"] != 0:
             failures.append(f"doctor version probe returned exit {run_res['returncode']}, expected 0")
@@ -667,6 +1425,7 @@ def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -
         probe_record = {
             "argv": ["--version", "--json"],
             "exit_code": run_res["returncode"],
+            "timed_out": run_res["timed_out"],
             "stdout": run_res["stdout"],
             "stderr": run_res["stderr"],
             "schema_validation": schema_res,
@@ -676,6 +1435,7 @@ def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -
     evidence = {
         "phase": "doctor",
         "timestamp": utc_now_iso(),
+        "run_id": run_id,
         "passed": len(failures) == 0,
         "git_revision": current_git["revision"],
         "binary_path": LOGICAL_BINARY_PATH,
@@ -685,17 +1445,22 @@ def mode_doctor(run_dir: Path, evidence_dir: Path, sentinel_file: Path | None) -
         "probe": probe_record,
         "failures": failures,
     }
-    write_json(evidence_dir / "doctor.json", evidence)
-
-    hygiene = verify_evidence_hygiene(evidence_dir)
-    if not hygiene["passed"]:
-        raise VerificationError(f"Doctor evidence failed hygiene scan: {hygiene['findings']}")
+    persist_sanitized_json(
+        evidence_dir,
+        ("doctor.json",),
+        evidence,
+        run_dir=run_dir,
+        run_id=run_id,
+        git_revision=current_git["revision"],
+        binary_sha256=actual_sha,
+        repo_root=repo_root,
+    )
 
     if failures:
         raise VerificationError("Doctor check failed: " + "; ".join(failures))
 
     print(
-        f"OK [doctor]: {LOGICAL_BINARY_PATH} verified ({EXPECTED_CLI_VERSION}, blood {EXPECTED_TOOLCHAIN_VERSION}, "
+        f"OK [doctor:{run_id}]: {LOGICAL_BINARY_PATH} verified ({EXPECTED_CLI_VERSION}, blood {EXPECTED_TOOLCHAIN_VERSION}, "
         f"rev {current_git['revision'][:12]}, schema valid, 0 mutations)"
     )
     return evidence
@@ -706,6 +1471,7 @@ def _record_case(
     case_id: str,
     feature_id: str,
     sub_feature: str,
+    run_id: str,
     binary_path: Path,
     binary_sha: str,
     git_revision: str,
@@ -717,10 +1483,22 @@ def _record_case(
     expect_json: bool,
     root_schema: dict[str, Any],
     extra_checks: Any,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    run_res = run_isolated_bdev(binary_path, argv, run_dir, evidence_dir, sentinel_file)
+    run_res = run_isolated_bdev(
+        binary_path,
+        argv,
+        run_dir,
+        evidence_dir,
+        sentinel_file,
+        timeout_sec=timeout_sec,
+        repo_root=repo_root,
+    )
     failures: list[str] = []
 
+    if run_res["timed_out"]:
+        failures.append(f"subprocess timed out after {timeout_sec}s")
     if run_res["returncode"] != expect_exit:
         failures.append(f"expected exit {expect_exit}, got {run_res['returncode']}")
 
@@ -730,15 +1508,23 @@ def _record_case(
     if not fp["env_unchanged"]:
         failures.append(f"isolated env mutated: {fp['env_diffs']}")
     if not fp["repo_guard_unchanged"]:
-        failures.append("repo root or external sentinel mutated")
+        failures.append("repo working tree, repo-root binary, or external sentinel mutated")
 
     parsed_json: dict[str, Any] | None = None
     if expect_json:
         if run_res["stderr"] != "":
             failures.append(f"expected empty stderr in JSON mode, got {run_res['stderr']!r}")
-        parsed_json, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
-        if not schema_res["valid"]:
-            failures.append(f"JSON envelope failed schema validation: {schema_res['errors']}")
+        if run_res["timed_out"]:
+            schema_res = {
+                "checked": True,
+                "valid": False,
+                "jsonschema_cross_checked": False,
+                "errors": ["subprocess timed out"],
+            }
+        else:
+            parsed_json, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
+            if not schema_res["valid"]:
+                failures.append(f"JSON envelope failed schema validation: {schema_res['errors']}")
     else:
         schema_res = {
             "checked": False,
@@ -747,18 +1533,20 @@ def _record_case(
             "errors": [],
         }
 
-    if extra_checks is not None:
+    if not run_res["timed_out"] and extra_checks is not None:
         extra_checks(run_res, parsed_json, failures)
 
     return {
         "case_id": case_id,
         "feature_id": feature_id,
         "sub_feature": sub_feature,
+        "run_id": run_id,
         "git_revision": git_revision,
         "binary_path": LOGICAL_BINARY_PATH,
         "binary_sha256": binary_sha,
         "argv": argv,
         "exit_code": run_res["returncode"],
+        "timed_out": run_res["timed_out"],
         "stdout": run_res["stdout"],
         "stderr": run_res["stderr"],
         "stdout_byte_length": len(run_res["stdout_bytes"]),
@@ -771,6 +1559,7 @@ def _record_case(
 
 
 def drive_feature_version_help_json(
+    run_id: str,
     binary_path: Path,
     binary_sha: str,
     git_revision: str,
@@ -778,6 +1567,8 @@ def drive_feature_version_help_json(
     evidence_dir: Path,
     sentinel_file: Path | None,
     root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     feature_id = "cli-version-help-json"
     cases: list[dict[str, Any]] = []
@@ -796,24 +1587,41 @@ def drive_feature_version_help_json(
                 errs.append(f"stdout missing {token!r}")
 
     for idx, argv in enumerate((["--version"], ["-V"], ["version"]), start=1):
-        cases.append(
-            _record_case(
-                case_id=f"version-text-{idx}",
-                feature_id=feature_id,
-                sub_feature="version-text",
-                binary_path=binary_path,
-                binary_sha=binary_sha,
-                git_revision=git_revision,
-                argv=argv,
-                run_dir=run_dir,
-                evidence_dir=evidence_dir,
-                sentinel_file=sentinel_file,
-                expect_exit=0,
-                expect_json=False,
-                root_schema=root_schema,
-                extra_checks=check_version_text,
-            )
+        case = _record_case(
+            case_id=f"version-text-{idx}",
+            feature_id=feature_id,
+            sub_feature="version-text",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=argv,
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=False,
+            root_schema=root_schema,
+            extra_checks=check_version_text,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
         )
+        cases.append(case)
+        if case["timed_out"]:
+            return {
+                "feature_id": feature_id,
+                "timestamp": utc_now_iso(),
+                "run_id": run_id,
+                "git_revision": git_revision,
+                "binary_path": LOGICAL_BINARY_PATH,
+                "binary_sha256": binary_sha,
+                "total_cases": len(cases),
+                "passed_cases": sum(1 for c in cases if c["passed"]),
+                "failed_cases": sum(1 for c in cases if not c["passed"]),
+                "aborted_on_timeout": True,
+                "passed": False,
+                "cases": cases,
+            }
 
     def check_version_json(_res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
         if parsed is None:
@@ -844,6 +1652,7 @@ def drive_feature_version_help_json(
                 case_id=f"version-json-{idx}",
                 feature_id=feature_id,
                 sub_feature="version-json",
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -855,6 +1664,8 @@ def drive_feature_version_help_json(
                 expect_json=True,
                 root_schema=root_schema,
                 extra_checks=check_version_json,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -890,6 +1701,7 @@ def drive_feature_version_help_json(
                 case_id=f"help-text-{idx}",
                 feature_id=feature_id,
                 sub_feature="help-text",
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -901,6 +1713,8 @@ def drive_feature_version_help_json(
                 expect_json=False,
                 root_schema=root_schema,
                 extra_checks=check_help_text(topic),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -940,6 +1754,7 @@ def drive_feature_version_help_json(
                 case_id=f"help-json-{idx}",
                 feature_id=feature_id,
                 sub_feature="help-json",
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -951,6 +1766,8 @@ def drive_feature_version_help_json(
                 expect_json=True,
                 root_schema=root_schema,
                 extra_checks=check_help_json,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -958,6 +1775,7 @@ def drive_feature_version_help_json(
     return {
         "feature_id": feature_id,
         "timestamp": utc_now_iso(),
+        "run_id": run_id,
         "git_revision": git_revision,
         "binary_path": LOGICAL_BINARY_PATH,
         "binary_sha256": binary_sha,
@@ -970,6 +1788,7 @@ def drive_feature_version_help_json(
 
 
 def drive_feature_malformed_arguments(
+    run_id: str,
     binary_path: Path,
     binary_sha: str,
     git_revision: str,
@@ -977,6 +1796,8 @@ def drive_feature_malformed_arguments(
     evidence_dir: Path,
     sentinel_file: Path | None,
     root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     feature_id = "cli-malformed-arguments"
     cases: list[dict[str, Any]] = []
@@ -993,7 +1814,9 @@ def drive_feature_malformed_arguments(
         if parsed is None:
             return
         if parsed.get("status") != "error" or parsed.get("ok") is not False:
-            errs.append(f"expected status='error' and ok=false, got status={parsed.get('status')!r} ok={parsed.get('ok')!r}")
+            errs.append(
+                f"expected status='error' and ok=false, got status={parsed.get('status')!r} ok={parsed.get('ok')!r}"
+            )
         errors = parsed.get("errors") or []
         if len(errors) != 1:
             errs.append(f"expected exactly 1 error entry, got {len(errors)}")
@@ -1022,6 +1845,7 @@ def drive_feature_malformed_arguments(
                 case_id=f"malformed-text-{idx}",
                 feature_id=feature_id,
                 sub_feature=sub,
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -1033,6 +1857,8 @@ def drive_feature_malformed_arguments(
                 expect_json=False,
                 root_schema=root_schema,
                 extra_checks=check_invalid_text,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -1057,6 +1883,7 @@ def drive_feature_malformed_arguments(
                 case_id=f"malformed-json-{idx}",
                 feature_id=feature_id,
                 sub_feature=sub,
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -1068,6 +1895,8 @@ def drive_feature_malformed_arguments(
                 expect_json=True,
                 root_schema=root_schema,
                 extra_checks=check_invalid_json,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -1122,6 +1951,7 @@ def drive_feature_malformed_arguments(
                 case_id=f"control-text-{label}",
                 feature_id=feature_id,
                 sub_feature="control-char-sanitization",
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -1133,6 +1963,8 @@ def drive_feature_malformed_arguments(
                 expect_json=False,
                 root_schema=root_schema,
                 extra_checks=check_ctrl_text(expected_escape),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
@@ -1142,6 +1974,7 @@ def drive_feature_malformed_arguments(
                     case_id=f"control-json-{label}-{order_tag}",
                     feature_id=feature_id,
                     sub_feature="control-char-sanitization",
+                    run_id=run_id,
                     binary_path=binary_path,
                     binary_sha=binary_sha,
                     git_revision=git_revision,
@@ -1153,6 +1986,8 @@ def drive_feature_malformed_arguments(
                     expect_json=True,
                     root_schema=root_schema,
                     extra_checks=check_ctrl_json(expected_escape),
+                    timeout_sec=timeout_sec,
+                    repo_root=repo_root,
                 )
             )
 
@@ -1160,6 +1995,7 @@ def drive_feature_malformed_arguments(
     return {
         "feature_id": feature_id,
         "timestamp": utc_now_iso(),
+        "run_id": run_id,
         "git_revision": git_revision,
         "binary_path": LOGICAL_BINARY_PATH,
         "binary_sha256": binary_sha,
@@ -1172,6 +2008,7 @@ def drive_feature_malformed_arguments(
 
 
 def drive_feature_unsupported_commands(
+    run_id: str,
     binary_path: Path,
     binary_sha: str,
     git_revision: str,
@@ -1179,6 +2016,8 @@ def drive_feature_unsupported_commands(
     evidence_dir: Path,
     sentinel_file: Path | None,
     root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
     feature_id = "cli-unsupported-commands"
     cases: list[dict[str, Any]] = []
@@ -1221,6 +2060,7 @@ def drive_feature_unsupported_commands(
                 case_id=f"refusal-text-{cmd}",
                 feature_id=feature_id,
                 sub_feature="planned-command-refusal-text",
+                run_id=run_id,
                 binary_path=binary_path,
                 binary_sha=binary_sha,
                 git_revision=git_revision,
@@ -1232,12 +2072,15 @@ def drive_feature_unsupported_commands(
                 expect_json=False,
                 root_schema=root_schema,
                 extra_checks=check_refusal_text(cmd),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
             )
         )
 
         json_variants = [
             ("after", [cmd, "--json"]),
             ("before", ["--json", cmd]),
+            ("format-space", ["--format", "json", cmd]),
             ("format-eq", ["--format=json", cmd]),
         ]
         for variant_tag, json_argv in json_variants:
@@ -1246,6 +2089,7 @@ def drive_feature_unsupported_commands(
                     case_id=f"refusal-json-{cmd}-{variant_tag}",
                     feature_id=feature_id,
                     sub_feature="planned-command-refusal-json",
+                    run_id=run_id,
                     binary_path=binary_path,
                     binary_sha=binary_sha,
                     git_revision=git_revision,
@@ -1257,6 +2101,8 @@ def drive_feature_unsupported_commands(
                     expect_json=True,
                     root_schema=root_schema,
                     extra_checks=check_refusal_json(cmd),
+                    timeout_sec=timeout_sec,
+                    repo_root=repo_root,
                 )
             )
 
@@ -1264,6 +2110,7 @@ def drive_feature_unsupported_commands(
     return {
         "feature_id": feature_id,
         "timestamp": utc_now_iso(),
+        "run_id": run_id,
         "git_revision": git_revision,
         "binary_path": LOGICAL_BINARY_PATH,
         "binary_sha256": binary_sha,
@@ -1275,42 +2122,123 @@ def drive_feature_unsupported_commands(
     }
 
 
+def _check_binding(
+    report: dict[str, Any] | None,
+    rel_name: str,
+    expected_run_id: str | None,
+    expected_revision: str | None,
+    expected_binary_sha256: str | None,
+    mismatched: list[dict[str, Any]],
+    *,
+    allow_null_binary: bool = False,
+) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    reasons: list[str] = []
+    if expected_run_id is not None and report.get("run_id") != expected_run_id:
+        reasons.append("run_id mismatch")
+    if expected_revision is not None and report.get("git_revision") != expected_revision:
+        reasons.append("git_revision mismatch")
+    if expected_binary_sha256 is not None:
+        rep_sha = report.get("binary_sha256")
+        if rep_sha != expected_binary_sha256 and not (allow_null_binary and rep_sha is None):
+            reasons.append("binary_sha256 mismatch")
+    if reasons:
+        mismatched.append({"artifact": rel_name, "reasons": reasons})
+        return None
+    return report
+
+
 def render_summary(
     evidence_dir: Path,
     *,
+    run_dir: Path,
+    expected_run_id: str | None = None,
+    expected_revision: str | None = None,
+    expected_binary_sha256: str | None = None,
     simulated_failure: str | None = None,
     fatal_error: str | None = None,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    launch = read_json(evidence_dir / "launch.json") if (evidence_dir / "launch.json").is_file() else None
-    doctor = read_json(evidence_dir / "doctor.json") if (evidence_dir / "doctor.json").is_file() else None
-    cleanup = read_json(evidence_dir / "cleanup.json") if (evidence_dir / "cleanup.json").is_file() else None
+    ev_marker, _ = load_verified_evidence_marker(evidence_dir, expected_run_id=expected_run_id)
+    bound_run_id = expected_run_id or ev_marker["run_id"]
+
+    raw_launch = read_json(evidence_dir / "launch.json") if (evidence_dir / "launch.json").is_file() else None
+    raw_doctor = read_json(evidence_dir / "doctor.json") if (evidence_dir / "doctor.json").is_file() else None
+    raw_cleanup = read_json(evidence_dir / "cleanup.json") if (evidence_dir / "cleanup.json").is_file() else None
+
+    bound_revision = expected_revision or (raw_launch or raw_doctor or {}).get("git_revision") or git_info(repo_root)["revision"]
+    bound_binary_sha = (
+        expected_binary_sha256
+        if expected_binary_sha256 is not None
+        else (raw_launch or raw_doctor or {}).get("binary_sha256")
+    )
+
+    mismatched_reports: list[dict[str, Any]] = []
+    launch = _check_binding(
+        raw_launch, "launch.json", bound_run_id, bound_revision, bound_binary_sha, mismatched_reports, allow_null_binary=True
+    )
+    doctor = _check_binding(
+        raw_doctor, "doctor.json", bound_run_id, bound_revision, bound_binary_sha, mismatched_reports
+    )
+    cleanup = _check_binding(
+        raw_cleanup, "cleanup.json", bound_run_id, bound_revision, bound_binary_sha, mismatched_reports, allow_null_binary=True
+    )
 
     feature_reports: list[dict[str, Any]] = []
     features_dir = evidence_dir / "features"
     if features_dir.is_dir():
         for feature_file in sorted(features_dir.glob("*.json")):
-            feature_reports.append(read_json(feature_file))
+            rel = f"features/{feature_file.name}"
+            try:
+                raw_rep = read_json(feature_file)
+            except Exception:
+                mismatched_reports.append({"artifact": rel, "reasons": ["invalid JSON"]})
+                continue
+            checked = _check_binding(
+                raw_rep, rel, bound_run_id, bound_revision, bound_binary_sha, mismatched_reports
+            )
+            if checked is not None and not checked.get("redacted_due_to_hygiene_block"):
+                feature_reports.append(checked)
+            elif checked is not None:
+                mismatched_reports.append({"artifact": rel, "reasons": ["redacted due to hygiene block"]})
 
-    total_cases = sum(r["total_cases"] for r in feature_reports)
-    passed_cases = sum(r["passed_cases"] for r in feature_reports)
-    failed_cases = sum(r["failed_cases"] for r in feature_reports)
+    exec_reports: list[dict[str, Any]] = []
+    exec_dir = evidence_dir / "exec"
+    if exec_dir.is_dir():
+        for exec_file in sorted(exec_dir.glob("*.json")):
+            rel = f"exec/{exec_file.name}"
+            try:
+                raw_exec = read_json(exec_file)
+            except Exception:
+                mismatched_reports.append({"artifact": rel, "reasons": ["invalid JSON"]})
+                continue
+            checked = _check_binding(
+                raw_exec, rel, bound_run_id, bound_revision, bound_binary_sha, mismatched_reports
+            )
+            if checked is not None:
+                exec_reports.append(checked)
+
+    total_cases = sum(r.get("total_cases", 0) for r in feature_reports)
+    passed_cases = sum(r.get("passed_cases", 0) for r in feature_reports)
+    failed_cases = sum(r.get("failed_cases", 0) for r in feature_reports)
     schema_checked = sum(
         1
         for r in feature_reports
-        for c in r["cases"]
+        for c in r.get("cases", [])
         if c["schema_validation"]["checked"]
     )
     schema_passed = sum(
         1
         for r in feature_reports
-        for c in r["cases"]
+        for c in r.get("cases", [])
         if c["schema_validation"]["checked"] and c["schema_validation"]["valid"]
     )
-    mutation_checked = sum(len(r["cases"]) for r in feature_reports)
+    mutation_checked = sum(len(r.get("cases", [])) for r in feature_reports)
     mutation_clean = sum(
         1
         for r in feature_reports
-        for c in r["cases"]
+        for c in r.get("cases", [])
         if (
             c["fingerprints"]["workspace_unchanged"]
             and c["fingerprints"]["env_unchanged"]
@@ -1318,24 +2246,51 @@ def render_summary(
         )
     )
 
-    overall_passed = (
-        fatal_error is None
-        and simulated_failure is None
-        and (launch is None or launch.get("passed", False))
-        and (doctor is None or doctor.get("passed", False))
-        and all(r.get("passed", False) for r in feature_reports)
-    )
+    seen_feature_ids = {r.get("feature_id") for r in feature_reports}
+    missing_features = sorted(set(FEATURE_IDS) - seen_feature_ids)
+
+    incomplete_reasons: list[str] = []
+    if launch is None or launch.get("passed") is not True:
+        incomplete_reasons.append("launch missing or failed")
+    if doctor is None or doctor.get("passed") is not True:
+        incomplete_reasons.append("doctor missing or failed")
+    if missing_features:
+        incomplete_reasons.append(f"missing feature report(s): {', '.join(missing_features)}")
+    if any(r.get("passed") is not True for r in feature_reports):
+        incomplete_reasons.append("one or more feature reports failed")
+    if any(r.get("passed") is not True for r in exec_reports):
+        incomplete_reasons.append("one or more exec reports failed")
+    if cleanup is None or cleanup.get("passed") is not True:
+        incomplete_reasons.append("cleanup missing or failed")
+    if mismatched_reports:
+        incomplete_reasons.append(f"{len(mismatched_reports)} stale or mismatched report(s)")
+    if simulated_failure:
+        incomplete_reasons.append("simulated failure triggered")
+    if fatal_error:
+        incomplete_reasons.append("fatal error recorded")
+
+    overall_passed = len(incomplete_reasons) == 0
+
+    hygiene_audit = verify_evidence_hygiene(evidence_dir)
+    if not hygiene_audit["passed"]:
+        overall_passed = False
+        incomplete_reasons.append("evidence hygiene audit failed")
 
     summary_payload: dict[str, Any] = {
         "timestamp": utc_now_iso(),
-        "passed": overall_passed,
-        "git_revision": (launch or doctor or {}).get("git_revision", git_info()["revision"]),
+        "run_id": bound_run_id,
+        "git_revision": bound_revision,
         "binary_path": LOGICAL_BINARY_PATH,
-        "binary_sha256": (launch or doctor or {}).get("binary_sha256"),
-        "launch_passed": launch.get("passed") if launch else None,
-        "doctor_passed": doctor.get("passed") if doctor else None,
+        "binary_sha256": bound_binary_sha,
+        "overall_passed": overall_passed,
+        "passed": overall_passed,
+        "launch_passed": launch.get("passed") is True if launch is not None else False,
+        "doctor_passed": doctor.get("passed") is True if doctor is not None else False,
         "cleanup_recorded": cleanup is not None,
-        "cleanup_passed": cleanup.get("passed") if cleanup else None,
+        "cleanup_passed": cleanup.get("passed") is True if cleanup is not None else False,
+        "missing_features": missing_features,
+        "mismatched_reports": mismatched_reports,
+        "incomplete_reasons": incomplete_reasons,
         "features": [
             {
                 "feature_id": r["feature_id"],
@@ -1346,6 +2301,7 @@ def render_summary(
             }
             for r in feature_reports
         ],
+        "exec_count": len(exec_reports),
         "totals": {
             "cases": total_cases,
             "passed": passed_cases,
@@ -1357,18 +2313,18 @@ def render_summary(
         },
         "simulated_failure": simulated_failure,
         "fatal_error": fatal_error,
+        "hygiene": hygiene_audit,
     }
-
-    write_json(evidence_dir / "summary.json", summary_payload)
 
     lines = [
         "# Blood Time Machine CLI verification proof",
         "",
         f"- Result: {'PASS' if overall_passed else 'FAIL'}",
         f"- Timestamp (UTC): `{summary_payload['timestamp']}`",
-        f"- Git revision: `{summary_payload['git_revision']}`",
-        f"- Binary path: `{summary_payload['binary_path']}`",
-        f"- Binary SHA-256: `{summary_payload['binary_sha256'] or 'n/a'}`",
+        f"- Run ID: `{bound_run_id}`",
+        f"- Git revision: `{bound_revision}`",
+        f"- Binary path: `{LOGICAL_BINARY_PATH}`",
+        f"- Binary SHA-256: `{bound_binary_sha or 'n/a'}`",
         f"- Launch: `{summary_payload['launch_passed']}`",
         f"- Doctor: `{summary_payload['doctor_passed']}`",
         f"- Cleanup: `{summary_payload['cleanup_passed']}`",
@@ -1394,22 +2350,67 @@ def render_summary(
             f"- Invocations passed: {passed_cases}/{total_cases}",
             f"- JSON envelopes schema-validated: {schema_passed}/{schema_checked}",
             f"- Per-invocation SHA-256 non-mutation checks clean: {mutation_clean}/{mutation_checked}",
+            f"- Mismatched or stale reports rejected: {len(mismatched_reports)}",
         ]
     )
+    if incomplete_reasons:
+        lines.append(f"- Incomplete or failure reasons: `{'; '.join(incomplete_reasons)}`")
     if simulated_failure:
         lines.append(f"- Simulated failure: `{simulated_failure}`")
     if fatal_error:
         lines.append(f"- Fatal error: `{fatal_error}`")
     lines.append("")
 
-    (evidence_dir / "summary.md").write_text("\n".join(lines), encoding="utf-8")
+    # Persist both summary files through the pre-write hygiene gate.
+    hygiene_exc: HygieneBlockError | None = None
+    try:
+        persist_sanitized_json(
+            evidence_dir,
+            ("summary.json",),
+            summary_payload,
+            run_dir=run_dir,
+            run_id=bound_run_id,
+            git_revision=bound_revision,
+            binary_sha256=bound_binary_sha,
+            repo_root=repo_root,
+        )
+    except HygieneBlockError as exc:
+        hygiene_exc = exc
 
-    hygiene = verify_evidence_hygiene(evidence_dir)
-    summary_payload["hygiene"] = hygiene
-    write_json(evidence_dir / "summary.json", summary_payload)
-    if not hygiene["passed"]:
-        raise VerificationError(f"Evidence directory failed hygiene scan: {hygiene['findings']}")
+    try:
+        persist_sanitized_markdown(
+            evidence_dir,
+            ("summary.md",),
+            "\n".join(lines),
+            run_dir=run_dir,
+            run_id=bound_run_id,
+            git_revision=bound_revision,
+            binary_sha256=bound_binary_sha,
+            repo_root=repo_root,
+        )
+    except HygieneBlockError as exc:
+        if hygiene_exc is None:
+            hygiene_exc = exc
 
+    if hygiene_exc is not None:
+        raise hygiene_exc
+
+    # Refresh hygiene counts after writing summary.json and summary.md cleanly.
+    post_hygiene = verify_evidence_hygiene(evidence_dir)
+    summary_payload["hygiene"] = post_hygiene
+    if not post_hygiene["passed"]:
+        summary_payload["overall_passed"] = False
+        summary_payload["passed"] = False
+    persist_sanitized_json(
+        evidence_dir,
+        ("summary.json",),
+        summary_payload,
+        run_dir=run_dir,
+        run_id=bound_run_id,
+        git_revision=bound_revision,
+        binary_sha256=bound_binary_sha,
+        repo_root=repo_root,
+    )
     return summary_payload
 
 
@@ -1419,17 +2420,24 @@ def mode_drive(
     sentinel_file: Path | None,
     feature_filter: str,
     simulate_drive_failure: bool,
+    *,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    marker = load_run_marker(run_dir)
+    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    run_id = marker["run_id"]
+    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    assert_tree_has_no_symlinks(run_dir, "--run-dir")
+
     binary_path = run_dir / marker["binary_rel_path"]
-    if not binary_path.is_file() or not os.access(binary_path, os.X_OK):
-        raise VerificationError("Built binary missing or not executable; run `--mode launch` first")
+    if not binary_path.is_file() or binary_path.is_symlink() or not os.access(binary_path, os.X_OK):
+        raise VerificationError("Built binary missing, symlinked, or not executable; run `--mode launch` first")
 
     binary_sha = f"sha256:{sha256_file(binary_path)}"
     if binary_sha != marker["binary_sha256"]:
         raise VerificationError("Binary SHA-256 changed since launch; relaunch before driving")
 
-    git_revision = git_info()["revision"]
+    git_revision = git_info(repo_root)["revision"]
     if git_revision != marker["git_revision"]:
         raise VerificationError("Repository HEAD changed since launch; relaunch before driving")
 
@@ -1445,6 +2453,7 @@ def mode_drive(
 
     for feature_id in selected:
         report = drivers[feature_id](
+            run_id,
             binary_path,
             binary_sha,
             git_revision,
@@ -1452,8 +2461,19 @@ def mode_drive(
             evidence_dir,
             sentinel_file,
             root_schema,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
         )
-        write_json(evidence_dir / "features" / f"{feature_id}.json", report)
+        persist_sanitized_json(
+            evidence_dir,
+            ("features", f"{feature_id}.json"),
+            report,
+            run_dir=run_dir,
+            run_id=run_id,
+            git_revision=git_revision,
+            binary_sha256=binary_sha,
+            repo_root=repo_root,
+        )
         status_label = "OK" if report["passed"] else "FAIL"
         print(
             f"{status_label} [drive:{feature_id}]: {report['passed_cases']}/{report['total_cases']} cases passed "
@@ -1464,10 +2484,25 @@ def mode_drive(
 
     if simulate_drive_failure:
         reason = "simulated drive failure requested via --simulate-drive-failure"
-        render_summary(evidence_dir, simulated_failure=reason)
+        render_summary(
+            evidence_dir,
+            run_dir=run_dir,
+            expected_run_id=run_id,
+            expected_revision=git_revision,
+            expected_binary_sha256=binary_sha,
+            simulated_failure=reason,
+            repo_root=repo_root,
+        )
         raise VerificationError(reason)
 
-    summary = render_summary(evidence_dir)
+    summary = render_summary(
+        evidence_dir,
+        run_dir=run_dir,
+        expected_run_id=run_id,
+        expected_revision=git_revision,
+        expected_binary_sha256=binary_sha,
+        repo_root=repo_root,
+    )
     if failed_features:
         raise VerificationError(f"Drive failed for feature(s): {', '.join(failed_features)}")
     return summary
@@ -1480,19 +2515,45 @@ def mode_exec(
     feature_id: str,
     case_id: str,
     expect_json: bool,
+    expect_exit: int | None,
     argv: list[str],
+    *,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> dict[str, Any]:
-    marker = load_run_marker(run_dir)
+    validated_case = validate_case_id(case_id)
+    marker, _ = load_verified_run_marker(run_dir, require_ready=True)
+    run_id = marker["run_id"]
+    load_verified_evidence_marker(evidence_dir, expected_run_id=run_id)
+    assert_tree_has_no_symlinks(run_dir, "--run-dir")
+
     binary_path = run_dir / marker["binary_rel_path"]
-    if not binary_path.is_file() or not os.access(binary_path, os.X_OK):
-        raise VerificationError("Built binary missing or not executable; run `--mode launch` first")
+    if not binary_path.is_file() or binary_path.is_symlink() or not os.access(binary_path, os.X_OK):
+        raise VerificationError("Built binary missing, symlinked, or not executable; run `--mode launch` first")
 
     binary_sha = f"sha256:{sha256_file(binary_path)}"
     if binary_sha != marker["binary_sha256"]:
         raise VerificationError("Binary SHA-256 changed since launch; relaunch before exec")
 
-    git_revision = git_info()["revision"]
-    run_res = run_isolated_bdev(binary_path, argv, run_dir, evidence_dir, sentinel_file)
+    git_revision = git_info(repo_root)["revision"]
+    if git_revision != marker["git_revision"]:
+        raise VerificationError("Repository HEAD changed since launch; relaunch before exec")
+
+    run_res = run_isolated_bdev(
+        binary_path,
+        argv,
+        run_dir,
+        evidence_dir,
+        sentinel_file,
+        timeout_sec=timeout_sec,
+        repo_root=repo_root,
+    )
+
+    failures: list[str] = []
+    if run_res["timed_out"]:
+        failures.append(f"subprocess timed out after {timeout_sec}s")
+    if expect_exit is not None and run_res["returncode"] != expect_exit:
+        failures.append(f"expected exit {expect_exit}, got {run_res['returncode']}")
 
     schema_res: dict[str, Any] = {
         "checked": False,
@@ -1501,84 +2562,167 @@ def mode_exec(
         "errors": [],
     }
     if expect_json:
-        root_schema = validate_contracts.load_schema()
-        _, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
+        if run_res["stderr"] != "":
+            failures.append(f"expected empty stderr in JSON mode, got {run_res['stderr']!r}")
+        if run_res["timed_out"]:
+            schema_res = {
+                "checked": True,
+                "valid": False,
+                "jsonschema_cross_checked": False,
+                "errors": ["subprocess timed out"],
+            }
+        else:
+            root_schema = validate_contracts.load_schema()
+            _, schema_res = validate_json_envelope(run_res["stdout"], root_schema)
+            if not schema_res["valid"]:
+                failures.append(f"invalid JSON envelope: {schema_res['errors']}")
 
     fp = run_res["fingerprints"]
     mutated = not (fp["workspace_unchanged"] and fp["env_unchanged"] and fp["repo_guard_unchanged"])
+    if mutated:
+        failures.append("command mutated isolated workspace, env, or repo guard")
 
     record = {
-        "case_id": case_id,
+        "case_id": validated_case,
         "feature_id": feature_id,
+        "run_id": run_id,
         "timestamp": utc_now_iso(),
         "git_revision": git_revision,
         "binary_path": LOGICAL_BINARY_PATH,
         "binary_sha256": binary_sha,
         "argv": argv,
+        "expected_exit_code": expect_exit,
         "exit_code": run_res["returncode"],
+        "timed_out": run_res["timed_out"],
         "stdout": run_res["stdout"],
         "stderr": run_res["stderr"],
         "schema_validation": schema_res,
         "fingerprints": fp,
+        "passed": len(failures) == 0,
+        "failures": failures,
     }
-    out_path = evidence_dir / "ad-hoc" / f"{case_id}.json"
-    write_json(out_path, record)
+    persist_sanitized_json(
+        evidence_dir,
+        ("exec", f"{validated_case}.json"),
+        record,
+        run_dir=run_dir,
+        run_id=run_id,
+        git_revision=git_revision,
+        binary_sha256=binary_sha,
+        repo_root=repo_root,
+    )
 
-    hygiene = verify_evidence_hygiene(evidence_dir)
-    if not hygiene["passed"]:
-        raise VerificationError(f"Ad-hoc evidence failed hygiene scan: {hygiene['findings']}")
+    if failures:
+        raise VerificationError(f"exec:{validated_case} failed: " + "; ".join(failures))
 
     print(
-        f"OK [exec:{case_id}]: argv={argv!r} exit={run_res['returncode']} "
+        f"OK [exec:{validated_case}]: argv={argv!r} exit={run_res['returncode']} "
         f"schema_valid={schema_res['valid']} mutated={mutated}"
     )
-    if mutated:
-        raise VerificationError(f"Command {argv!r} mutated isolated workspace, env, or repo guard")
-    if expect_json and not schema_res["valid"]:
-        raise VerificationError(f"Command {argv!r} emitted invalid JSON envelope: {schema_res['errors']}")
     return record
 
 
-def mode_cleanup(run_dir: Path, evidence_dir: Path, reason: str = "normal") -> dict[str, Any]:
-    existed_before = run_dir.exists()
-    if existed_before:
-        marker_path = run_dir / RUN_MARKER_FILENAME
-        if not marker_path.is_file():
-            raise VerificationError(
-                f"Refusing to remove --run-dir without {RUN_MARKER_FILENAME} ownership marker"
-            )
-        marker = read_json(marker_path)
-        if marker.get("marker_kind") != "blood-time-machine-verify-run":
-            raise VerificationError("Refusing to remove --run-dir with invalid ownership marker")
-        shutil.rmtree(run_dir)
+def _delete_verified_run_dir(
+    run_dir: Path,
+    *,
+    expected_run_id: str | None = None,
+    expected_identity: tuple[int, int] | None = None,
+) -> dict[str, Any]:
+    """Re-verify non-symlink (st_dev, st_ino) + run_id ownership, then delete run_dir."""
+    checked = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    assert_tree_has_no_symlinks(checked, "--run-dir")
+    marker, identity = load_verified_run_marker(
+        checked,
+        require_ready=False,
+        expected_run_id=expected_run_id,
+        expected_identity=expected_identity,
+    )
+    # Re-check lstat right before rmtree to narrow any window.
+    st_now = os.lstat(checked)
+    if stat.S_ISLNK(st_now.st_mode) or (st_now.st_dev, st_now.st_ino) != identity:
+        raise VerificationError("--run-dir identity changed before cleanup deletion")
+    shutil.rmtree(checked)
+    return marker
 
-    removed = not run_dir.exists()
+
+def mode_cleanup(
+    run_dir: Path,
+    evidence_dir: Path,
+    reason: str = "normal",
+    *,
+    expected_run_id: str | None = None,
+    expected_identity: tuple[int, int] | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    checked_run = _assert_no_symlink_in_path(run_dir, "--run-dir")
+    existed_before = os.path.lexists(checked_run)
+    marker: dict[str, Any] | None = None
+
+    if existed_before:
+        marker = _delete_verified_run_dir(
+            checked_run,
+            expected_run_id=expected_run_id,
+            expected_identity=expected_identity,
+        )
+
+    removed = not os.path.lexists(checked_run)
     evidence_exists = evidence_dir.exists()
+
+    ev_marker: dict[str, Any] | None = None
+    if evidence_exists:
+        ev_marker, _ = load_verified_evidence_marker(
+            evidence_dir,
+            expected_run_id=(marker["run_id"] if marker else expected_run_id),
+        )
+
+    bound_run_id = (marker or {}).get("run_id") or expected_run_id or (ev_marker or {}).get("run_id")
+    launch_doc = read_json(evidence_dir / "launch.json") if (evidence_dir / "launch.json").is_file() else None
+    bound_revision = (marker or {}).get("git_revision") or (launch_doc or {}).get("git_revision") or git_info(repo_root)["revision"]
+    bound_binary_sha = (marker or {}).get("binary_sha256")
+    if bound_binary_sha is None and launch_doc is not None:
+        bound_binary_sha = launch_doc.get("binary_sha256")
+
     cleanup_report = {
         "phase": "cleanup",
         "timestamp": utc_now_iso(),
+        "run_id": bound_run_id,
+        "git_revision": bound_revision,
+        "binary_sha256": bound_binary_sha,
         "reason": reason,
         "run_dir_existed_before": existed_before,
         "run_dir_removed": removed,
         "evidence_dir_preserved": evidence_exists,
         "passed": removed and evidence_exists,
     }
-    evidence_dir.mkdir(parents=True, exist_ok=True)
-    write_json(evidence_dir / "cleanup.json", cleanup_report)
-    if (evidence_dir / "summary.json").is_file():
-        prev_summary = read_json(evidence_dir / "summary.json")
-        render_summary(
+
+    if evidence_exists:
+        persist_sanitized_json(
             evidence_dir,
-            simulated_failure=prev_summary.get("simulated_failure"),
-            fatal_error=prev_summary.get("fatal_error"),
+            ("cleanup.json",),
+            cleanup_report,
+            run_dir=run_dir,
+            run_id=bound_run_id,
+            git_revision=bound_revision,
+            binary_sha256=bound_binary_sha,
+            repo_root=repo_root,
         )
-    else:
-        hygiene = verify_evidence_hygiene(evidence_dir)
-        if not hygiene["passed"]:
-            raise VerificationError(f"Cleanup evidence failed hygiene scan: {hygiene['findings']}")
+        if (evidence_dir / "summary.json").is_file():
+            prev_summary = read_json(evidence_dir / "summary.json")
+            render_summary(
+                evidence_dir,
+                run_dir=run_dir,
+                expected_run_id=bound_run_id,
+                expected_revision=bound_revision,
+                expected_binary_sha256=bound_binary_sha,
+                simulated_failure=prev_summary.get("simulated_failure"),
+                fatal_error=prev_summary.get("fatal_error"),
+                repo_root=repo_root,
+            )
 
     if not removed:
         raise VerificationError("Cleanup failed: --run-dir still exists")
+    if existed_before and not evidence_exists:
+        raise VerificationError("Cleanup removed --run-dir, but --evidence-dir does not exist")
     print(
         f"OK [cleanup:{reason}]: <run-dir> removed (existed_before={existed_before}); "
         f"<evidence-dir> preserved ({evidence_exists})"
@@ -1592,43 +2736,77 @@ def mode_all(
     sentinel_file: Path | None,
     feature_filter: str,
     simulate_drive_failure: bool,
+    *,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
 ) -> int:
-    fatal_error: str | None = None
+    claimed_run_id: str | None = None
+    claimed_identity: tuple[int, int] | None = None
+    bound_revision: str | None = None
+    bound_binary_sha: str | None = None
     exit_code = 0
+
     try:
-        mode_launch(run_dir, evidence_dir, sentinel_file)
-        mode_doctor(run_dir, evidence_dir, sentinel_file)
+        launch_ev = mode_launch(
+            run_dir,
+            evidence_dir,
+            sentinel_file,
+            cleanup_on_failure=True,
+            repo_root=repo_root,
+        )
+        claimed_run_id = launch_ev["run_id"]
+        bound_revision = launch_ev["git_revision"]
+        bound_binary_sha = launch_ev["binary_sha256"]
+        _, claimed_identity = load_verified_run_marker(run_dir, require_ready=True, expected_run_id=claimed_run_id)
+
+        mode_doctor(run_dir, evidence_dir, sentinel_file, timeout_sec=timeout_sec, repo_root=repo_root)
         mode_drive(
             run_dir,
             evidence_dir,
             sentinel_file,
             feature_filter,
             simulate_drive_failure=simulate_drive_failure,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
         )
     except Exception as exc:
-        fatal_error = sanitize_text(str(exc), run_dir, evidence_dir)
+        fatal_error = sanitize_text(str(exc), run_dir, evidence_dir, repo_root)
         exit_code = 1
         print(f"FAIL [all]: {fatal_error}", file=sys.stderr)
-        if evidence_dir.exists() or run_dir.exists():
-            evidence_dir.mkdir(parents=True, exist_ok=True)
-            render_summary(
-                evidence_dir,
-                simulated_failure=fatal_error if simulate_drive_failure else None,
-                fatal_error=None if simulate_drive_failure else fatal_error,
-            )
+        # Only update summary if THIS invocation actually claimed evidence_dir.
+        if claimed_run_id is not None and evidence_dir.exists():
+            try:
+                render_summary(
+                    evidence_dir,
+                    run_dir=run_dir,
+                    expected_run_id=claimed_run_id,
+                    expected_revision=bound_revision,
+                    expected_binary_sha256=bound_binary_sha,
+                    simulated_failure=fatal_error if simulate_drive_failure else None,
+                    fatal_error=None if simulate_drive_failure else fatal_error,
+                    repo_root=repo_root,
+                )
+            except HygieneBlockError:
+                pass
     finally:
-        cleanup_reason = "on_failure" if exit_code != 0 else "normal"
-        try:
-            if run_dir.exists() and (run_dir / RUN_MARKER_FILENAME).is_file():
-                mode_cleanup(run_dir, evidence_dir, reason=cleanup_reason)
-            else:
-                mode_cleanup(run_dir, evidence_dir, reason=f"{cleanup_reason}_no_run_dir")
-        except Exception as cleanup_exc:
-            print(
-                f"FAIL [cleanup]: {sanitize_text(str(cleanup_exc), run_dir, evidence_dir)}",
-                file=sys.stderr,
-            )
-            exit_code = 1
+        # Strict ownership rule: ONLY delete a run directory claimed by THIS invocation.
+        if claimed_run_id is not None and claimed_identity is not None:
+            cleanup_reason = "on_failure" if exit_code != 0 else "normal"
+            try:
+                mode_cleanup(
+                    run_dir,
+                    evidence_dir,
+                    reason=cleanup_reason,
+                    expected_run_id=claimed_run_id,
+                    expected_identity=claimed_identity,
+                    repo_root=repo_root,
+                )
+            except Exception as cleanup_exc:
+                print(
+                    f"FAIL [cleanup]: {sanitize_text(str(cleanup_exc), run_dir, evidence_dir, repo_root)}",
+                    file=sys.stderr,
+                )
+                exit_code = 1
 
     return exit_code
 
@@ -1662,12 +2840,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--case",
         default="ad-hoc",
-        help="Case identifier label when using --mode exec.",
+        help="Single-component case identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ for --mode exec.",
     )
     parser.add_argument(
         "--expect-json",
         action="store_true",
         help="Validate stdout as a blood-suite/v1 JSON envelope when using --mode exec.",
+    )
+    parser.add_argument(
+        "--expect-exit",
+        type=int,
+        default=None,
+        help="Assert exact child exit code when using --mode exec (for example 0 or 2).",
+    )
+    parser.add_argument(
+        "--timeout-sec",
+        type=float,
+        default=15.0,
+        help="Per-invocation subprocess timeout in seconds (default: 15.0).",
     )
     parser.add_argument(
         "--sentinel-file",
@@ -1698,6 +2888,9 @@ def main(raw_argv: list[str] | None = None) -> int:
     if forwarded_argv and args.mode != "exec":
         print("FAIL: extra arguments after '--' are only valid with --mode exec", file=sys.stderr)
         return 2
+    if args.timeout_sec <= 0:
+        print("FAIL: --timeout-sec must be positive", file=sys.stderr)
+        return 2
 
     run_dir_raw = Path(args.run_dir)
     evidence_dir_raw = Path(args.evidence_dir)
@@ -1707,10 +2900,10 @@ def main(raw_argv: list[str] | None = None) -> int:
         run_dir, evidence_dir = validate_directory_boundaries(run_dir_raw, evidence_dir_raw)
 
         if args.mode == "launch":
-            mode_launch(run_dir, evidence_dir, sentinel_file)
+            mode_launch(run_dir, evidence_dir, sentinel_file, cleanup_on_failure=True)
             return 0
         if args.mode == "doctor":
-            mode_doctor(run_dir, evidence_dir, sentinel_file)
+            mode_doctor(run_dir, evidence_dir, sentinel_file, timeout_sec=args.timeout_sec)
             return 0
         if args.mode == "drive":
             mode_drive(
@@ -1719,6 +2912,7 @@ def main(raw_argv: list[str] | None = None) -> int:
                 sentinel_file,
                 args.feature,
                 simulate_drive_failure=args.simulate_drive_failure,
+                timeout_sec=args.timeout_sec,
             )
             return 0
         if args.mode == "exec":
@@ -1729,7 +2923,9 @@ def main(raw_argv: list[str] | None = None) -> int:
                 feature_id=args.feature,
                 case_id=args.case,
                 expect_json=args.expect_json,
+                expect_exit=args.expect_exit,
                 argv=forwarded_argv,
+                timeout_sec=args.timeout_sec,
             )
             return 0
         if args.mode == "cleanup":
@@ -1742,6 +2938,7 @@ def main(raw_argv: list[str] | None = None) -> int:
                 sentinel_file,
                 args.feature,
                 simulate_drive_failure=args.simulate_drive_failure,
+                timeout_sec=args.timeout_sec,
             )
     except VerificationError as exc:
         print(f"FAIL [{args.mode}]: {exc}", file=sys.stderr)

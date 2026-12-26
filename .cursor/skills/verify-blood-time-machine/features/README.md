@@ -5,25 +5,26 @@ This directory is the maintained source for verifying user-facing behavior of th
 ## Baseline preconditions
 
 - Put Blood `0.0.23` on `PATH` (`export PATH="$HOME/.blood/bin:$PATH"`), with Clang 16+ and Python 3.9+ available.
-- Choose a unique disposable `--run-dir` and a strictly disjoint `--evidence-dir`, both outside the repository working tree (for example `/tmp/btm-run-<id>` and `/tmp/btm-evidence-<id>`).
-- Run `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode launch --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"` to build `<run-dir>/bin/bdev-tm` and seed the disposable workspace sentinels.
-- Run `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode doctor --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"` and require exit `0`, matching Git revision, matching binary SHA-256, `0.1.0-alpha.1` / Blood `0.0.23` contract output, and zero mutations.
-- Never drive a pre-existing `./bdev-tm` binary at the repository root or share a `--run-dir` between concurrent runs.
+- Choose a fresh, non-symlink `--run-dir` and a strictly disjoint fresh `--evidence-dir`, both outside the repository working tree (for example `/tmp/btm-run-<id>` and `/tmp/btm-evidence-<id>`).
+- Run `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode launch --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"` to claim both directories atomically, build `<run-dir>/bin/bdev-tm`, and seed workspace sentinels.
+- Run `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode doctor --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"` and require exit `0`, matching `(st_dev, st_ino)` ownership, matching Git `HEAD`, matching binary SHA-256, `0.1.0-alpha.1` / Blood `0.0.23` contract output, and zero mutations.
+- Never drive a pre-existing `./bdev-tm` binary at the repository root or reuse a populated `--run-dir` or `--evidence-dir` across runs.
 
 ## Driving conventions
 
 - Start every feature recipe from a healthy Doctor check in the owned `$RUN_DIR`.
-- Run all CLI invocations through `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py` (`--mode drive` for full feature groups or `--mode exec` for individual commands) so every invocation runs with isolated `cwd`, `HOME`, `TMPDIR`, and `XDG_*` paths.
-- Treat every argument list as literal, including flag ordering (`--json` before and after commands), `--format json` / `--format=json`, and control-character inputs.
-- Exercise both human text mode and JSON mode (`--json` / `--format json`) for every feature.
-- Validate every JSON stdout payload independently against `contracts/v1/bdev-contract.schema.json`.
-- Verify per-invocation SHA-256 content fingerprints (paths, permissions, and file bytes) across `<run-dir>/workspace`, `<run-dir>/env`, and the repository guard before and after each command.
-- Run `--mode cleanup` after verification (or after any failed run). Cleanup removes `$RUN_DIR` and preserves `$EVIDENCE_DIR`.
+- Run all CLI invocations through `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py` (`--mode drive` for full feature groups across all 120 cases, or `--mode exec --case <id> --expect-exit <N>` for individual commands) so every invocation runs with isolated `cwd`, `HOME`, `TMPDIR`, and `XDG_*` paths.
+- Treat every argument list as literal, including flag ordering (`--json` before and after commands), `--format json` and `--format=json`, and control-character inputs.
+- Exercise both human text mode and JSON mode (`--json`, `--format json`, `--format=json`) for every feature.
+- Validate every JSON stdout payload independently against `contracts/v1/bdev-contract.schema.json` (82 schema-validated envelopes across the three feature groups).
+- Verify per-invocation SHA-256 content, permission, and symlink-target-hash fingerprints across `<run-dir>/workspace`, `<run-dir>/env`, and the repository working tree before and after each command.
+- Run `--mode cleanup` after verification (or after any failed run). Cleanup verifies ownership, removes `$RUN_DIR`, preserves `$EVIDENCE_DIR`, and finalizes `summary.json` and `summary.md`.
 
 ## Proof and skip reporting
 
-- Record the exact `argv`, separate `stdout` and `stderr`, `exit_code`, independent schema validation result, before/after SHA-256 fingerprints, Git revision, logical binary path (`<run-dir>/bin/bdev-tm`), and binary SHA-256 for every driven command.
-- Keep all evidence sanitized (no local home directories, private addresses, or credentials) and verified by `scripts/check_hygiene.py` rules.
+- Record `run_id`, `git_revision`, logical `binary_path` (`<run-dir>/bin/bdev-tm`), `binary_sha256`, exact `argv`, separate `stdout` and `stderr`, `exit_code`, `timed_out`, independent schema validation result, and before/after SHA-256 fingerprints for every driven command.
+- Sanitize and scan every artifact in memory with `scripts/check_hygiene.py` rules before writing to disk so raw secrets, private paths, and forbidden filenames never touch disk.
+- Bind every artifact to the same `(run_id, git_revision, binary_sha256)` tuple; `overall_passed` requires Launch, Doctor, all three feature groups, Cleanup, and hygiene to pass with zero stale or mismatched reports.
 - Record the `feature_id` and `sub_feature` with every proof entry.
 - Report any unreachable path with the attempted command and the unmet precondition, and record missing preconditions in that feature's `Gotchas`.
 - Never report a skipped command or flag variant as verified through a different entry point.
@@ -41,6 +42,6 @@ Keep internal implementation details out of this map. Name only user entry point
 
 ## Features
 
-- [CLI version, help, and JSON contracts](./cli-version-help-json.md) covers `--version`, `-V`, `version`, `--help`, `-h`, `help`, topic help, text and JSON modes, stream separation, and schema validation.
-- [CLI malformed arguments and control-character diagnostics](./cli-malformed-arguments.md) covers unknown flags and commands, missing or conflicting values, control-character and ANSI escape sanitization, and JSON error envelopes.
-- [CLI unsupported-command non-mutation refusals](./cli-unsupported-commands.md) covers explicit `NOT_IMPLEMENTED` refusals and per-invocation non-mutation checks for all 11 planned operational commands.
+- [CLI version, help, and JSON contracts](./cli-version-help-json.md) covers `--version`, `-V`, `version`, `--help`, `-h`, `help`, topic help, text and JSON modes, stream separation, and schema validation (20 cases).
+- [CLI malformed arguments and control-character diagnostics](./cli-malformed-arguments.md) covers unknown flags and commands, missing or conflicting values, control-character and ANSI escape sanitization, and JSON error envelopes (45 cases).
+- [CLI unsupported-command non-mutation refusals](./cli-unsupported-commands.md) covers explicit `NOT_IMPLEMENTED` refusals and per-invocation non-mutation checks for all 11 planned operational commands across text and all JSON flag forms (55 cases).

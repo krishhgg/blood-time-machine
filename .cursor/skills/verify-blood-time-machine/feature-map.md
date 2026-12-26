@@ -1,0 +1,12 @@
+# Blood Time Machine feature map
+
+This table tracks every user-facing `bdev-tm` feature, its current implementation phase, and the automated checks that verify it.
+
+| Feature | Invocation | Phase status | Expected behavior | Automated verification |
+| --- | --- | --- | --- | --- |
+| Version output (text) | `bdev-tm --version`, `-V`, `version` | Implemented (Phase 1A) | Prints binary, contract, and Blood `0.0.23` versions on stdout, empty stderr, exit `0`, zero mutations. | `apps/bdev/src/cli_tests.blood`, `scripts/test_cli_e2e.py` |
+| Version output (JSON) | `bdev-tm --version --json`, `--format json` | Implemented (Phase 1A) | Emits schema-valid `blood-suite/v1` `version` envelope (`status: "ok"`, `ok: true`) on stdout, empty stderr, exit `0`. | `apps/bdev/src/cli_tests.blood`, `scripts/test_cli_e2e.py`, `scripts/validate_contracts.py` |
+| Usage help (text & JSON) | `bdev-tm`, `--help`, `-h`, `help`, `<cmd> --help`, `help --json` | Implemented (Phase 1A) | Lists all planned commands and output flags (or emits a schema-valid `help` JSON envelope), empty stderr, exit `0`. | `apps/bdev/src/cli_tests.blood`, `scripts/test_cli_e2e.py` |
+| Non-mutating refusals for planned commands | `bdev-tm <save\|restore\|undo\|fork\|diff\|verify\|capture\|history\|apply\|ui\|mcp> [--json]` | Implemented (Phase 1A refusal) | Refuses cleanly with `NOT_IMPLEMENTED` on stderr (text) or schema-valid `status: "blocked"`, `ok: false` JSON on stdout with empty stderr, exit `2`, zero mutations. | `apps/bdev/src/cli_tests.blood`, `scripts/test_cli_e2e.py` |
+| Malformed flags, missing values, and control-char escaping | `bdev-tm --unknown-flag`, `--format`, `--format=xml`, `--json --format text`, flags containing `\n`, `\r`, `\t`, or `\x1b` | Implemented (Phase 1A) | Escapes control bytes before formatting diagnostics; returns `INVALID_ARGUMENT` on stderr (text) or schema-valid `status: "error"`, `ok: false` JSON on stdout with empty stderr, exit `2`, zero mutations. | `apps/bdev/src/cli_tests.blood`, `scripts/test_cli_e2e.py` |
+| Contract envelope and mutation approval validation | `contracts/v1/bdev-contract.schema.json`, `pkg/contract` | Implemented (Phase 1A) | Enforces typed wire-prefixed IDs, strict `Status` vs `VerificationVerdict` green rules, provisional sibling references, additive response decoding, and strict ASCII/`u64` `MutationApproval` checks. | `pkg/contract/src/*_tests.blood`, `scripts/validate_contracts.py` |

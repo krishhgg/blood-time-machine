@@ -5,12 +5,19 @@
 This project is written in Anomaly's Blood language (`v0.0.23`).
 
 - Inner loop: `blood test`
-- Finish gate: `blood check && blood lint && blood test && blood build`
-- Read the Blood compiler skill (`blood guide` / `blood guide std`) before editing `.blood` files.
+- Finish gate: `blood check && blood lint && blood test && blood build bdev.main -o bdev-tm`
+- Bare `blood build` fails at the workspace root in Blood `0.0.23`; always specify `bdev.main -o bdev-tm`.
+- Read the Blood compiler skill (`blood guide`, `blood guide std`, `blood guide packages`) before editing `.blood` files.
+
+## Branching and review policy
+
+- All changes after the initial baseline go through pull requests targeting `main` or their active stack base.
+- Never merge a pull request without explicit user authorization.
+- Keep pull requests small, independently reviewable, and green on standard GitHub Actions runners.
 
 ## Safety boundaries
 
-- Never commit secrets, credentials, `.env` files, raw browser sessions, or database captures.
+- Never commit secrets, credentials, `.env` files, raw browser sessions, database captures, private host addresses, or private operational notes.
 - Every state-mutating operation must default to a disposable copy, verify target identity before writing, and preserve the source checkpoint and working tree on failure.
 - Never silently overwrite human edits or evict unknown database connections.
 
@@ -18,7 +25,7 @@ This project is written in Anomaly's Blood language (`v0.0.23`).
 
 This repository uses project-local verification skills under `.cursor/skills/`:
 
-- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` (added once the runnable app lands).
+- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` and its `feature-map.md`.
 - Formal verification skill: `.cursor/skills/verify-formal-blood-time-machine/` (added for the checkpoint/undo/fork/apply safety state machine).
 
 Upkeep rules:

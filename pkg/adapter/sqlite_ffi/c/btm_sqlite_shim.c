@@ -1,11 +1,17 @@
+#if !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "btm_sqlite_shim.h"
 
+#include <errno.h>
 #include <inttypes.h>
 #include <limits.h>
 #include <sqlite3.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 
 /* ============================================================================
  * Owned Heap Buffer Passing (zero truncation, zero raw pointer arithmetic in Blood)
@@ -526,9 +532,10 @@ BtmSqliteProbeResult btm_sqlite_probe_writer(
         res.status = BTM_SQLITE_PROBE_ACTIVE_WRITER;
     } else if (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB) {
         res.status = BTM_SQLITE_PROBE_CORRUPT;
-    } else if (primary == SQLITE_CANTOPEN) {
-        res.status = BTM_SQLITE_PROBE_NOT_FOUND;
     } else {
+        /* sqlite3_open_v2 already succeeded on cpath; a subsequent SQLITE_CANTOPEN during
+         * BEGIN IMMEDIATE indicates an unreadable/invalid companion (e.g., directory at -wal)
+         * or I/O permission error, so report PROBE_ERROR (Unavailable) rather than NOT_FOUND. */
         res.status = BTM_SQLITE_PROBE_ERROR;
     }
     return res;
@@ -705,9 +712,15 @@ BtmSqliteTextResult btm_sqlite_integrity_check(uint64_t conn_handle) {
         return res;
     }
 
+    res.out_buf = dyn_into_handle(&out);
+    if (res.out_buf == 0) {
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory allocating integrity_check result buffer");
+        return res;
+    }
     res.rc = SQLITE_OK;
     res.extended_rc = SQLITE_OK;
-    res.out_buf = dyn_into_handle(&out);
     return res;
 }
 
@@ -729,8 +742,8 @@ BtmSqliteTextResult btm_sqlite_extract_schema(uint64_t conn_handle) {
     static const char *SCHEMA_SQL =
         "SELECT type, name, tbl_name, COALESCE(sql, '') "
         "FROM sqlite_master "
-        "WHERE name NOT LIKE 'sqlite_stat%' "
-        "  AND tbl_name NOT LIKE 'sqlite_stat%' "
+        "WHERE substr(name, 1, 11) != 'sqlite_stat' "
+        "  AND substr(tbl_name, 1, 11) != 'sqlite_stat' "
         "  AND name != '_btm_sentinels' "
         "  AND tbl_name != '_btm_sentinels' "
         "  AND type IN ('table', 'index', 'trigger', 'view') "
@@ -799,9 +812,15 @@ BtmSqliteTextResult btm_sqlite_extract_schema(uint64_t conn_handle) {
         return res;
     }
 
+    res.out_buf = dyn_into_handle(&out);
+    if (res.out_buf == 0) {
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory allocating schema result buffer");
+        return res;
+    }
     res.rc = SQLITE_OK;
     res.extended_rc = SQLITE_OK;
-    res.out_buf = dyn_into_handle(&out);
     return res;
 }
 
@@ -823,7 +842,7 @@ BtmSqliteTextResult btm_sqlite_list_user_tables(uint64_t conn_handle) {
     static const char *TABLES_SQL =
         "SELECT name FROM sqlite_master "
         "WHERE type = 'table' "
-        "  AND name NOT LIKE 'sqlite_%' "
+        "  AND substr(name, 1, 7) != 'sqlite_' "
         "  AND name != '_btm_sentinels' "
         "ORDER BY name ASC;";
 
@@ -875,9 +894,15 @@ BtmSqliteTextResult btm_sqlite_list_user_tables(uint64_t conn_handle) {
         return res;
     }
 
+    res.out_buf = dyn_into_handle(&out);
+    if (res.out_buf == 0) {
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory allocating user table list buffer");
+        return res;
+    }
     res.rc = SQLITE_OK;
     res.extended_rc = SQLITE_OK;
-    res.out_buf = dyn_into_handle(&out);
     return res;
 }
 
@@ -885,6 +910,7 @@ typedef struct BtmColInfo {
     char *name;
     int pk_order;
     int col_index;
+    int hidden;
 } BtmColInfo;
 
 static void free_col_infos(BtmColInfo *cols, size_t n) {
@@ -991,7 +1017,15 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         free(ctable);
         return res;
     }
-    sqlite3_bind_text(exists_stmt, 1, ctable, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_bind_text(exists_stmt, 1, ctable, -1, SQLITE_TRANSIENT);
+    if (rc != SQLITE_OK) {
+        res.rc = rc;
+        res.extended_rc = sqlite3_extended_errcode(db);
+        res.err_buf = buf_from_cstr(sqlite3_errmsg(db));
+        sqlite3_finalize(exists_stmt);
+        free(ctable);
+        return res;
+    }
     rc = sqlite3_step(exists_stmt);
     sqlite3_finalize(exists_stmt);
     if (rc != SQLITE_ROW) {
@@ -1002,10 +1036,11 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         return res;
     }
 
-    /* 2. Inspect PRAGMA table_info("<table_name>") for columns and PK order. */
+    /* 2. Inspect PRAGMA table_xinfo("<table_name>") so BOTH normal and generated/hidden columns
+     *    are seen (catching generated columns named _rowid_/rowid/oid that shadow hidden rowid). */
     BtmDynBuf pragma_sql;
     dyn_init(&pragma_sql);
-    dyn_push_cstr(&pragma_sql, "PRAGMA table_info(");
+    dyn_push_cstr(&pragma_sql, "PRAGMA table_xinfo(");
     dyn_push_sql_ident(&pragma_sql, ctable);
     dyn_push_cstr(&pragma_sql, ");");
     dyn_push_byte(&pragma_sql, '\0');
@@ -1014,7 +1049,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         free(ctable);
         res.rc = SQLITE_NOMEM;
         res.extended_rc = SQLITE_NOMEM;
-        res.err_buf = buf_from_cstr("out of memory building PRAGMA table_info");
+        res.err_buf = buf_from_cstr("out of memory building PRAGMA table_xinfo");
         return res;
     }
 
@@ -1029,6 +1064,11 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         return res;
     }
 
+    /* all_cols tracks every column in table_xinfo (including generated/hidden) for rowid alias
+     * shadowing checks; cols tracks normal stored columns (hidden == 0) for PK & row snapshots. */
+    BtmColInfo *all_cols = NULL;
+    size_t all_col_count = 0;
+    size_t all_col_cap = 0;
     BtmColInfo *cols = NULL;
     size_t col_count = 0;
     size_t col_cap = 0;
@@ -1040,11 +1080,56 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             const unsigned char *cname = sqlite3_column_text(info_stmt, 1);
             int cname_len = sqlite3_column_bytes(info_stmt, 1);
             int pk_ord = sqlite3_column_int(info_stmt, 5);
+            int hidden_flag = sqlite3_column_int(info_stmt, 6);
+            size_t clen = cname_len > 0 ? (size_t)cname_len : 0;
+
+            if (all_col_count == all_col_cap) {
+                size_t next_cap = all_col_cap == 0 ? 16 : all_col_cap * 2;
+                BtmColInfo *next = (BtmColInfo *)realloc(all_cols, next_cap * sizeof(BtmColInfo));
+                if (next == NULL) {
+                    sqlite3_finalize(info_stmt);
+                    free_col_infos(all_cols, all_col_count);
+                    free_col_infos(cols, col_count);
+                    free(ctable);
+                    res.rc = SQLITE_NOMEM;
+                    res.extended_rc = SQLITE_NOMEM;
+                    res.err_buf = buf_from_cstr("out of memory reading table_xinfo columns");
+                    return res;
+                }
+                all_cols = next;
+                all_col_cap = next_cap;
+            }
+            char *all_copied = (char *)malloc(clen + 1);
+            if (all_copied == NULL) {
+                sqlite3_finalize(info_stmt);
+                free_col_infos(all_cols, all_col_count);
+                free_col_infos(cols, col_count);
+                free(ctable);
+                res.rc = SQLITE_NOMEM;
+                res.extended_rc = SQLITE_NOMEM;
+                res.err_buf = buf_from_cstr("out of memory copying table_xinfo column name");
+                return res;
+            }
+            if (cname != NULL && clen > 0) {
+                memcpy(all_copied, cname, clen);
+            }
+            all_copied[clen] = '\0';
+            all_cols[all_col_count].name = all_copied;
+            all_cols[all_col_count].pk_order = pk_ord;
+            all_cols[all_col_count].col_index = (int)all_col_count;
+            all_cols[all_col_count].hidden = hidden_flag;
+            all_col_count++;
+
+            if (hidden_flag != 0) {
+                continue;
+            }
+
             if (col_count == col_cap) {
                 size_t next_cap = col_cap == 0 ? 16 : col_cap * 2;
                 BtmColInfo *next = (BtmColInfo *)realloc(cols, next_cap * sizeof(BtmColInfo));
                 if (next == NULL) {
                     sqlite3_finalize(info_stmt);
+                    free_col_infos(all_cols, all_col_count);
                     free_col_infos(cols, col_count);
                     free(ctable);
                     res.rc = SQLITE_NOMEM;
@@ -1055,10 +1140,10 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
                 cols = next;
                 col_cap = next_cap;
             }
-            size_t clen = cname_len > 0 ? (size_t)cname_len : 0;
             char *copied = (char *)malloc(clen + 1);
             if (copied == NULL) {
                 sqlite3_finalize(info_stmt);
+                free_col_infos(all_cols, all_col_count);
                 free_col_infos(cols, col_count);
                 free(ctable);
                 res.rc = SQLITE_NOMEM;
@@ -1073,6 +1158,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             cols[col_count].name = copied;
             cols[col_count].pk_order = pk_ord;
             cols[col_count].col_index = (int)col_count;
+            cols[col_count].hidden = hidden_flag;
             if (pk_ord > max_pk) {
                 max_pk = pk_ord;
             }
@@ -1084,6 +1170,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             res.extended_rc = sqlite3_extended_errcode(db);
             res.err_buf = buf_from_cstr(sqlite3_errmsg(db));
             sqlite3_finalize(info_stmt);
+            free_col_infos(all_cols, all_col_count);
             free_col_infos(cols, col_count);
             free(ctable);
             return res;
@@ -1097,6 +1184,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
     if (max_pk > 0) {
         pk_indices = (int *)malloc(col_count * sizeof(int));
         if (pk_indices == NULL) {
+            free_col_infos(all_cols, all_col_count);
             free_col_infos(cols, col_count);
             free(ctable);
             res.rc = SQLITE_NOMEM;
@@ -1113,15 +1201,15 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         }
     }
 
-    /* Detect an unshadowed SQLite rowid alias (_rowid_, rowid, oid) so BOTH keyless tables AND
-     * rowid tables with nullable non-INTEGER PRIMARY KEY columns receive unique, stable keys. */
+    /* Detect an unshadowed SQLite rowid alias (_rowid_, rowid, oid) across ALL table_xinfo
+     * columns (including virtual/stored generated columns!) so nullable PKs get stable keys. */
     static const char *ROWID_ALIASES[3] = { "_rowid_", "rowid", "oid" };
     const char *rowid_alias = NULL;
     for (size_t a = 0; a < 3; a++) {
         int shadowed = 0;
-        for (size_t i = 0; i < col_count; i++) {
+        for (size_t i = 0; i < all_col_count; i++) {
             const char *ca = ROWID_ALIASES[a];
-            const char *cb = cols[i].name;
+            const char *cb = all_cols[i].name;
             while (*ca != '\0' && *cb != '\0') {
                 unsigned char ua = (unsigned char)*ca++;
                 unsigned char ub = (unsigned char)*cb++;
@@ -1148,17 +1236,29 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         dyn_push_sql_ident(&probe_sql, ctable);
         dyn_push_cstr(&probe_sql, " LIMIT 0;");
         dyn_push_byte(&probe_sql, '\0');
-        if (!probe_sql.oom) {
-            sqlite3_stmt *probe_stmt = NULL;
-            if (sqlite3_prepare_v2(db, (const char *)probe_sql.data, -1, &probe_stmt, NULL) == SQLITE_OK) {
-                sqlite3_finalize(probe_stmt);
-                rowid_alias = ROWID_ALIASES[a];
-                dyn_free(&probe_sql);
-                break;
-            }
+        if (probe_sql.oom) {
+            dyn_free(&probe_sql);
+            free(pk_indices);
+            free_col_infos(all_cols, all_col_count);
+            free_col_infos(cols, col_count);
+            free(ctable);
+            res.rc = SQLITE_NOMEM;
+            res.extended_rc = SQLITE_NOMEM;
+            res.err_buf = buf_from_cstr("out of memory probing rowid alias");
+            return res;
+        }
+        sqlite3_stmt *probe_stmt = NULL;
+        if (sqlite3_prepare_v2(db, (const char *)probe_sql.data, -1, &probe_stmt, NULL) == SQLITE_OK) {
+            sqlite3_finalize(probe_stmt);
+            rowid_alias = ROWID_ALIASES[a];
+            dyn_free(&probe_sql);
+            break;
         }
         dyn_free(&probe_sql);
     }
+    free_col_infos(all_cols, all_col_count);
+    all_cols = NULL;
+    all_col_count = 0;
 
     int use_rowid_only = (pk_count == 0);
     int select_rowid = (rowid_alias != NULL);
@@ -1345,6 +1445,23 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
             dyn_push_cstr(&out, ",\"row_repr\":");
             dyn_push_json_str(&out, row_buf.data, row_buf.len);
             dyn_push_byte(&out, '}');
+
+            /* Fail closed immediately if ANY inner or outer buffer hit OOM (never emit truncated JSON). */
+            if (cell_buf.oom || pk_buf.oom || prev_pk_buf.oom || row_buf.oom || out.oom) {
+                sqlite3_finalize(sel_stmt);
+                dyn_free(&cell_buf);
+                dyn_free(&pk_buf);
+                dyn_free(&prev_pk_buf);
+                dyn_free(&row_buf);
+                dyn_free(&out);
+                free(pk_indices);
+                free_col_infos(cols, col_count);
+                free(ctable);
+                res.rc = SQLITE_NOMEM;
+                res.extended_rc = SQLITE_NOMEM;
+                res.err_buf = buf_from_cstr("out of memory serializing row snapshot");
+                return res;
+            }
         } else if (rc == SQLITE_DONE) {
             rc = SQLITE_OK;
             break;
@@ -1365,6 +1482,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         }
     }
 
+    int any_inner_oom = cell_buf.oom || pk_buf.oom || prev_pk_buf.oom || row_buf.oom;
     sqlite3_finalize(sel_stmt);
     dyn_free(&cell_buf);
     dyn_free(&pk_buf);
@@ -1375,7 +1493,7 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
     free(ctable);
 
     dyn_push_byte(&out, ']');
-    if (out.oom) {
+    if (any_inner_oom || out.oom) {
         dyn_free(&out);
         res.rc = SQLITE_NOMEM;
         res.extended_rc = SQLITE_NOMEM;
@@ -1383,9 +1501,15 @@ BtmSqliteTextResult btm_sqlite_snapshot_table_rows(
         return res;
     }
 
+    res.out_buf = dyn_into_handle(&out);
+    if (res.out_buf == 0) {
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory allocating row snapshot result buffer");
+        return res;
+    }
     res.rc = SQLITE_OK;
     res.extended_rc = SQLITE_OK;
-    res.out_buf = dyn_into_handle(&out);
     return res;
 }
 
@@ -1470,10 +1594,27 @@ BtmSqliteTextResult btm_sqlite_write_sentinel(
         return res;
     }
 
-    sqlite3_bind_text(stmt, 1, ckey, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 2, cval, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 3, csrc, -1, SQLITE_TRANSIENT);
-    sqlite3_bind_text(stmt, 4, cfork, -1, SQLITE_TRANSIENT);
+    rc = sqlite3_bind_text(stmt, 1, ckey, -1, SQLITE_TRANSIENT);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_bind_text(stmt, 2, cval, -1, SQLITE_TRANSIENT);
+    }
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_bind_text(stmt, 3, csrc, -1, SQLITE_TRANSIENT);
+    }
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_bind_text(stmt, 4, cfork, -1, SQLITE_TRANSIENT);
+    }
+    if (rc != SQLITE_OK) {
+        res.rc = rc;
+        res.extended_rc = sqlite3_extended_errcode(db);
+        res.err_buf = buf_from_cstr(sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        free(ckey);
+        free(cval);
+        free(csrc);
+        free(cfork);
+        return res;
+    }
 
     rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
@@ -1569,9 +1710,16 @@ BtmSqliteSentinelReadResult btm_sqlite_read_sentinel(
         return res;
     }
 
-    sqlite3_bind_text(stmt, 1, ckey, -1, SQLITE_TRANSIENT);
-    rc = sqlite3_step(stmt);
+    rc = sqlite3_bind_text(stmt, 1, ckey, -1, SQLITE_TRANSIENT);
     free(ckey);
+    if (rc != SQLITE_OK) {
+        res.rc = rc;
+        res.extended_rc = sqlite3_extended_errcode(db);
+        res.err_buf = buf_from_cstr(sqlite3_errmsg(db));
+        sqlite3_finalize(stmt);
+        return res;
+    }
+    rc = sqlite3_step(stmt);
 
     if (rc == SQLITE_ROW) {
         const unsigned char *v = sqlite3_column_text(stmt, 0);
@@ -1581,13 +1729,26 @@ BtmSqliteSentinelReadResult btm_sqlite_read_sentinel(
         const unsigned char *f = sqlite3_column_text(stmt, 2);
         int f_len = sqlite3_column_bytes(stmt, 2);
 
+        uint64_t vb = buf_from_bytes(v ? (const uint8_t *)v : (const uint8_t *)"", (size_t)(v_len > 0 ? v_len : 0));
+        uint64_t sb = buf_from_bytes(s ? (const uint8_t *)s : (const uint8_t *)"", (size_t)(s_len > 0 ? s_len : 0));
+        uint64_t fb = buf_from_bytes(f ? (const uint8_t *)f : (const uint8_t *)"", (size_t)(f_len > 0 ? f_len : 0));
+        sqlite3_finalize(stmt);
+        if (vb == 0 || sb == 0 || fb == 0) {
+            btm_sqlite_buf_free(vb);
+            btm_sqlite_buf_free(sb);
+            btm_sqlite_buf_free(fb);
+            res.found = 0;
+            res.rc = SQLITE_NOMEM;
+            res.extended_rc = SQLITE_NOMEM;
+            res.err_buf = buf_from_cstr("out of memory allocating sentinel read buffers");
+            return res;
+        }
         res.found = 1;
         res.rc = SQLITE_OK;
         res.extended_rc = SQLITE_OK;
-        res.value_buf = buf_from_bytes(v ? (const uint8_t *)v : (const uint8_t *)"", (size_t)(v_len > 0 ? v_len : 0));
-        res.source_id_buf = buf_from_bytes(s ? (const uint8_t *)s : (const uint8_t *)"", (size_t)(s_len > 0 ? s_len : 0));
-        res.fork_id_buf = buf_from_bytes(f ? (const uint8_t *)f : (const uint8_t *)"", (size_t)(f_len > 0 ? f_len : 0));
-        sqlite3_finalize(stmt);
+        res.value_buf = vb;
+        res.source_id_buf = sb;
+        res.fork_id_buf = fb;
         return res;
     }
 
@@ -1656,6 +1817,33 @@ static uint32_t read_be32(const uint8_t *p) {
          | (uint32_t)p[3];
 }
 
+static uint32_t read_le32(const uint8_t *p) {
+    return (uint32_t)p[0]
+         | ((uint32_t)p[1] << 8)
+         | ((uint32_t)p[2] << 16)
+         | ((uint32_t)p[3] << 24);
+}
+
+/* SQLite WAL cumulative checksum per SQLite File Format Specification §4.1. */
+static void wal_checksum_bytes(
+    int big_endian,
+    const uint8_t *data,
+    size_t nbytes,
+    uint32_t *s0_io,
+    uint32_t *s1_io
+) {
+    uint32_t s0 = *s0_io;
+    uint32_t s1 = *s1_io;
+    for (size_t i = 0; i + 8u <= nbytes; i += 8u) {
+        uint32_t x0 = big_endian ? read_be32(data + i) : read_le32(data + i);
+        uint32_t x1 = big_endian ? read_be32(data + i + 4u) : read_le32(data + i + 4u);
+        s0 += x0 + s1;
+        s1 += x1 + s0;
+    }
+    *s0_io = s0;
+    *s1_io = s1;
+}
+
 static int is_valid_sqlite_page_size(uint32_t sz) {
     if (sz < 512u || sz > 65536u) {
         return 0;
@@ -1677,23 +1865,41 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
         return res;
     }
 
+    errno = 0;
     FILE *fp = fopen(cpath, "rb");
     if (fp == NULL) {
+        int err = errno;
         free(cpath);
-        res.rc = SQLITE_CANTOPEN;
-        res.err_buf = buf_from_cstr("unable to open SQLite database file for write watermark");
+        res.rc = (err == ENOENT) ? SQLITE_CANTOPEN : SQLITE_IOERR;
+        res.err_buf = buf_from_cstr(
+            err == ENOENT
+                ? "SQLite database file not found for write watermark"
+                : "failed to open SQLite database file for write watermark"
+        );
+        return res;
+    }
+
+    struct stat mst;
+    if (fstat(fileno(fp), &mst) != 0 || !S_ISREG(mst.st_mode)) {
+        fclose(fp);
+        free(cpath);
+        res.rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("SQLite database path is not a readable regular file");
         return res;
     }
 
     uint8_t hdr[100];
     size_t nread = fread(hdr, 1, sizeof(hdr), fp);
-    long main_end = -1;
-    if (fseek(fp, 0, SEEK_END) == 0) {
-        main_end = ftell(fp);
-    }
+    int main_io_err = ferror(fp);
     fclose(fp);
 
-    if (nread < sizeof(hdr) || main_end < 100 || memcmp(hdr, "SQLite format 3\0", 16) != 0) {
+    if (main_io_err) {
+        free(cpath);
+        res.rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("I/O error reading SQLite database header for write watermark");
+        return res;
+    }
+    if (nread < sizeof(hdr) || mst.st_size < 100 || memcmp(hdr, "SQLite format 3\0", 16) != 0) {
         free(cpath);
         res.rc = SQLITE_NOTADB;
         res.err_buf = buf_from_cstr("SQLite database file is truncated or missing SQLite 3 header magic");
@@ -1704,9 +1910,11 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     res.db_page_count = read_be32(hdr + 28);
     res.schema_cookie = read_be32(hdr + 40);
     res.version_valid_for = read_be32(hdr + 92);
-    res.main_file_size = (uint64_t)main_end;
+    res.main_file_size = (uint64_t)mst.st_size;
 
-    /* Inspect companion -wal file strictly read-only when present. */
+    /* Inspect companion -wal file strictly read-only when present. Fail closed on any
+     * non-ENOENT open error, non-regular file, truncated/corrupt WAL header, or short read,
+     * and validate SQLite WAL header + cumulative frame checksums per WAL specification. */
     size_t wal_path_len = path_len + 4u;
     char *wal_path = (char *)malloc(wal_path_len + 1u);
     if (wal_path == NULL) {
@@ -1719,60 +1927,132 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     memcpy(wal_path + path_len, "-wal", 5u);
     free(cpath);
 
+    errno = 0;
     FILE *wfp = fopen(wal_path, "rb");
+    int wal_open_err = errno;
     free(wal_path);
-    if (wfp != NULL) {
-        long wal_end = -1;
-        if (fseek(wfp, 0, SEEK_END) == 0) {
-            wal_end = ftell(wfp);
+    if (wfp == NULL) {
+        if (wal_open_err == ENOENT) {
+            res.rc = SQLITE_OK;
+            return res;
         }
-        /* Treat a 0-byte transient -wal file (created when a read-only WAL connection
-           attaches on Linux without a live -shm) identically to an absent -wal file. */
-        if (wal_end > 0) {
-            res.has_wal = 1;
-            res.wal_file_size = (uint64_t)wal_end;
-        }
-        if (wal_end >= 32 && fseek(wfp, 0, SEEK_SET) == 0) {
-            uint8_t whdr[32];
-            if (fread(whdr, 1, sizeof(whdr), wfp) == sizeof(whdr)) {
-                uint32_t magic = read_be32(whdr + 0);
-                uint32_t page_size = read_be32(whdr + 8);
-                if ((magic == 0x377f0682u || magic == 0x377f0683u)
-                    && is_valid_sqlite_page_size(page_size))
-                {
-                    res.wal_checkpoint_seq = read_be32(whdr + 12);
-                    res.wal_salt1 = read_be32(whdr + 16);
-                    res.wal_salt2 = read_be32(whdr + 20);
-
-                    uint64_t stride = 24u + (uint64_t)page_size;
-                    uint64_t offset = 32u;
-                    while (offset + stride <= res.wal_file_size) {
-                        if (fseek(wfp, (long)offset, SEEK_SET) != 0) {
-                            break;
-                        }
-                        uint8_t fhdr[24];
-                        if (fread(fhdr, 1, sizeof(fhdr), wfp) != sizeof(fhdr)) {
-                            break;
-                        }
-                        uint32_t f_salt1 = read_be32(fhdr + 8);
-                        uint32_t f_salt2 = read_be32(fhdr + 12);
-                        if (f_salt1 != res.wal_salt1 || f_salt2 != res.wal_salt2) {
-                            break;
-                        }
-                        res.wal_valid_frames++;
-                        if (read_be32(fhdr + 4) != 0u) {
-                            res.wal_commit_frames++;
-                        }
-                        res.wal_last_cksum1 = read_be32(fhdr + 16);
-                        res.wal_last_cksum2 = read_be32(fhdr + 20);
-                        offset += stride;
-                    }
-                }
-            }
-        }
-        fclose(wfp);
+        res.rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("failed to open SQLite -wal file for write watermark");
+        return res;
     }
 
+    struct stat wst;
+    if (fstat(fileno(wfp), &wst) != 0 || !S_ISREG(wst.st_mode)) {
+        fclose(wfp);
+        res.rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("SQLite -wal companion path is not a readable regular file");
+        return res;
+    }
+
+    /* Treat a 0-byte transient -wal file (created when a read-only WAL connection
+     * attaches on Linux without a live -shm) identically to an absent -wal file. */
+    if (wst.st_size == 0) {
+        fclose(wfp);
+        res.rc = SQLITE_OK;
+        return res;
+    }
+
+    res.has_wal = 1;
+    res.wal_file_size = (uint64_t)wst.st_size;
+    if (res.wal_file_size < 32u) {
+        fclose(wfp);
+        res.rc = SQLITE_CORRUPT;
+        res.err_buf = buf_from_cstr("SQLite -wal file is truncated (< 32-byte WAL header)");
+        return res;
+    }
+
+    uint8_t whdr[32];
+    if (fread(whdr, 1, sizeof(whdr), wfp) != sizeof(whdr) || ferror(wfp)) {
+        fclose(wfp);
+        res.rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("short or failed read while inspecting SQLite -wal header");
+        return res;
+    }
+
+    uint32_t magic = read_be32(whdr + 0);
+    uint32_t format_ver = read_be32(whdr + 4);
+    uint32_t page_size = read_be32(whdr + 8);
+    if ((magic != 0x377f0682u && magic != 0x377f0683u)
+        || format_ver != 3007000u
+        || !is_valid_sqlite_page_size(page_size))
+    {
+        fclose(wfp);
+        res.rc = SQLITE_CORRUPT;
+        res.err_buf = buf_from_cstr("SQLite -wal header has invalid magic, format version, or page size");
+        return res;
+    }
+
+    int big_endian_cksum = (magic == 0x377f0683u);
+    uint32_t c0 = 0;
+    uint32_t c1 = 0;
+    wal_checksum_bytes(big_endian_cksum, whdr, 24u, &c0, &c1);
+    if (c0 != read_be32(whdr + 24) || c1 != read_be32(whdr + 28)) {
+        fclose(wfp);
+        res.rc = SQLITE_CORRUPT;
+        res.err_buf = buf_from_cstr("SQLite -wal header failed checksum verification");
+        return res;
+    }
+
+    res.wal_checkpoint_seq = read_be32(whdr + 12);
+    res.wal_salt1 = read_be32(whdr + 16);
+    res.wal_salt2 = read_be32(whdr + 20);
+
+    uint8_t *page_buf = (uint8_t *)malloc((size_t)page_size);
+    if (page_buf == NULL) {
+        fclose(wfp);
+        res.rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory allocating WAL frame verification buffer");
+        return res;
+    }
+
+    uint64_t stride = 24u + (uint64_t)page_size;
+    uint64_t offset = 32u;
+    while (offset + stride <= res.wal_file_size) {
+        uint8_t fhdr[24];
+        if (fread(fhdr, 1, sizeof(fhdr), wfp) != sizeof(fhdr) || ferror(wfp)) {
+            free(page_buf);
+            fclose(wfp);
+            res.rc = SQLITE_IOERR;
+            res.err_buf = buf_from_cstr("short or failed read while reading SQLite -wal frame header");
+            return res;
+        }
+        if (fread(page_buf, 1, (size_t)page_size, wfp) != (size_t)page_size || ferror(wfp)) {
+            free(page_buf);
+            fclose(wfp);
+            res.rc = SQLITE_IOERR;
+            res.err_buf = buf_from_cstr("short or failed read while reading SQLite -wal frame payload");
+            return res;
+        }
+        uint32_t f_salt1 = read_be32(fhdr + 8);
+        uint32_t f_salt2 = read_be32(fhdr + 12);
+        if (f_salt1 != res.wal_salt1 || f_salt2 != res.wal_salt2) {
+            break;
+        }
+        uint32_t next_c0 = c0;
+        uint32_t next_c1 = c1;
+        wal_checksum_bytes(big_endian_cksum, fhdr, 8u, &next_c0, &next_c1);
+        wal_checksum_bytes(big_endian_cksum, page_buf, (size_t)page_size, &next_c0, &next_c1);
+        if (next_c0 != read_be32(fhdr + 16) || next_c1 != read_be32(fhdr + 20)) {
+            break;
+        }
+        c0 = next_c0;
+        c1 = next_c1;
+        res.wal_valid_frames++;
+        if (read_be32(fhdr + 4) != 0u) {
+            res.wal_commit_frames++;
+        }
+        res.wal_last_cksum1 = c0;
+        res.wal_last_cksum2 = c1;
+        offset += stride;
+    }
+
+    free(page_buf);
+    fclose(wfp);
     res.rc = SQLITE_OK;
     return res;
 }

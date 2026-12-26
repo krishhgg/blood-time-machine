@@ -366,3 +366,116 @@ test "sqlite_ffi: probe_active_writer and ReadOnlyWalSafe never checkpoint unche
         assert npk_rows[2].pk == "[\"T:k1\"]"
     }
 }
+
+test "sqlite_ffi: read_write_watermark fails closed on unreadable or corrupt WAL and validates cumulative frame checksums" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-wal-cksum-")?
+        defer close_temp_dir(move tmp)
+
+        // 1. Non-regular / unreadable -wal (directory at <db>-wal) MUST fail closed with SqliteFailed (never Ok/NotFound).
+        let dir_wal_db = tmp.join("dir_wal.sqlite")?
+        {
+            let c = open(dir_wal_db, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?
+        }
+        std.sys.Fs.create_dir("${dir_wal_db}-wal")?
+        assert (try read_write_watermark(dir_wal_db)) is .Err(.SqliteFailed { .. })
+        std.sys.Fs.remove("${dir_wal_db}-wal")?
+
+        // 2. Truncated < 32-byte -wal MUST fail closed with Corrupt.
+        std.sys.Fs.write("${dir_wal_db}-wal", std.bytes.of_str("short_wal_12345"))?
+        assert (try read_write_watermark(dir_wal_db)) is .Err(.Corrupt { .. })
+        std.sys.Fs.remove("${dir_wal_db}-wal")?
+
+        // 3. Real WAL file: corrupting the WAL header checksum fails closed with Corrupt;
+        //    corrupting frame 2's page bytes causes cumulative frame checksum validation to stop
+        //    before counting the tampered frame!
+        let live_db = tmp.join("live_cksum.sqlite")?
+        let copy_db = tmp.join("copy_cksum.sqlite")?
+        {
+            let w = open(live_db, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move w)
+            exec_sql(w, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            exec_sql(w, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);")?
+            exec_sql(w, "INSERT INTO t VALUES (1, 'tx_one');")?
+            exec_sql(w, "INSERT INTO t VALUES (2, 'tx_two');")?
+            std.sys.Fs.write(copy_db, std.sys.Fs.read(live_db)?)?
+            std.sys.Fs.write("${copy_db}-wal", std.sys.Fs.read("${live_db}-wal")?)?
+        }
+        let good_wal = std.sys.Fs.read("${copy_db}-wal")?
+        let wm_good = read_write_watermark(copy_db)?
+        assert wm_good.has_wal
+        assert wm_good.wal_valid_frames >= 2
+        assert wm_good.wal_commit_frames >= 2
+
+        // 3a. Flip a byte inside the WAL header checksum (byte 24) -> Corrupt!
+        let bad_hdr_wal = good_wal.clone()
+        bad_hdr_wal[24] = bad_hdr_wal[24] ^ 255u8
+        std.sys.Fs.write("${copy_db}-wal", bad_hdr_wal)?
+        assert (try read_write_watermark(copy_db)) is .Err(.Corrupt { .. })
+
+        // 3b. Flip a byte inside the LAST frame's page payload (keeping header & earlier frames valid)
+        //     -> cumulative checksum verification MUST reject the tampered frame so valid frame count drops!
+        let bad_frame_wal = good_wal.clone()
+        let last_byte = bad_frame_wal.len() - 16
+        bad_frame_wal[last_byte] = bad_frame_wal[last_byte] ^ 255u8
+        std.sys.Fs.write("${copy_db}-wal", bad_frame_wal)?
+        let wm_tampered = read_write_watermark(copy_db)?
+        assert wm_tampered.wal_valid_frames < wm_good.wal_valid_frames
+        assert wm_tampered != wm_good
+    }
+}
+
+test "sqlite_ffi: literal sqlite_ prefix filtering preserves sqliteData and sqliteXstat_user, and table_xinfo handles generated _rowid_ columns" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-p21-")?
+        defer close_temp_dir(move tmp)
+
+        let db_path = tmp.join("prefix_and_xinfo.sqlite")?
+        let conn = open(db_path, .ReadWriteCreate, 50i32)?
+        defer close_quiet(move conn)
+
+        // User tables whose names would be falsely matched by SQL LIKE 'sqlite_%' / 'sqlite_stat%'
+        // because '_' is a single-char wildcard in SQL LIKE!
+        exec_sql(conn, "CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, v TEXT);")?
+        exec_sql(conn, "CREATE TABLE sqliteXstat_user (id INTEGER PRIMARY KEY, v TEXT);")?
+        exec_sql(conn, "INSERT INTO sqliteData VALUES (1, 'keep_a');")?
+        exec_sql(conn, "INSERT INTO sqliteXstat_user VALUES (1, 'keep_b');")?
+
+        // Table with a VIRTUAL generated column named `_rowid_` AND a nullable non-INTEGER PK.
+        // Both NULL-PK rows have length(v) == 3, so generated `_rowid_` is identically 3 for both!
+        // PRAGMA table_xinfo MUST detect `_rowid_` as shadowed and fall back to true `rowid` (1, 2).
+        exec_sql(
+            conn,
+            "CREATE TABLE gen_shadow (k TEXT PRIMARY KEY, v TEXT NOT NULL, _rowid_ INTEGER GENERATED ALWAYS AS (length(v)) VIRTUAL);",
+        )?
+        exec_sql(conn, "INSERT INTO gen_shadow (k, v) VALUES (NULL, 'abc'), (NULL, 'def'), ('k1', 'xyz');")?
+        // Populate real internal sqlite_stat1 via ANALYZE so we prove internal tables stay excluded.
+        exec_sql(conn, "ANALYZE;")?
+
+        let tables = list_user_tables(conn)?
+        assert tables.contains("sqliteData")
+        assert tables.contains("sqliteXstat_user")
+        assert tables.contains("gen_shadow")
+        assert !tables.contains("sqlite_stat1")
+
+        let schema = extract_schema(conn)?
+        let has_sqlite_data = for o in schema {
+            if o.name == "sqliteData" { break true }
+        } else { false }
+        let has_sqlite_xstat = for o in schema {
+            if o.name == "sqliteXstat_user" { break true }
+        } else { false }
+        let has_stat1 = for o in schema {
+            if o.name == "sqlite_stat1" { break true }
+        } else { false }
+        assert has_sqlite_data && has_sqlite_xstat && !has_stat1
+
+        let gen_rows = snapshot_table_rows(conn, "gen_shadow")?
+        assert gen_rows.len() == 3
+        assert gen_rows[0].pk == "[\"N\",\"R:1\"]"
+        assert gen_rows[1].pk == "[\"N\",\"R:2\"]"
+        assert gen_rows[2].pk == "[\"T:k1\"]"
+    }
+}

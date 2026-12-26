@@ -11,10 +11,17 @@ priv struct DiffTarget {
     path: str
 }
 
-/// Tracks all moved prior-fork artifacts during a higher-generation `OwnershipHandoff` so any
-/// failure during companion relocation, promotion, marker update, or final `PRAGMA integrity_check`
-/// restores the prior fork DB (preserving its exact `(dev, ino)`), all prior companions
-/// (`-wal`/`-shm`/`-journal`), and exact prior `<dest>.btm-owner.json` bytes atomically.
+/// Explicit typed outcome of `rollback_handoff` so callers can NEVER claim the prior fork
+/// was restored intact unless every moved artifact and the prior ownership marker were
+/// positively verified on disk and synced.
+@derive(Eq, Show)
+priv enum RollbackOutcome {
+    RestoredIntact
+    Incomplete { rollback_dir: str, detail: str }
+}
+
+/// Exact moved-artifact manifest for a higher-generation `OwnershipHandoff` so rollback uses
+/// identity-checked, no-clobber `hard_link` restoration and preserves `rbk_dir` on any doubt.
 priv struct HandoffRollbackCtx {
     dest_path: str
     marker_path: str
@@ -24,11 +31,18 @@ priv struct HandoffRollbackCtx {
     rbk_main: str
     rbk_marker: str
     prior_marker_bytes: Vec<u8>
-    moved_main: bool
-    moved_wal: bool
-    moved_shm: bool
-    moved_journal: bool
+    prior_main_fid: Option<BoundFileId>
+    moved_wal: Option<BoundFileId>
+    moved_shm: Option<BoundFileId>
+    moved_journal: Option<BoundFileId>
+    new_fid: BoundFileId
     promoted_new: bool
+}
+
+priv struct RestoreBackupSpec {
+    bak_path: str
+    orig_path: str
+    expected_fid: BoundFileId
 }
 
 priv fn cleanup_handoff_rollback_dir(ctx: HandoffRollbackCtx) needs { std.sys.Fs } {
@@ -40,57 +54,233 @@ priv fn cleanup_handoff_rollback_dir(ctx: HandoffRollbackCtx) needs { std.sys.Fs
     let _ = try_remove_empty_dir(ctx.rbk_dir)
 }
 
-priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> bool needs { std.sys.Fs } {
-    let restored_ok = true
-    // 1. Remove any partially promoted replacement DB and freshly created companions.
+/// Restores a single moved backup artifact back to its original path using strict metadata
+/// verification, no-clobber `hard_link`, post-link `(dev, ino)` verification, and backup
+/// unlink ONLY after the restored link is positively verified.
+priv fn restore_backed_up_file_no_clobber(
+    spec: RestoreBackupSpec,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let bak_exists = probe_path_exists_strict(spec.bak_path)?
+    if !bak_exists {
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "expected rollback backup file '${spec.bak_path}' is missing"
+        }
+    }
+    let bak_fid = stat_bound_file_id(spec.bak_path)?
+    if bak_fid != spec.expected_fid {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "rollback backup file '${spec.bak_path}' (dev, ino) drifted from recorded prior identity"
+        }
+    }
+    match hard_link_no_clobber(spec.bak_path, spec.orig_path)? {
+        .Committed => ()
+        .AlreadyExists => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "destination '${spec.orig_path}' is occupied by another file; refusing to overwrite during rollback"
+        }
+    }
+    let orig_fid = stat_bound_file_id(spec.orig_path)?
+    if orig_fid != spec.expected_fid {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "restored path '${spec.orig_path}' failed post-link (dev, ino) verification"
+        }
+    }
+    try {
+        std.sys.Fs.remove(spec.bak_path)?
+    } catch {
+        io_err => fail btm.core.AdapterError.TransientFailure {
+            operation: "rollback.unlink_backup_link"
+            reason: "failed unlinking backup link '${spec.bak_path}' after restore: $io_err"
+        }
+    }
+}
+
+priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std.sys.Fs } {
+    // Clean up our own unpromoted temp file if still present with our exact new_fid.
+    if (try probe_path_exists_strict(ctx.tmp_path)) is .Ok(true) {
+        if (try stat_bound_file_id(ctx.tmp_path)) is .Ok(tfid) && tfid == ctx.new_fid {
+            let _ = try_remove_temp_file(ctx.tmp_path)
+        }
+    }
+
+    // 1. If we promoted tmp_path -> dest_path, positively verify dest_path STILL has new_fid
+    //    via strict metadata check BEFORE unlinking it so we can never unlink a foreign file!
     if ctx.promoted_new {
-        if !try_remove_temp_file(ctx.dest_path) {
-            restored_ok = false
+        let dest_present = match try probe_path_exists_strict(ctx.dest_path) {
+            .Ok(b) => b
+            .Err(err) => {
+                return RollbackOutcome.Incomplete {
+                    rollback_dir: ctx.rbk_dir.clone()
+                    detail: "strict metadata probe failed on promoted '${ctx.dest_path}' before unlink: $err"
+                }
+            }
         }
-        let _ = try_remove_temp_file("${ctx.dest_path}-wal")
-        let _ = try_remove_temp_file("${ctx.dest_path}-shm")
-        let _ = try_remove_temp_file("${ctx.dest_path}-journal")
-    }
-    // 2. Restore prior fork DB + companions back to dest_path* (rename preserves exact dev/ino!).
-    if ctx.moved_main && path_present_or_dangling(ctx.rbk_main) {
-        if (try std.sys.Fs.rename(ctx.rbk_main, ctx.dest_path)) is .Err(_) {
-            restored_ok = false
+        if dest_present {
+            let live_fid = match try stat_bound_file_id(ctx.dest_path) {
+                .Ok(fid) => fid
+                .Err(err) => {
+                    return RollbackOutcome.Incomplete {
+                        rollback_dir: ctx.rbk_dir.clone()
+                        detail: "cannot verify promoted '${ctx.dest_path}' (dev, ino) before unlink: $err"
+                    }
+                }
+            }
+            if live_fid != ctx.new_fid {
+                return RollbackOutcome.Incomplete {
+                    rollback_dir: ctx.rbk_dir.clone()
+                    detail: "promoted '${ctx.dest_path}' (dev, ino) no longer matches new_fid; refusing to unlink foreign replacement"
+                }
+            }
+            if (try std.sys.Fs.remove(ctx.dest_path)) is .Err(io_err) {
+                return RollbackOutcome.Incomplete {
+                    rollback_dir: ctx.rbk_dir.clone()
+                    detail: "failed unlinking promoted '${ctx.dest_path}': $io_err"
+                }
+            }
         }
     }
-    if ctx.moved_wal && path_present_or_dangling("${ctx.rbk_main}-wal") {
-        if (try std.sys.Fs.rename("${ctx.rbk_main}-wal", "${ctx.dest_path}-wal")) is .Err(_) {
-            restored_ok = false
+
+    // 2. Restore prior main DB FIRST via identity-checked, no-clobber hard_link. If main DB
+    //    cannot be restored (e.g., dest_path occupied by foreign file), STOP immediately so we
+    //    never attach our prior companions next to a foreign file and preserve rbk_dir intact!
+    if ctx.prior_main_fid is .Some(expected_main_fid) {
+        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+            bak_path: ctx.rbk_main.clone()
+            orig_path: ctx.dest_path.clone()
+            expected_fid: expected_main_fid
+        })) is .Err(err) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "failed restoring prior main DB '${ctx.dest_path}': $err"
+            }
         }
     }
-    if ctx.moved_shm && path_present_or_dangling("${ctx.rbk_main}-shm") {
-        if (try std.sys.Fs.rename("${ctx.rbk_main}-shm", "${ctx.dest_path}-shm")) is .Err(_) {
-            restored_ok = false
+
+    // 3. Restore every moved companion (-wal/-shm/-journal) via identity-checked no-clobber hard_link.
+    if ctx.moved_wal is .Some(expected_wal_fid) {
+        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+            bak_path: "${ctx.rbk_main}-wal"
+            orig_path: "${ctx.dest_path}-wal"
+            expected_fid: expected_wal_fid
+        })) is .Err(err) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "failed restoring prior -wal companion: $err"
+            }
         }
     }
-    if ctx.moved_journal && path_present_or_dangling("${ctx.rbk_main}-journal") {
-        if (try std.sys.Fs.rename("${ctx.rbk_main}-journal", "${ctx.dest_path}-journal")) is .Err(_) {
-            restored_ok = false
+    if ctx.moved_shm is .Some(expected_shm_fid) {
+        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+            bak_path: "${ctx.rbk_main}-shm"
+            orig_path: "${ctx.dest_path}-shm"
+            expected_fid: expected_shm_fid
+        })) is .Err(err) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "failed restoring prior -shm companion: $err"
+            }
         }
     }
-    // 3. Restore exact prior ownership sidecar bytes ONLY if marker_path was already modified
-    //    (so a failure during marker write itself leaves the untouched prior marker intact).
+    if ctx.moved_journal is .Some(expected_jrn_fid) {
+        if (try restore_backed_up_file_no_clobber(RestoreBackupSpec {
+            bak_path: "${ctx.rbk_main}-journal"
+            orig_path: "${ctx.dest_path}-journal"
+            expected_fid: expected_jrn_fid
+        })) is .Err(err) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "failed restoring prior -journal companion: $err"
+            }
+        }
+    }
+
+    // 4. Restore exact prior ownership sidecar bytes ONLY if marker_path was modified, then
+    //    positively re-read and confirm verbatim byte equality.
     let marker_already_intact = match try std.sys.Fs.read(ctx.marker_path) {
         .Ok(cur_bytes) => cur_bytes == ctx.prior_marker_bytes
         .Err(_) => false
     }
     if !marker_already_intact {
-        if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(_) {
-            restored_ok = false
+        if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(io_err) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "failed restoring prior ownership sidecar '${ctx.marker_path}': $io_err"
+            }
+        }
+        let verified_marker = match try std.sys.Fs.read(ctx.marker_path) {
+            .Ok(b) => b == ctx.prior_marker_bytes
+            .Err(_) => false
+        }
+        if !verified_marker {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "restored ownership sidecar '${ctx.marker_path}' failed post-write byte verification"
+            }
         }
     }
-    let _ = sync_dir_best_effort(ctx.parent_dir)
-    // 4. Always clean up replacement temp file; delete rollback dir ONLY if restore succeeded so
-    //    we never discard the last backup copy on a double fault.
-    let _ = try_remove_temp_file(ctx.tmp_path)
-    if restored_ok {
-        cleanup_handoff_rollback_dir(ctx)
+
+    // 5. Positive end-to-end verification of EVERY moved artifact's live FileId + parent dir sync
+    //    BEFORE removing rollback_dir!
+    if ctx.prior_main_fid is .Some(expected_main_fid) {
+        if (try stat_bound_file_id(ctx.dest_path)) != .Ok(expected_main_fid) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "positive verification failed for restored main DB '${ctx.dest_path}'"
+            }
+        }
     }
-    restored_ok
+    if ctx.moved_wal is .Some(expected_wal_fid) {
+        if (try stat_bound_file_id("${ctx.dest_path}-wal")) != .Ok(expected_wal_fid) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "positive verification failed for restored -wal companion"
+            }
+        }
+    }
+    if ctx.moved_shm is .Some(expected_shm_fid) {
+        if (try stat_bound_file_id("${ctx.dest_path}-shm")) != .Ok(expected_shm_fid) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "positive verification failed for restored -shm companion"
+            }
+        }
+    }
+    if ctx.moved_journal is .Some(expected_jrn_fid) {
+        if (try stat_bound_file_id("${ctx.dest_path}-journal")) != .Ok(expected_jrn_fid) {
+            return RollbackOutcome.Incomplete {
+                rollback_dir: ctx.rbk_dir.clone()
+                detail: "positive verification failed for restored -journal companion"
+            }
+        }
+    }
+    if (try sync_dir(ctx.parent_dir)) is .Err(io_err) {
+        return RollbackOutcome.Incomplete {
+            rollback_dir: ctx.rbk_dir.clone()
+            detail: "failed syncing parent directory '${ctx.parent_dir}' after rollback: $io_err"
+        }
+    }
+
+    // All moved artifacts positively restored & synced: safe to remove rollback backup dir.
+    cleanup_handoff_rollback_dir(ctx)
+    let _ = sync_dir_best_effort(ctx.parent_dir)
+    RollbackOutcome.RestoredIntact
+}
+
+/// Runs `rollback_handoff` after a primary handoff error, ALWAYS surfacing BOTH the primary
+/// error, the rollback failure detail, AND the exact preserved `rollback_dir` path whenever
+/// rollback is `Incomplete`.
+priv fn fail_handoff_with_rollback(
+    ctx: HandoffRollbackCtx,
+    primary_op: str,
+    primary_err: btm.core.AdapterError,
+) -> btm.core.AdapterError needs { std.sys.Fs } {
+    match rollback_handoff(ctx) {
+        .RestoredIntact => primary_err
+        .Incomplete { rollback_dir, detail } => btm.core.AdapterError.TransientFailure {
+            operation: "${primary_op}.rollback_incomplete"
+            reason: "primary handoff failure ($primary_err); rollback incomplete ($detail); preserved rollback_dir='$rollback_dir'"
+        }
+    }
 }
 
 priv fn map_ffi_error(op: str, err: btm.adapter.sqlite_ffi.SqliteError) -> btm.core.AdapterError {
@@ -1471,6 +1661,23 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
+                let prior_main_fid = match try stat_bound_file_id(dest_path) {
+                    .Ok(fid) => fid
+                    .Err(_) => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                            destination_identity: dest_id.clone()
+                            reason: "failed verifying prior fork (dev, ino) before handoff; preserving prior fork"
+                        }
+                    }
+                }
+                if prior_sidecar.file_id != .Some(prior_main_fid) {
+                    let _ = try_remove_temp_file(tmp_path)
+                    return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                        destination_identity: dest_id.clone()
+                        reason: "prior fork (dev, ino) drifted before handoff backup; refusing handoff"
+                    }
+                }
                 let new_fid = match try stat_bound_file_id(tmp_path) {
                     .Ok(fid) => fid
                     .Err(err) => {
@@ -1498,8 +1705,8 @@ pub layer DbAdapter.Sqlite(
                 }
 
                 // 2. Create an exclusive sibling rollback backup directory and move prior dest_path
-                //    + any existing (-wal/-shm/-journal) companions into it, preserving exact prior
-                //    marker bytes and syncing parent_dir.
+                //    + any existing (-wal/-shm/-journal) companions into it using strict lstat and
+                //    exact FileId capture, preserving prior marker bytes and syncing dirs.
                 let rbk_seq = st.next_tmp_seq
                 st.next_tmp_seq = rbk_seq + 1
                 let rbk_dir = match try allocate_exclusive_rollback_dir(
@@ -1525,105 +1732,172 @@ pub layer DbAdapter.Sqlite(
                     rbk_main: rbk_main.clone()
                     rbk_marker: rbk_marker.clone()
                     prior_marker_bytes: prior_marker_bytes.clone()
-                    moved_main: false
-                    moved_wal: false
-                    moved_shm: false
-                    moved_journal: false
+                    prior_main_fid: .None
+                    moved_wal: .None
+                    moved_shm: .None
+                    moved_journal: .None
+                    new_fid
                     promoted_new: false
                 }
                 match try create_exclusive_file_bytes(rbk_marker, prior_marker_bytes) {
                     .Ok(.Committed) => ()
                     .Ok(.AlreadyExists) => {
-                        rollback_handoff(rbk_ctx)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.backup_prior_marker"
-                            reason: "unexpected file collision inside fresh handoff rollback directory '$rbk_dir'"
-                        }
+                        fail fail_handoff_with_rollback(
+                            rbk_ctx,
+                            "restore.backup_prior_marker",
+                            btm.core.AdapterError.TransientFailure {
+                                operation: "restore.backup_prior_marker"
+                                reason: "unexpected file collision inside fresh handoff rollback directory '$rbk_dir'"
+                            },
+                        )
                     }
                     .Err(err) => {
-                        rollback_handoff(rbk_ctx)
-                        fail err.clone()
+                        fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_marker", err.clone())
                     }
                 }
                 match try std.sys.Fs.rename(dest_path, rbk_main) {
-                    .Ok(_) => rbk_ctx.moved_main = true
+                    .Ok(_) => rbk_ctx.prior_main_fid = .Some(prior_main_fid)
                     .Err(io_err) => {
-                        rollback_handoff(rbk_ctx)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.backup_prior_main"
-                            reason: "failed moving prior fork '$dest_path' into rollback backup dir: $io_err"
-                        }
+                        fail fail_handoff_with_rollback(
+                            rbk_ctx,
+                            "restore.backup_prior_main",
+                            btm.core.AdapterError.TransientFailure {
+                                operation: "restore.backup_prior_main"
+                                reason: "failed moving prior fork '$dest_path' into rollback backup dir: $io_err"
+                            },
+                        )
                     }
                 }
-                if path_present_or_dangling("${dest_path}-wal") {
+                let wal_exists = match try probe_path_exists_strict("${dest_path}-wal") {
+                    .Ok(b) => b
+                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_wal", err.clone())
+                }
+                if wal_exists {
+                    let wal_fid = match try stat_bound_file_id("${dest_path}-wal") {
+                        .Ok(fid) => fid
+                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_wal", err.clone())
+                    }
                     match try std.sys.Fs.rename("${dest_path}-wal", "${rbk_main}-wal") {
-                        .Ok(_) => rbk_ctx.moved_wal = true
+                        .Ok(_) => rbk_ctx.moved_wal = .Some(wal_fid)
                         .Err(io_err) => {
-                            rollback_handoff(rbk_ctx)
-                            fail btm.core.AdapterError.TransientFailure {
-                                operation: "restore.backup_prior_wal"
-                                reason: "failed moving prior -wal companion for '$dest_path': $io_err"
-                            }
+                            fail fail_handoff_with_rollback(
+                                rbk_ctx,
+                                "restore.backup_prior_wal",
+                                btm.core.AdapterError.TransientFailure {
+                                    operation: "restore.backup_prior_wal"
+                                    reason: "failed moving prior -wal companion for '$dest_path': $io_err"
+                                },
+                            )
                         }
                     }
                 }
-                if path_present_or_dangling("${dest_path}-shm") {
+                let shm_exists = match try probe_path_exists_strict("${dest_path}-shm") {
+                    .Ok(b) => b
+                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_shm", err.clone())
+                }
+                if shm_exists {
+                    let shm_fid = match try stat_bound_file_id("${dest_path}-shm") {
+                        .Ok(fid) => fid
+                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_shm", err.clone())
+                    }
                     match try std.sys.Fs.rename("${dest_path}-shm", "${rbk_main}-shm") {
-                        .Ok(_) => rbk_ctx.moved_shm = true
+                        .Ok(_) => rbk_ctx.moved_shm = .Some(shm_fid)
                         .Err(io_err) => {
-                            rollback_handoff(rbk_ctx)
-                            fail btm.core.AdapterError.TransientFailure {
-                                operation: "restore.backup_prior_shm"
-                                reason: "failed moving prior -shm companion for '$dest_path': $io_err"
-                            }
+                            fail fail_handoff_with_rollback(
+                                rbk_ctx,
+                                "restore.backup_prior_shm",
+                                btm.core.AdapterError.TransientFailure {
+                                    operation: "restore.backup_prior_shm"
+                                    reason: "failed moving prior -shm companion for '$dest_path': $io_err"
+                                },
+                            )
                         }
                     }
                 }
-                if path_present_or_dangling("${dest_path}-journal") {
+                let jrn_exists = match try probe_path_exists_strict("${dest_path}-journal") {
+                    .Ok(b) => b
+                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_journal", err.clone())
+                }
+                if jrn_exists {
+                    let jrn_fid = match try stat_bound_file_id("${dest_path}-journal") {
+                        .Ok(fid) => fid
+                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_journal", err.clone())
+                    }
                     match try std.sys.Fs.rename("${dest_path}-journal", "${rbk_main}-journal") {
-                        .Ok(_) => rbk_ctx.moved_journal = true
+                        .Ok(_) => rbk_ctx.moved_journal = .Some(jrn_fid)
                         .Err(io_err) => {
-                            rollback_handoff(rbk_ctx)
-                            fail btm.core.AdapterError.TransientFailure {
-                                operation: "restore.backup_prior_journal"
-                                reason: "failed moving prior -journal companion for '$dest_path': $io_err"
-                            }
+                            fail fail_handoff_with_rollback(
+                                rbk_ctx,
+                                "restore.backup_prior_journal",
+                                btm.core.AdapterError.TransientFailure {
+                                    operation: "restore.backup_prior_journal"
+                                    reason: "failed moving prior -journal companion for '$dest_path': $io_err"
+                                },
+                            )
                         }
                     }
                 }
                 if (try sync_dir(rbk_dir)) is .Err(io_err) {
-                    rollback_handoff(rbk_ctx)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.sync_rollback_dir"
-                        reason: "failed syncing handoff rollback backup directory '$rbk_dir': $io_err"
-                    }
+                    fail fail_handoff_with_rollback(
+                        rbk_ctx,
+                        "restore.sync_rollback_dir",
+                        btm.core.AdapterError.TransientFailure {
+                            operation: "restore.sync_rollback_dir"
+                            reason: "failed syncing handoff rollback backup directory '$rbk_dir': $io_err"
+                        },
+                    )
                 }
                 if (try sync_dir(parent_dir)) is .Err(io_err) {
-                    rollback_handoff(rbk_ctx)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.sync_parent_pre_promote"
-                        reason: "failed syncing parent directory '$parent_dir' before handoff promotion: $io_err"
-                    }
+                    fail fail_handoff_with_rollback(
+                        rbk_ctx,
+                        "restore.sync_parent_pre_promote",
+                        btm.core.AdapterError.TransientFailure {
+                            operation: "restore.sync_parent_pre_promote"
+                            reason: "failed syncing parent directory '$parent_dir' before handoff promotion: $io_err"
+                        },
+                    )
                 }
 
-                // 3. Promote tmp_path -> dest_path, write new ownership marker atomically, and run
-                //    final read-only integrity check; roll back prior fork + companions + marker on ANY failure!
-                match try std.sys.Fs.rename(tmp_path, dest_path) {
-                    .Ok(_) => rbk_ctx.promoted_new = true
-                    .Err(io_err) => {
-                        rollback_handoff(rbk_ctx)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.commit_file"
-                            reason: "failed to promote disposable SQLite fork '$dest_path': $io_err"
+                // 3. Promote tmp_path -> dest_path via NO-CLOBBER hard_link (never overwriting a
+                //    concurrent file created during the vacancy window!), unlink tmp_path ONLY
+                //    after hard_link succeeds, update marker, and run final PRAGMA integrity_check.
+                match try hard_link_no_clobber(tmp_path, dest_path) {
+                    .Ok(.Committed) => {
+                        rbk_ctx.promoted_new = true
+                        if (try std.sys.Fs.remove(tmp_path)) is .Err(io_err) {
+                            fail fail_handoff_with_rollback(
+                                rbk_ctx,
+                                "restore.unlink_promoted_tmp",
+                                btm.core.AdapterError.TransientFailure {
+                                    operation: "restore.unlink_promoted_tmp"
+                                    reason: "failed unlinking temporary handoff link '$tmp_path' after hard_link: $io_err"
+                                },
+                            )
                         }
+                    }
+                    .Ok(.AlreadyExists) => {
+                        // Another process created a file at dest_path during the vacancy window!
+                        // Do NOT overwrite or unlink dest_path, do NOT attach prior companions,
+                        // unlink only our own unpromoted tmp_path, and preserve rollback_dir intact!
+                        let _ = try_remove_temp_file(tmp_path)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.handoff_dest_occupied_during_promote"
+                            reason: "concurrent foreign file appeared at '$dest_path' during handoff promotion; refusing to overwrite foreign file and preserving prior fork backup intact at rollback_dir='$rbk_dir'"
+                        }
+                    }
+                    .Err(err) => {
+                        fail fail_handoff_with_rollback(rbk_ctx, "restore.commit_file", err.clone())
                     }
                 }
                 if (try sync_dir(parent_dir)) is .Err(io_err) {
-                    rollback_handoff(rbk_ctx)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.sync_parent_post_promote"
-                        reason: "failed syncing parent directory '$parent_dir' after handoff promotion: $io_err"
-                    }
+                    fail fail_handoff_with_rollback(
+                        rbk_ctx,
+                        "restore.sync_parent_post_promote",
+                        btm.core.AdapterError.TransientFailure {
+                            operation: "restore.sync_parent_post_promote"
+                            reason: "failed syncing parent directory '$parent_dir' after handoff promotion: $io_err"
+                        },
+                    )
                 }
                 if (try write_ownership_sidecar_atomic(
                     marker_path,
@@ -1637,22 +1911,39 @@ pub layer DbAdapter.Sqlite(
                         owned_staging_files: []
                     },
                 )) is .Err(err) {
-                    rollback_handoff(rbk_ctx)
-                    fail err.clone()
+                    fail fail_handoff_with_rollback(rbk_ctx, "restore.write_handoff_marker", err.clone())
                 }
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
-                    rollback_handoff(rbk_ctx)
-                    return btm.core.RestoreOutcome.IntegrityFailed {
-                        artifact_id: art.artifact_id.clone()
-                        reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check; rolled back prior fork intact"
+                    match rollback_handoff(rbk_ctx) {
+                        .RestoredIntact => {
+                            return btm.core.RestoreOutcome.IntegrityFailed {
+                                artifact_id: art.artifact_id.clone()
+                                reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check; rolled back prior fork intact"
+                            }
+                        }
+                        .Incomplete { rollback_dir, detail } => {
+                            fail btm.core.AdapterError.TransientFailure {
+                                operation: "restore.handoff_integrity_rollback_incomplete"
+                                reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check AND rollback was incomplete ($detail); preserved rollback_dir='$rollback_dir'"
+                            }
+                        }
                     }
                 }
                 if f_schema != art_schema {
-                    rollback_handoff(rbk_ctx)
-                    return btm.core.RestoreOutcome.IntegrityFailed {
-                        artifact_id: art.artifact_id.clone()
-                        reason: "promoted disposable SQLite fork schema diverged on final check; rolled back prior fork intact"
+                    match rollback_handoff(rbk_ctx) {
+                        .RestoredIntact => {
+                            return btm.core.RestoreOutcome.IntegrityFailed {
+                                artifact_id: art.artifact_id.clone()
+                                reason: "promoted disposable SQLite fork schema diverged on final check; rolled back prior fork intact"
+                            }
+                        }
+                        .Incomplete { rollback_dir, detail } => {
+                            fail btm.core.AdapterError.TransientFailure {
+                                operation: "restore.handoff_schema_rollback_incomplete"
+                                reason: "promoted disposable SQLite fork schema diverged on final check AND rollback was incomplete ($detail); preserved rollback_dir='$rollback_dir'"
+                            }
+                        }
                     }
                 }
 
@@ -2182,6 +2473,42 @@ pub layer DbAdapter.Sqlite(
                         generation: sidecar.ownership.generation
                         reason: "SQLite companion (-wal/-shm/-journal) for '$target_path' is a symbolic link; refusing deletion"
                         cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                }
+            }
+
+            // Refuse unlinking an owned disposable SQLite database while any reader, writer, or
+            // WAL connection still holds it open (SQLite How To Corrupt §2.1).
+            match btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(target_path, 0i32) {
+                .Idle => ()
+                .ActiveWriter { detail, .. } => {
+                    return btm.core.CleanupOutcome.TransientFailure {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: sidecar.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: sidecar.ownership.owner.clone()
+                            generation: sidecar.ownership.generation
+                            reason: "disposable SQLite fork '$rid' is actively in use (open reader, writer, or WAL connection); refusing cleanup to preserve DB and companions: $detail"
+                            cause: .TransientFailure {
+                                retryable: true
+                                retry_count: req.attempt_number
+                            }
+                        }
+                    }
+                }
+                .Corrupt { detail, .. } | .NotFound { detail, .. } | .Error { detail, .. } => {
+                    return btm.core.CleanupOutcome.TransientFailure {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: sidecar.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: sidecar.ownership.owner.clone()
+                            generation: sidecar.ownership.generation
+                            reason: "exclusive-access pre-cleanup probe failed for disposable SQLite fork '$rid'; preserving DB, companions, and marker: $detail"
+                            cause: .TransientFailure {
+                                retryable: true
+                                retry_count: req.attempt_number
+                            }
+                        }
                     }
                 }
             }

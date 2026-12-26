@@ -418,7 +418,7 @@ VERDICT_TO_DEVTOOLS_OUTCOME: dict[str, str] = {
 EXPECTED_BOUNDARY_CATEGORY_FLOORS: dict[str, int] = {
     "canonical_tm": 33,
     "carrier_conflict": 2,
-    "devtools_interop": 25,
+    "devtools_interop": 34,
     "duplicate_key": 14,
     "explicit_null": 27,
     "non_standard_json": 6,

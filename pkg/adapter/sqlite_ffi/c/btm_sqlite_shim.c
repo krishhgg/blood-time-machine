@@ -1547,12 +1547,14 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     FILE *wfp = fopen(wal_path, "rb");
     free(wal_path);
     if (wfp != NULL) {
-        res.has_wal = 1;
         long wal_end = -1;
         if (fseek(wfp, 0, SEEK_END) == 0) {
             wal_end = ftell(wfp);
         }
+        /* Treat a 0-byte transient -wal file (created when a read-only WAL connection
+           attaches on Linux without a live -shm) identically to an absent -wal file. */
         if (wal_end > 0) {
+            res.has_wal = 1;
             res.wal_file_size = (uint64_t)wal_end;
         }
         if (wal_end >= 32 && fseek(wfp, 0, SEEK_SET) == 0) {

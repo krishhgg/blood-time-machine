@@ -2,10 +2,11 @@
 """Formal verification runner for Blood Time Machine safety state machines.
 
 Runs the pinned Blood `pkg/verify` formal suites with verdict caching disabled,
-verifies zero skipped or refused tests, parses explicit `*_verdict=Proved`
-fields and complete-alphabet coverage metrics, and fails closed if any proof
-returns `Bounded`, `Sampled`, `Unknown`, or `Violated`, or if any mutant gate
-or exact oracle check is missing or degraded.
+verifies zero skipped or refused tests, enforces explicit `*_verdict=Proved` on
+every proof field, enforces exact complete-alphabet pair equality
+(`checked_state_events == explore_states * expected_events`) and non-regressing
+state/edge floors across every declared suite, and provides `--self-test` to
+prove fail-closed rejection of non-Proved verdicts and incomplete coverage.
 """
 
 from __future__ import annotations
@@ -31,14 +32,35 @@ FORMAL_TEST_FILES = [
 EXPECTED_TEST_COUNT = 7
 EXPECTED_MUTANTS = {
     "checkpoint_sm": 12,
-    "fork_verify_sm": 17,
-    "workspace_mutation_sm": 26,
+    "fork_verify_sm": 18,
+    "workspace_mutation_sm": 30,
 }
 EXPECTED_EVENTS = {
     "checkpoint_sm": 28,
     "fork_verify_sm": 44,
     "workspace_mutation_sm": 30,
 }
+EXPECTED_BINDING_EVENTS = 12
+
+# Non-regressing state/edge coverage floors anchored to the verified bounds
+# (CP_CRASH_BUDGET = 2, full 44-event Fork lifecycle + 12-event 4-field binding,
+# full 30-event Workspace mutation + untouched exact-rollback sub-model).
+MIN_FLOORS = {
+    "checkpoint_sm": {"explore_states": 5257, "explore_edges": 147196},
+    "fork_verify_sm": {
+        "explore_states": 7130,
+        "explore_edges": 313720,
+        "binding_states": 1824,
+        "binding_edges": 21888,
+    },
+    "workspace_mutation_sm": {
+        "explore_states": 5936,
+        "explore_edges": 178080,
+        "untouched_states": 1856,
+        "untouched_edges": 50112,
+    },
+}
+
 REQUIRED_VERDICT_FIELDS = {
     "checkpoint_sm": ("explore_verdict", "liveness_verdict", "refine_verdict"),
     "fork_verify_sm": (
@@ -98,31 +120,11 @@ def _resolve_blood_bin() -> str:
     return "blood"
 
 
-def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
-    blood_bin = _resolve_blood_bin()
-    missing_files = [rel for rel in FORMAL_TEST_FILES if not (repo_root / rel).is_file()]
-    if missing_files:
-        return (
-            1,
-            {"ok": False, "error": f"missing formal test file(s): {', '.join(missing_files)}"},
-            "",
-        )
-
-    env = dict(os.environ)
-    env["BLOOD_NO_VERDICT_CACHE"] = "1"
-    cmd = [blood_bin, "test", "--show-output", *FORMAL_TEST_FILES]
-    proc = subprocess.run(
-        cmd,
-        cwd=str(repo_root),
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-
+def validate_blood_output(returncode: int, combined: str) -> tuple[int, dict[str, object]]:
+    """Pure fail-closed validator over `blood test --show-output` transcripts."""
     errors: list[str] = []
-    if proc.returncode != 0:
-        errors.append(f"blood test exited with code {proc.returncode}")
+    if returncode != 0:
+        errors.append(f"blood test exited with code {returncode}")
 
     for label, pattern in FORBIDDEN_VERDICT_PATTERNS:
         if pattern.search(combined):
@@ -199,27 +201,80 @@ def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
                         f"model '{model_name}' field '{vfield}' must be 'Proved', got {got_v!r}"
                     )
             exp_states = int(m.get("explore_states", "0"))
+            exp_edges = int(m.get("explore_edges", "0"))
             ref_states = int(m.get("refine_states", "0"))
             fair_viol = int(m.get("liveness_fair", "1"))
             events_offered = int(m.get("events_offered", "0"))
             checked_pairs = int(m.get("checked_state_events", "0"))
-            if exp_states <= 0 or ref_states < exp_states:
+
+            floors = MIN_FLOORS[model_name]
+            if exp_states < floors["explore_states"]:
                 errors.append(
-                    f"model '{model_name}' invalid state coverage: explore_states={exp_states}, refine_states={ref_states}"
+                    f"model '{model_name}' explore_states={exp_states} regressed below floor {floors['explore_states']}"
+                )
+            if exp_edges < floors["explore_edges"]:
+                errors.append(
+                    f"model '{model_name}' explore_edges={exp_edges} regressed below floor {floors['explore_edges']}"
+                )
+            if ref_states < exp_states:
+                errors.append(
+                    f"model '{model_name}' invalid refinement coverage: refine_states={ref_states} < explore_states={exp_states}"
                 )
             if fair_viol != 0:
                 errors.append(
                     f"model '{model_name}' reported non-zero violating fair cycles: liveness_fair={fair_viol}"
                 )
-            min_events = EXPECTED_EVENTS[model_name]
-            if events_offered < min_events:
+
+            expected_events = EXPECTED_EVENTS[model_name]
+            if events_offered != expected_events:
                 errors.append(
-                    f"model '{model_name}' offered {events_offered} production events, expected at least {min_events}"
+                    f"model '{model_name}' events_offered={events_offered}, expected exact {expected_events}"
                 )
-            if checked_pairs < exp_states:
+            expected_pairs = exp_states * expected_events
+            if checked_pairs != expected_pairs:
                 errors.append(
-                    f"model '{model_name}' checked_state_events={checked_pairs} is below explore_states={exp_states}"
+                    f"model '{model_name}' checked_state_events={checked_pairs} != explore_states({exp_states}) * expected_events({expected_events}) = {expected_pairs}"
                 )
+
+            if model_name == "fork_verify_sm":
+                b_states = int(m.get("binding_states", "0"))
+                b_edges = int(m.get("binding_edges", "0"))
+                b_events = int(m.get("binding_events_offered", "0"))
+                b_pairs = int(m.get("binding_checked_state_events", "0"))
+                if b_states < floors["binding_states"]:
+                    errors.append(
+                        f"model '{model_name}' binding_states={b_states} regressed below floor {floors['binding_states']}"
+                    )
+                if b_edges < floors["binding_edges"]:
+                    errors.append(
+                        f"model '{model_name}' binding_edges={b_edges} regressed below floor {floors['binding_edges']}"
+                    )
+                if b_events != EXPECTED_BINDING_EVENTS:
+                    errors.append(
+                        f"model '{model_name}' binding_events_offered={b_events}, expected exact {EXPECTED_BINDING_EVENTS}"
+                    )
+                if b_pairs != b_states * EXPECTED_BINDING_EVENTS:
+                    errors.append(
+                        f"model '{model_name}' binding_checked_state_events={b_pairs} != binding_states({b_states}) * {EXPECTED_BINDING_EVENTS}"
+                    )
+
+            if model_name == "workspace_mutation_sm":
+                u_states = int(m.get("untouched_states", "0"))
+                u_edges = int(m.get("untouched_edges", "0"))
+                u_fair = int(m.get("untouched_fair", "1"))
+                if u_states < floors["untouched_states"]:
+                    errors.append(
+                        f"model '{model_name}' untouched_states={u_states} regressed below floor {floors['untouched_states']}"
+                    )
+                if u_edges < floors["untouched_edges"]:
+                    errors.append(
+                        f"model '{model_name}' untouched_edges={u_edges} regressed below floor {floors['untouched_edges']}"
+                    )
+                if u_fair != 0:
+                    errors.append(
+                        f"model '{model_name}' untouched_fair={u_fair}, expected 0"
+                    )
+
         got_mut = mutants.get(model_name)
         if got_mut is None:
             errors.append(f"missing FORMAL_MUTANTS output for model '{model_name}'")
@@ -248,7 +303,129 @@ def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
         "truth_table": truth_table,
         "errors": errors,
     }
-    return (0 if not errors else 1), report, combined
+    return (0 if not errors else 1), report
+
+
+def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
+    blood_bin = _resolve_blood_bin()
+    missing_files = [rel for rel in FORMAL_TEST_FILES if not (repo_root / rel).is_file()]
+    if missing_files:
+        return (
+            1,
+            {"ok": False, "errors": [f"missing formal test file(s): {', '.join(missing_files)}"]},
+            "",
+        )
+
+    env = dict(os.environ)
+    env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    cmd = [blood_bin, "test", "--show-output", *FORMAL_TEST_FILES]
+    proc = subprocess.run(
+        cmd,
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    combined = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+    rc, report = validate_blood_output(proc.returncode, combined)
+    return rc, report, combined
+
+
+def _valid_sample_transcript() -> str:
+    return "\n".join(
+        [
+            "FORMAL_METRIC model=checkpoint_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved explore_states=5257 explore_edges=147196 explore_depth=16 liveness_sccs=447 liveness_fair=0 refine_states=5257 refine_edges=147196 refine_depth=15 events_offered=28 checked_state_events=147196 fairness=Weak(Reconcile),Weak(CleanupStaging)",
+            "FORMAL_MUTANTS model=checkpoint_sm caught=12",
+            "FORMAL_METRIC model=fork_verify_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved binding_explore_verdict=Proved binding_refine_verdict=Proved explore_states=7130 explore_edges=313720 explore_depth=22 liveness_sccs=300 liveness_fair=0 refine_states=7130 refine_edges=313720 refine_depth=21 binding_states=1824 binding_edges=21888 binding_depth=11 events_offered=44 checked_state_events=313720 binding_events_offered=12 binding_checked_state_events=21888 fairness=Weak(CleanupA),Weak(CleanupB),Weak(ReleaseHost),Strong(AdmitA)",
+            "FORMAL_TRUTH_TABLE model=fork_verify_sm combinations=8192 pass=1 regression=3 existing_failure=4 unstable=32 setup_failed=216 obsolete=7936",
+            "FORMAL_MUTANTS model=fork_verify_sm caught=18",
+            "FORMAL_METRIC model=workspace_mutation_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved untouched_explore_verdict=Proved untouched_liveness_verdict=Proved explore_states=5936 explore_edges=178080 explore_depth=16 liveness_sccs=2072 liveness_fair=0 untouched_states=1856 untouched_edges=50112 untouched_depth=9 untouched_sccs=4 untouched_fair=0 refine_states=5936 refine_edges=178080 refine_depth=15 events_offered=30 checked_state_events=178080 fairness=Weak(Recover)",
+            "FORMAL_MUTANTS model=workspace_mutation_sm caught=30",
+            "ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0",
+        ]
+    )
+
+
+def run_self_test() -> int:
+    """Proves fail-closed rejection of non-Proved verdicts, partial alphabets, and floor regressions."""
+    base = _valid_sample_transcript()
+    rc_ok, rep_ok = validate_blood_output(0, base)
+    if rc_ok != 0:
+        print(f"FAIL: self-test valid control rejected: {rep_ok['errors']}", file=sys.stderr)
+        return 1
+
+    negative_cases: list[tuple[str, str, str]] = [
+        (
+            "reject_missing_verdict",
+            base.replace("explore_verdict=Proved ", "", 1),
+            "must be 'Proved'",
+        ),
+        (
+            "reject_bounded_verdict",
+            base.replace("explore_verdict=Proved", "explore_verdict=Bounded", 1),
+            "non_proved_bounded",
+        ),
+        (
+            "reject_unknown_verdict",
+            base.replace("liveness_verdict=Proved", "liveness_verdict=Unknown", 1),
+            "non_proved_unknown",
+        ),
+        (
+            "reject_violated_verdict",
+            base.replace("refine_verdict=Proved", "refine_verdict=Violated", 1),
+            "non_proved_violated",
+        ),
+        (
+            "reject_sampled_binding_verdict",
+            base.replace("binding_refine_verdict=Proved", "binding_refine_verdict=Sampled", 1),
+            "non_proved_sampled",
+        ),
+        (
+            "reject_survived_mutant",
+            base + "\nSURVIVED fake_mutant survived",
+            "mutant_survived",
+        ),
+        (
+            "reject_skipped_test",
+            base.replace("skipped=0", "skipped=1"),
+            "expected 0 skipped tests",
+        ),
+        (
+            "reject_partial_fork_alphabet_pairs",
+            base.replace("checked_state_events=313720", "checked_state_events=292330"),
+            "checked_state_events=292330 !=",
+        ),
+        (
+            "reject_partial_binding_alphabet_pairs",
+            base.replace("binding_checked_state_events=21888", "binding_checked_state_events=18240"),
+            "binding_checked_state_events=18240 !=",
+        ),
+        (
+            "reject_checkpoint_state_floor_regression",
+            base.replace("explore_states=5257 explore_edges=147196", "explore_states=3301 explore_edges=92428")
+            .replace("refine_states=5257 refine_edges=147196", "refine_states=3301 refine_edges=92428")
+            .replace("checked_state_events=147196", "checked_state_events=92428"),
+            "regressed below floor 5257",
+        ),
+    ]
+
+    for case_name, sample, expected_substr in negative_cases:
+        rc, rep = validate_blood_output(0, sample)
+        errs = [str(e) for e in rep.get("errors", [])] if isinstance(rep.get("errors"), list) else []
+        if rc == 0:
+            print(f"FAIL: self-test '{case_name}' unexpectedly passed", file=sys.stderr)
+            return 1
+        if not any(expected_substr in err for err in errs):
+            print(
+                f"FAIL: self-test '{case_name}' missed expected error {expected_substr!r}; got {errs}",
+                file=sys.stderr,
+            )
+            return 1
+
+    print(
+        f"OK: formal runner self-test passed (1 positive control + {len(negative_cases)}/{len(negative_cases)} negative fail-closed cases)"
+    )
+    return 0
 
 
 def _print_human(report: dict[str, object]) -> None:
@@ -274,7 +451,9 @@ def _print_human(report: dict[str, object]) -> None:
             if "binding_states" in m:
                 line += (
                     f" 4field_binding=({m.get('binding_explore_verdict')}/{m.get('binding_refine_verdict')}, "
-                    f"states={m.get('binding_states')}, edges={m.get('binding_edges')}, depth={m.get('binding_depth')})"
+                    f"states={m.get('binding_states')}, edges={m.get('binding_edges')}, "
+                    f"events={m.get('binding_events_offered')}, pairs={m.get('binding_checked_state_events')}, "
+                    f"depth={m.get('binding_depth')})"
                 )
             if "untouched_states" in m:
                 line += (
@@ -312,11 +491,19 @@ def main() -> int:
         help="Emit structured JSON summary to stdout.",
     )
     parser.add_argument(
+        "--self-test",
+        action="store_true",
+        help="Run fail-closed parser/validator self-tests without running Blood.",
+    )
+    parser.add_argument(
         "--repo-root",
         default=str(REPO_ROOT),
         help="Optional override for repository root (used by disposable scratch break-tests).",
     )
     args = parser.parse_args()
+
+    if args.self_test:
+        return run_self_test()
 
     rc, report, raw_output = run_formal_suite(Path(args.repo_root).resolve())
     if args.json:

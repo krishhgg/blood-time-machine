@@ -141,12 +141,15 @@ priv fn verify_freeze_to_capture_watermark(
     st: AdapterState,
     req: btm.core.CaptureRequest,
     live_wm: btm.adapter.sqlite_ffi.WriteWatermark,
+    live_content_digest: str,
 ) -> Option<btm.core.CaptureOutcome> needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if !req.require_quiesced {
         return .None
     }
     let .Some(proof) = req.quiescence_proof else {
-        return .None
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "require_quiesced=true requires a verified CompleteBarrierProof"
+        }
     }
     let .Some(db_tok) = find_proof_db_token(proof, st.source_identity, req.fencing.generation) else {
         fail btm.core.AdapterError.PreconditionFailed {
@@ -154,21 +157,19 @@ priv fn verify_freeze_to_capture_watermark(
         }
     }
 
-    let (wm_store_path, strictly_required) = match st.quiescence_watermark_path {
-        .Some(p) => (p.clone(), true)
-        .None => (default_freeze_watermark_path(st.staging_root_dir), false)
-    }
-    if !strictly_required && !path_exists_safe(wm_store_path) {
-        return .None
+    // Fail closed unconditionally whenever the canonical freeze watermark ledger is missing
+    // or lacks a matching entry for the proof's Database recovery token.
+    let wm_store_path = st.quiescence_watermark_path
+    if !path_exists_safe(wm_store_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "freeze watermark ledger '$wm_store_path' is missing; refusing quiesced capture without verified freeze watermark evidence"
+        }
     }
     let store = read_freeze_watermark_store(wm_store_path)?
     let .Some(bound) = store.entries.lookup(db_tok.token_id) else {
-        if strictly_required {
-            fail btm.core.AdapterError.PreconditionFailed {
-                reason: "quiescence freeze token '${db_tok.token_id}' has no recorded freeze-time SQLite write watermark"
-            }
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "quiescence freeze token '${db_tok.token_id}' has no recorded freeze-time SQLite write watermark in '$wm_store_path'"
         }
-        return .None
     }
     if bound.barrier_id != db_tok.barrier_id
         || bound.participant_id != db_tok.participant_id
@@ -179,7 +180,7 @@ priv fn verify_freeze_to_capture_watermark(
             reason: "recorded freeze watermark binding for token '${db_tok.token_id}' does not match quiescence proof"
         }
     }
-    if live_wm != bound.watermark {
+    if live_wm != bound.watermark || live_content_digest != bound.content_digest {
         return .Some(btm.core.CaptureOutcome.RefusedActiveWriters {
             active_writer_count: 1
             reason: "source SQLite database was modified between quiescence freeze and capture (change_counter ${bound.watermark.file_change_counter}->${live_wm.file_change_counter}, wal_commits ${bound.watermark.wal_commit_frames}->${live_wm.wal_commit_frames})"
@@ -705,16 +706,17 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Verify source file is non-empty, carries SQLite 3 magic, and read pre-backup write watermark.
+            // Verify source file is non-empty, carries SQLite 3 magic, and read pre-backup watermark + content digest.
             let wm_before = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path) {
                 .Ok(w) => w
                 .Err(.NotFound { detail, .. }) => fail btm.core.AdapterError.NotFound { resource: detail }
                 .Err(.Corrupt { detail, .. }) => return btm.core.CaptureOutcome.CorruptSource { reason: detail }
                 .Err(err) => fail map_ffi_error("capture.read_watermark_before", err)
             }
+            let digest_before = compute_source_file_fingerprint(st.source_db_path)?
 
-            // Verify source DB change counter / WAL state did NOT advance between quiescence freeze and capture.
-            if verify_freeze_to_capture_watermark(st, req, wm_before)? is .Some(refusal) {
+            // Verify source DB watermark & content digest did NOT advance between quiescence freeze and capture.
+            if verify_freeze_to_capture_watermark(st, req, wm_before, digest_before)? is .Some(refusal) {
                 return refusal
             }
 
@@ -739,8 +741,8 @@ pub layer DbAdapter.Sqlite(
 
             // 3. Online Backup API into our exclusively created temp file, requiring BOTH
             //    step_rc == SQLITE_DONE AND finish_rc == SQLITE_OK, EXACTLY ONE finish, AND
-            //    zero source write-watermark advancement across the backup window.
-            let (backup_report, wm_after_res) = {
+            //    zero source watermark or content-digest drift across the backup window.
+            let (backup_report, wm_after_res, digest_after_res) = {
                 let src_conn = try {
                     btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
                 } catch {
@@ -769,7 +771,8 @@ pub layer DbAdapter.Sqlite(
                     st.backup_retry_sleep_ms,
                 )
                 let after_wm = try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path)
-                (rep, after_wm)
+                let after_digest = try compute_source_file_fingerprint(st.source_db_path)
+                (rep, after_wm, after_digest)
             }
 
             if !backup_report.is_complete_success() {
@@ -812,14 +815,21 @@ pub layer DbAdapter.Sqlite(
                     fail map_ffi_error("capture.read_watermark_after", err)
                 }
             }
-            if wm_after != wm_before {
+            let digest_after = match digest_after_res {
+                .Ok(d) => d
+                .Err(err) => {
+                    let _ = try_remove_temp_file(tmp_backup_path)
+                    fail err
+                }
+            }
+            if wm_after != wm_before || digest_after != digest_before {
                 let _ = try_remove_temp_file(tmp_backup_path)
                 let _ = try_remove_temp_file("${tmp_backup_path}-wal")
                 let _ = try_remove_temp_file("${tmp_backup_path}-shm")
                 let _ = try_remove_temp_file("${tmp_backup_path}-journal")
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
-                    reason: "source SQLite database write watermark advanced during online backup (change_counter ${wm_before.file_change_counter}->${wm_after.file_change_counter}, wal_commits ${wm_before.wal_commit_frames}->${wm_after.wal_commit_frames})"
+                    reason: "source SQLite database changed during online backup (change_counter ${wm_before.file_change_counter}->${wm_after.file_change_counter}, wal_commits ${wm_before.wal_commit_frames}->${wm_after.wal_commit_frames})"
                 }
             }
             if btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms)

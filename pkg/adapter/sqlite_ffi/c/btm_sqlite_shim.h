@@ -66,6 +66,26 @@ typedef struct BtmSqliteSentinelReadResult {
     uint64_t err_buf;
 } BtmSqliteSentinelReadResult;
 
+typedef struct BtmSqliteWatermarkResult {
+    int32_t rc;
+    int32_t has_wal;
+    uint32_t file_change_counter;
+    uint32_t db_page_count;
+    uint32_t schema_cookie;
+    uint32_t version_valid_for;
+    uint64_t main_file_size;
+    uint32_t wal_checkpoint_seq;
+    uint32_t wal_salt1;
+    uint32_t wal_salt2;
+    uint32_t _pad;
+    uint64_t wal_file_size;
+    uint64_t wal_valid_frames;
+    uint64_t wal_commit_frames;
+    uint32_t wal_last_cksum1;
+    uint32_t wal_last_cksum2;
+    uint64_t err_buf;
+} BtmSqliteWatermarkResult;
+
 uint64_t btm_sqlite_buf_len(uint64_t handle);
 int32_t btm_sqlite_buf_copy(uint64_t handle, uint8_t *dst, size_t dst_len);
 void btm_sqlite_buf_free(uint64_t handle);
@@ -123,6 +143,11 @@ BtmSqliteTextResult btm_sqlite_exec(
     uint64_t conn_handle,
     const uint8_t *sql,
     size_t sql_len
+);
+
+BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
+    const uint8_t *path,
+    size_t path_len
 );
 
 #ifdef __cplusplus

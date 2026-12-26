@@ -3,6 +3,9 @@ namespace btm.adapter.sqlite
 /// Current schema version for `<dest>.btm-owner.json` sidecar ownership markers.
 pub const OWNERSHIP_SIDECAR_VERSION: u32 = 1
 
+/// Current schema version for persisted freeze-to-capture write watermark records.
+pub const FREEZE_WATERMARK_STORE_VERSION: u32 = 1
+
 /// Live on-disk ownership sidecar persisted at `<dest>.btm-owner.json` for every owned
 /// disposable SQLite clone or staging destination. Re-verified from disk before handoff
 /// or deletion so foreign or ownership-lost files are never touched.
@@ -24,6 +27,32 @@ pub fn OwnershipSidecar.validate(s: OwnershipSidecar) fails { btm.core.AdapterEr
     s.ownership.validate()?
 }
 
+/// Durable freeze-time SQLite write watermark bound to a specific `QuiescenceRecoveryToken`,
+/// allowing `DbAdapter.capture` to detect any write committed between `freeze` and `capture`.
+@derive(Eq, Show, std.Json)
+pub struct BoundFreezeWatermark {
+    pub token_id: str
+    pub barrier_id: str
+    pub participant_id: str
+    pub target_identity: str
+    pub fencing_generation: u64
+    pub watermark: btm.adapter.sqlite_ffi.WriteWatermark
+}
+
+/// Persisted map of active freeze watermarks keyed by `token_id`.
+@derive(Eq, Show, std.Json)
+pub struct FreezeWatermarkStore {
+    pub version: u32 = FREEZE_WATERMARK_STORE_VERSION
+    pub entries: Map<str, BoundFreezeWatermark>
+}
+
+/// Outcome of a kernel-enforced non-overwriting file commit (`link(2)` + unlink temp).
+@derive(Copy, Eq, Show)
+pub enum ExclusiveCommitResult {
+    Committed
+    AlreadyExists
+}
+
 /// Configuration binding a logical SQLite target identity to real on-disk paths.
 @derive(Eq, Show)
 pub struct AdapterConfig {
@@ -32,6 +61,7 @@ pub struct AdapterConfig {
     pub staging_root_dir: str
     pub forks_root_dir: str
     pub current_generation: u64
+    pub quiescence_watermark_path: Option<str> = .None
     pub probe_busy_timeout_ms: i32 = 0i32
     pub backup_pages_per_step: i32 = 64i32
     pub backup_max_retries: i32 = 4i32
@@ -45,6 +75,7 @@ pub struct AdapterState {
     pub staging_root_dir: str
     pub forks_root_dir: str
     pub current_generation: u64
+    pub quiescence_watermark_path: Option<str>
     pub probe_busy_timeout_ms: i32
     pub backup_pages_per_step: i32
     pub backup_max_retries: i32
@@ -92,12 +123,24 @@ pub fn AdapterState.new(
             reason: "current_generation must be >= 1"
         }
     }
+    let norm_wm: Option<str> = if config.quiescence_watermark_path is .Some(p) {
+        if p.is_empty() {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "sqlite_config.quiescence_watermark_path"
+                reason: "quiescence_watermark_path cannot be empty when present"
+            }
+        }
+        .Some(std.path.normalize(p))
+    } else {
+        .None
+    }
     AdapterState {
         source_identity: config.source_identity.clone()
         source_db_path: std.path.normalize(config.source_db_path)
         staging_root_dir: std.path.normalize(config.staging_root_dir)
         forks_root_dir: std.path.normalize(config.forks_root_dir)
         current_generation: config.current_generation
+        quiescence_watermark_path: norm_wm
         probe_busy_timeout_ms: config.probe_busy_timeout_ms
         backup_pages_per_step: config.backup_pages_per_step
         backup_max_retries: config.backup_max_retries
@@ -134,6 +177,16 @@ pub fn AdapterState.register_published_store_root(
 /// Returns the deterministic sidecar ownership marker path `<dest>.btm-owner.json`.
 pub fn ownership_sidecar_path(dest_path: str) -> str {
     "${dest_path}.btm-owner.json"
+}
+
+/// Default freeze watermark ledger path under an adapter's staging root directory.
+pub fn default_freeze_watermark_path(staging_root_dir: str) -> str {
+    std.path.normalize("${staging_root_dir}/.btm-freeze-watermarks.json")
+}
+
+/// Companion freeze watermark ledger path derived from a quiescence recovery JSON path.
+pub fn recovery_watermark_path(recovery_state_path: str) -> str {
+    "${recovery_state_path}.watermarks.json"
 }
 
 priv fn is_safe_filename_byte(b: u8) -> bool {
@@ -202,6 +255,87 @@ pub fn is_symlink_path(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
+/// Returns true if `path` exists or is a dangling symbolic link (`lstat` succeeds).
+pub fn path_present_or_dangling(path: str) -> bool needs { std.sys.Fs } {
+    path_exists_safe(path) || is_symlink_path(path)
+}
+
+priv fn is_top_level_posix_segment(p: str) -> bool {
+    if p.len() <= 1 || p == "." {
+        return true
+    }
+    if p.byte(0) != '/' {
+        return false
+    }
+    let slashes: u64 = 0
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            slashes += 1
+        }
+    }
+    slashes <= 1
+}
+
+/// Returns true if `path` itself OR any existing intermediate directory component (other than
+/// OS-level depth-1 root aliases such as macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`)
+/// is a symbolic link.
+pub fn has_untrusted_symlink_component(path: str) -> bool needs { std.sys.Fs } {
+    let cur = std.path.normalize(path)
+    if is_symlink_path(cur) {
+        return true
+    }
+    loop (p: str = cur) {
+        if is_top_level_posix_segment(p) {
+            break false
+        }
+        if is_symlink_path(p) {
+            break true
+        }
+        let next_res = try std.path.parent(p)
+        let .Ok(parent) = next_res else {
+            break false
+        }
+        if parent.is_empty() || parent == p {
+            break false
+        }
+        continue(parent)
+    }
+}
+
+/// Canonicalizes `path` even when its final leaf or subdirectories do not yet exist by
+/// resolving the longest existing ancestor and re-appending the remaining relative tail.
+pub fn canonicalize_with_existing_ancestor(path: str) -> str needs { std.sys.Fs } {
+    let norm = std.path.normalize(path)
+    if (try std.sys.Fs.resolve(norm)) is .Ok(resolved) {
+        return resolved
+    }
+    let tail_parts: Vec<str> = []
+    let base = loop (cur: str = norm) {
+        let name = std.path.file_name_view_in(std.path.host_flavor(), cur)
+        let parent_res = try std.path.parent(cur)
+        let .Ok(parent) = parent_res else {
+            break cur
+        }
+        if parent.is_empty() || parent == cur {
+            break cur
+        }
+        if name is .Some(seg) && !seg.is_empty() {
+            tail_parts.push(seg.to_owned())
+        }
+        if (try std.sys.Fs.resolve(parent)) is .Ok(resolved_anc) {
+            break resolved_anc
+        }
+        continue(parent)
+    }
+    let rebuilt = base
+    let i = tail_parts.len()
+    while i > 0 {
+        i -= 1
+        rebuilt = std.path.join(rebuilt, tail_parts[i])
+    }
+    std.path.normalize(rebuilt)
+}
+
 /// Resolves the on-disk path for an existing database identity (source or restored fork).
 pub fn resolve_existing_db_path(
     st: AdapterState,
@@ -223,18 +357,19 @@ pub fn resolve_existing_db_path(
     .None
 }
 
-/// Returns true if two paths refer to the same file on disk (catching normalized paths,
-/// symlinks, and hardlinks via `FileId`).
+/// Returns true if two paths refer to the same file on disk, catching normalized equality,
+/// canonicalized ancestor/symlink resolution (even before the target exists), and hardlinks
+/// via device+inode (`Stat.file_id()`).
 pub fn paths_alias_on_disk(a: str, b: str) -> bool needs { std.sys.Fs } {
     let na = std.path.normalize(a)
     let nb = std.path.normalize(b)
     if na == nb {
         return true
     }
-    if (try std.sys.Fs.resolve(na)) is .Ok(ra) && (try std.sys.Fs.resolve(nb)) is .Ok(rb) {
-        if ra == rb {
-            return true
-        }
+    let ca = canonicalize_with_existing_ancestor(na)
+    let cb = canonicalize_with_existing_ancestor(nb)
+    if ca == cb {
+        return true
     }
     if (try std.sys.Fs.stat(na)) is .Ok(sa) && (try std.sys.Fs.stat(nb)) is .Ok(sb) {
         if sa.file_id() is .Some(fa) && sb.file_id() is .Some(fb) && fa == fb {
@@ -242,6 +377,117 @@ pub fn paths_alias_on_disk(a: str, b: str) -> bool needs { std.sys.Fs } {
         }
     }
     false
+}
+
+/// Exclusively allocates a new temporary file inside `dir` using kernel `O_CREAT | O_EXCL`
+/// (`OpenHow.ReadWriteCreateNew`) and unpredictable hashed entropy (`Fs.temp_seed`).
+/// Rejects symlinks, rejects source-DB aliasing (including device+inode checks on the opened fd),
+/// and NEVER overwrites or deletes pre-existing colliding files.
+pub fn allocate_exclusive_temp_file(
+    dir: str,
+    prefix: str,
+    salt: u64,
+    source_db_path: str,
+    initial_bytes: Option<Vec<u8>>,
+) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_dir = std.path.normalize(dir)
+    if has_untrusted_symlink_component(norm_dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to allocate temp file inside symbolic link directory '$norm_dir'"
+        }
+    }
+    let src_file_id: Option<std.sys.FileId> = match try std.sys.Fs.stat(source_db_path) {
+        .Ok(s) => s.file_id()
+        .Err(_) => .None
+    }
+
+    for attempt in 0u64..32u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+        let tag = btm.core.sha256_str_digest("btm.sqlite.excl_tmp.v1|$prefix|$pid|$seed|$salt|$attempt")
+        let token = tag[7..27]
+        let candidate = std.path.normalize("${norm_dir}/.${prefix}-${token}.tmp")
+        if paths_alias_on_disk(candidate, source_db_path) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "temporary file path '$candidate' aliases live source SQLite database"
+            }
+        }
+        match try std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew) {
+            .Ok(fd) => {
+                // Verify opened descriptor does not share device+inode with source DB.
+                let fd_alias = match (try std.sys.Fs.stat_fd(fd), src_file_id) {
+                    (.Ok(fs), .Some(src_id)) => fs.file_id() == .Some(src_id)
+                    _ => false
+                }
+                if fd_alias {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "allocated temp descriptor aliases live source SQLite database"
+                    }
+                }
+                if initial_bytes is .Some(bytes) {
+                    let write_res = try {
+                        std.sys.Fs.write_all(fd, bytes)?
+                        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                    }
+                    if write_res is .Err(io_err) {
+                        std.sys.Fs.close_quiet(move fd)
+                        let _ = try_remove_temp_file(candidate)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "allocate_exclusive_temp_file.write"
+                            reason: "failed writing exclusive temp file '$candidate': $io_err"
+                        }
+                    }
+                }
+                try {
+                    std.sys.Fs.close(move fd)?
+                } catch {
+                    io_err => {
+                        let _ = try_remove_temp_file(candidate)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "allocate_exclusive_temp_file.close"
+                            reason: "failed closing exclusive temp file '$candidate': $io_err"
+                        }
+                    }
+                }
+                return candidate
+            }
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
+            .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+                operation: "allocate_exclusive_temp_file.open"
+                reason: "failed creating exclusive temp file '$candidate': $io_err"
+            }
+        }
+    }
+    fail btm.core.AdapterError.TransientFailure {
+        operation: "allocate_exclusive_temp_file"
+        reason: "exhausted exclusive temp file allocation attempts in '$norm_dir'"
+    }
+}
+
+/// Atomically publishes an exclusively created temp file to `dest_path` without overwriting
+/// any pre-existing file (`link(2)` fails with `EEXIST` if `dest_path` already exists).
+/// Always cleans up `tmp_path` on both success and failure while preserving any existing `dest_path`.
+pub fn commit_exclusive_new_file(
+    tmp_path: str,
+    dest_path: str,
+) -> ExclusiveCommitResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    match try std.sys.Fs.link_os(std.path.OsPath.from_str(tmp_path), std.path.OsPath.from_str(dest_path)) {
+        .Ok(_) => {
+            let _ = try_remove_temp_file(tmp_path)
+            ExclusiveCommitResult.Committed
+        }
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {
+            let _ = try_remove_temp_file(tmp_path)
+            ExclusiveCommitResult.AlreadyExists
+        }
+        .Err(io_err) => {
+            let _ = try_remove_temp_file(tmp_path)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "commit_exclusive_new_file"
+                reason: "failed linking exclusive file '$tmp_path' -> '$dest_path': $io_err"
+            }
+        }
+    }
 }
 
 /// Checks for the standard 16-byte SQLite 3 database file header magic (`"SQLite format 3\0"`)
@@ -326,6 +572,11 @@ pub fn write_ownership_sidecar_atomic(
     sidecar: OwnershipSidecar,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     sidecar.validate()?
+    if has_untrusted_symlink_component(marker_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to write ownership sidecar through symbolic link '$marker_path'"
+        }
+    }
     let encoded = std.json.encode(sidecar)
     let bytes = std.bytes.of_str(encoded)
     try {
@@ -334,6 +585,105 @@ pub fn write_ownership_sidecar_atomic(
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "write_ownership_sidecar"
             reason: "failed to persist ownership marker '$marker_path': $err"
+        }
+    }
+}
+
+/// Reads the persisted freeze watermark ledger file from disk (returning empty store if absent).
+pub fn read_freeze_watermark_store(
+    store_path: str,
+) -> FreezeWatermarkStore needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !path_exists_safe(store_path) {
+        return FreezeWatermarkStore {
+            version: FREEZE_WATERMARK_STORE_VERSION
+            entries: Map.new()
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(store_path)?
+    } catch {
+        std.sys.IoError { .. } => fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed reading freeze watermark store '$store_path'"
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: store_path.clone()
+            reason: "freeze watermark store contains invalid UTF-8"
+        }
+    }
+    let store = try {
+        std.json.decode<FreezeWatermarkStore>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: store_path.clone()
+            reason: "freeze watermark store JSON decode failed: $err"
+        }
+    }
+    if store.version != FREEZE_WATERMARK_STORE_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: store_path.clone()
+            reason: "unsupported freeze watermark store version ${store.version}"
+        }
+    }
+    store
+}
+
+/// Persists a `BoundFreezeWatermark` entry atomically for `entry.token_id`.
+pub fn upsert_bound_freeze_watermark(
+    store_path: str,
+    entry: BoundFreezeWatermark,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if has_untrusted_symlink_component(store_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to write freeze watermark store through symbolic link '$store_path'"
+        }
+    }
+    if (try std.path.parent(store_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "upsert_bound_freeze_watermark.mkdir"
+                reason: "failed creating watermark store directory '$parent_dir': $err"
+            }
+        }
+    }
+    let store = read_freeze_watermark_store(store_path)?
+    store.entries.insert(entry.token_id.clone(), entry.clone())
+    let bytes = std.bytes.of_str(std.json.encode(store))
+    try {
+        std.sys.Fs.write_atomic(store_path, bytes)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "upsert_bound_freeze_watermark.write"
+            reason: "failed persisting freeze watermark store '$store_path': $err"
+        }
+    }
+}
+
+/// Removes a `token_id` entry from the freeze watermark ledger upon resume/reconciliation.
+pub fn remove_bound_freeze_watermark(
+    store_path: str,
+    token_id: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !path_exists_safe(store_path) {
+        return
+    }
+    if has_untrusted_symlink_component(store_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to update freeze watermark store through symbolic link '$store_path'"
+        }
+    }
+    let store = read_freeze_watermark_store(store_path)?
+    if store.entries.remove(token_id) is .Some(_) {
+        let bytes = std.bytes.of_str(std.json.encode(store))
+        try {
+            std.sys.Fs.write_atomic(store_path, bytes)?
+        } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "remove_bound_freeze_watermark.write"
+                reason: "failed updating freeze watermark store '$store_path': $err"
+            }
         }
     }
 }
@@ -347,7 +697,7 @@ pub fn remove_file_if_exists(
     }
 }
 
-/// Best-effort removal of a temporary file on error paths, returning whether cleanup succeeded.
+/// Best-effort removal of a temporary file created exclusively by this adapter.
 pub fn try_remove_temp_file(path: str) -> bool needs { std.sys.Fs } {
     match try remove_file_if_exists(path) {
         .Ok(_) => true

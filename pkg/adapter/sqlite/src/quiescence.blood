@@ -2,17 +2,20 @@ namespace btm.adapter.sqlite
 
 /// Runtime and persistent recovery state for the SQLite `QuiescenceParticipant`.
 /// Persists `btm.core.PersistedParticipantRecoveryState` as JSON when `recovery_state_path`
-/// is configured, maintaining strictly monotonic `next_token_seq` and bounded token IDs
-/// (`qtok_<16-hex>_g<gen>_s<seq>`) across restarts.
+/// is configured, records the freeze-time `WriteWatermark` (SQLite change counter + WAL state)
+/// into `watermark_path` to guard the freeze-to-capture window, and maintains strictly monotonic
+/// `next_token_seq` and bounded token IDs (`qtok_<16-hex>_g<gen>_s<seq>`) across restarts.
 pub struct QuiescenceState {
     pub participant_id: str
     pub target_identity: str
     pub source_db_path: str
     pub recovery_state_path: Option<str>
+    pub watermark_path: Option<str>
     pub current_generation: u64
     pub next_token_seq: u64
     pub frozen: bool
     pub active_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub active_watermark: Option<btm.adapter.sqlite_ffi.WriteWatermark>
     pub last_resumed_token: Option<btm.core.QuiescenceRecoveryToken>
     pub ownership_lost: bool
     pub probe_busy_timeout_ms: i32
@@ -26,7 +29,33 @@ pub struct QuiescenceConfig {
     pub source_db_path: str
     pub current_generation: u64
     pub recovery_state_path: Option<str> = .None
+    pub watermark_path: Option<str> = .None
     pub probe_busy_timeout_ms: i32 = 0i32
+}
+
+/// Builds a `QuiescenceConfig` bound directly to an `AdapterConfig`'s target, database path,
+/// generation, and freeze watermark ledger path.
+pub fn QuiescenceConfig.for_adapter(
+    participant_id: str,
+    adapter: AdapterConfig,
+    recovery_state_path: Option<str>,
+) -> QuiescenceConfig {
+    let wm_path: Option<str> = if adapter.quiescence_watermark_path is .Some(p) {
+        .Some(p.clone())
+    } else if recovery_state_path is .Some(rec_p) {
+        .Some(recovery_watermark_path(rec_p))
+    } else {
+        .Some(default_freeze_watermark_path(adapter.staging_root_dir))
+    }
+    QuiescenceConfig {
+        participant_id: participant_id.clone()
+        target_identity: adapter.source_identity.clone()
+        source_db_path: adapter.source_db_path.clone()
+        current_generation: adapter.current_generation
+        recovery_state_path: recovery_state_path.clone()
+        watermark_path: wm_path
+        probe_busy_timeout_ms: adapter.probe_busy_timeout_ms
+    }
 }
 
 pub fn QuiescenceState.new(
@@ -67,15 +96,30 @@ pub fn QuiescenceState.new(
     } else {
         .None
     }
+    let norm_wm: Option<str> = if config.watermark_path is .Some(p) {
+        if p.is_empty() {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "sqlite_quiescence.watermark_path"
+                reason: "watermark_path cannot be empty when present"
+            }
+        }
+        .Some(std.path.normalize(p))
+    } else if norm_rec is .Some(rec_p) {
+        .Some(recovery_watermark_path(rec_p))
+    } else {
+        .None
+    }
     QuiescenceState {
         participant_id: config.participant_id.clone()
         target_identity: config.target_identity.clone()
         source_db_path: std.path.normalize(config.source_db_path)
         recovery_state_path: norm_rec
+        watermark_path: norm_wm
         current_generation: config.current_generation
         next_token_seq: 1
         frozen: false
         active_token: .None
+        active_watermark: .None
         last_resumed_token: .None
         ownership_lost: false
         probe_busy_timeout_ms: config.probe_busy_timeout_ms
@@ -145,15 +189,22 @@ pub fn QuiescenceState.from_persisted_json(
     } else {
         .None
     }
+    let norm_wm: Option<str> = if norm_rec is .Some(rec_p) {
+        .Some(recovery_watermark_path(rec_p))
+    } else {
+        .None
+    }
     QuiescenceState {
         participant_id: snap.participant_id
         target_identity: snap.target_identity
         source_db_path: std.path.normalize(source_db_path)
         recovery_state_path: norm_rec
+        watermark_path: norm_wm
         current_generation: new_generation
         next_token_seq: snap.next_token_seq
         frozen: snap.frozen
         active_token: snap.active_token
+        active_watermark: .None
         last_resumed_token: snap.last_resumed_token
         ownership_lost: snap.ownership_lost
         probe_busy_timeout_ms: 0i32
@@ -191,6 +242,11 @@ priv fn persist_quiescence_snapshot(
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     snap.validate()?
     if recovery_path is .Some(path) {
+        if has_untrusted_symlink_component(path) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "refusing to persist recovery state through symbolic link '$path'"
+            }
+        }
         if (try std.path.parent(path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
             try {
                 std.sys.Fs.make_dir_all(parent_dir)?
@@ -221,8 +277,10 @@ priv fn release_quiescence_mutex(
 
 /// Real SQLite `QuiescenceParticipant` implementation (`BarrierParticipantKind.Database`).
 /// Verifies pre-freeze `QuiescenceIntentRecord`, checks active writers on a separate SQLite
-/// connection before issuing a bounded token (`qtok_<16-hex>_g<gen>_s<seq>`), enforces exact
-/// token binding on `resume` and `reconcile_after_restart`, and atomically persists recovery JSON.
+/// connection, records the exact SQLite DB change counter + WAL write watermark at freeze time
+/// so `DbAdapter.capture` detects any post-freeze write, issues a bounded token
+/// (`qtok_<16-hex>_g<gen>_s<seq>`), enforces exact token binding on `resume` and
+/// `reconcile_after_restart`, and atomically persists recovery JSON.
 pub layer QuiescenceParticipant.Sqlite(
     move state: std.sync.Shared<std.sync.Mutex<QuiescenceState>>,
 ): btm.core.QuiescenceParticipant needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
@@ -257,7 +315,7 @@ pub layer QuiescenceParticipant.Sqlite(
                 }
             }
 
-            // Strictly read-only active-writer probe on a SEPARATE SQLite connection before freezing.
+            // 1. Strictly read-only active-writer probe on a SEPARATE SQLite connection before freezing.
             match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
                 .Idle => ()
                 .ActiveWriter { detail, .. } => {
@@ -278,7 +336,42 @@ pub layer QuiescenceParticipant.Sqlite(
                 }
             }
 
-            // Bounded recovery token ID: qtok_<16-hex>_g<gen>_s<seq>.
+            // 2. Capture SQLite change counter (bytes 24..27) + WAL frame/salt watermark and confirm
+            //    no concurrent writer committed during watermark capture.
+            let wm_res = try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path)
+            let .Ok(wm) = wm_res else {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "unable to read SQLite write watermark at freeze time"
+                }
+            }
+            match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
+                .Idle => ()
+                .ActiveWriter { detail, .. } => {
+                    return btm.core.QuiescenceOutcome.RefusedActiveWork {
+                        active_count: 1
+                        reason: "active SQLite writer appeared during freeze watermark verification: $detail"
+                    }
+                }
+                _ => {
+                    return btm.core.QuiescenceOutcome.Unavailable {
+                        reason: "SQLite database unavailable during freeze watermark verification"
+                    }
+                }
+            }
+            let wm_confirm_res = try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path)
+            let .Ok(wm_confirm) = wm_confirm_res else {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "unable to re-read SQLite write watermark at freeze time"
+                }
+            }
+            if wm_confirm != wm {
+                return btm.core.QuiescenceOutcome.RefusedActiveWork {
+                    active_count: 1
+                    reason: "SQLite database write watermark advanced during freeze preflight"
+                }
+            }
+
+            // 3. Bounded recovery token ID: qtok_<16-hex>_g<gen>_s<seq>.
             let seq = st.next_token_seq
             let pid_digest = btm.core.sha256_str_digest(st.participant_id)
             let pid_short = pid_digest[7..23]
@@ -312,11 +405,25 @@ pub layer QuiescenceParticipant.Sqlite(
                 last_resumed_token: st.last_resumed_token.clone()
                 ownership_lost: st.ownership_lost
             }
+            if st.watermark_path is .Some(wm_path) {
+                upsert_bound_freeze_watermark(
+                    wm_path,
+                    BoundFreezeWatermark {
+                        token_id: tok.token_id.clone()
+                        barrier_id: req.barrier_id.clone()
+                        participant_id: st.participant_id.clone()
+                        target_identity: st.target_identity.clone()
+                        fencing_generation: st.current_generation
+                        watermark: wm.clone()
+                    },
+                )?
+            }
             persist_quiescence_snapshot(st.recovery_state_path, next_snap)?
 
             st.next_token_seq = seq + 1
             st.frozen = true
             st.active_token = .Some(tok.clone())
+            st.active_watermark = .Some(wm)
             btm.core.QuiescenceOutcome.Frozen { recovery_token: tok }
         }
     }
@@ -360,10 +467,14 @@ pub layer QuiescenceParticipant.Sqlite(
                     ownership_lost: st.ownership_lost
                 }
                 persist_quiescence_snapshot(st.recovery_state_path, next_snap)?
+                if st.watermark_path is .Some(wm_path) {
+                    remove_bound_freeze_watermark(wm_path, resumed_tok.token_id)?
+                }
 
                 st.frozen = false
                 st.last_resumed_token = .Some(resumed_tok.clone())
                 st.active_token = .None
+                st.active_watermark = .None
                 return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
@@ -422,10 +533,14 @@ pub layer QuiescenceParticipant.Sqlite(
                     ownership_lost: st.ownership_lost
                 }
                 persist_quiescence_snapshot(st.recovery_state_path, next_snap)?
+                if st.watermark_path is .Some(wm_path) {
+                    remove_bound_freeze_watermark(wm_path, resumed_tok.token_id)?
+                }
 
                 st.frozen = false
                 st.last_resumed_token = .Some(resumed_tok.clone())
                 st.active_token = .None
+                st.active_watermark = .None
                 return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {

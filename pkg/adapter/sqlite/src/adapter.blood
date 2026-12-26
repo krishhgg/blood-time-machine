@@ -80,6 +80,114 @@ priv fn check_integrity_and_schema_ro(
     ("ok", fp)
 }
 
+priv fn check_staging_dir_unowned_contents(
+    staging_id: str,
+    staging_dir: str,
+    backup_path: str,
+) -> Option<btm.core.CaptureOutcome> needs { std.sys.Fs } {
+    // Refuse if predicted backup file or any journal/WAL companion already exists (or is a symlink).
+    if path_present_or_dangling(backup_path)
+        || path_present_or_dangling("${backup_path}-wal")
+        || path_present_or_dangling("${backup_path}-shm")
+        || path_present_or_dangling("${backup_path}-journal")
+    {
+        return .Some(btm.core.CaptureOutcome.RefusedStagingOccupied {
+            destination_identity: staging_id.clone()
+            current_owner_id: "foreign"
+            reason: "pre-existing unowned file found at predicted staging backup path '$backup_path'; refusing to unlink or overwrite foreign file"
+        })
+    }
+    // Also refuse if staging_dir exists as a non-directory or contains pre-existing unowned files.
+    if path_present_or_dangling(staging_dir) {
+        match try std.sys.Fs.list(staging_dir) {
+            .Ok(entries) => {
+                if !entries.is_empty() {
+                    return .Some(btm.core.CaptureOutcome.RefusedStagingOccupied {
+                        destination_identity: staging_id.clone()
+                        current_owner_id: "foreign"
+                        reason: "staging directory '$staging_dir' already contains unowned files without a Time Machine ownership marker"
+                    })
+                }
+            }
+            .Err(_) => {
+                return .Some(btm.core.CaptureOutcome.RefusedStagingOccupied {
+                    destination_identity: staging_id.clone()
+                    current_owner_id: "foreign"
+                    reason: "staging path '$staging_dir' already exists and is not an empty owned staging directory"
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn find_proof_db_token(
+    proof: btm.core.CompleteBarrierProof,
+    source_identity: str,
+    generation: u64,
+) -> Option<btm.core.QuiescenceRecoveryToken> {
+    for tok in proof.tokens {
+        if tok.target_identity == source_identity
+            && tok.participant_kind == .Database
+            && tok.fencing.generation == generation
+        {
+            return .Some(tok.clone())
+        }
+    }
+    .None
+}
+
+priv fn verify_freeze_to_capture_watermark(
+    st: AdapterState,
+    req: btm.core.CaptureRequest,
+    live_wm: btm.adapter.sqlite_ffi.WriteWatermark,
+) -> Option<btm.core.CaptureOutcome> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !req.require_quiesced {
+        return .None
+    }
+    let .Some(proof) = req.quiescence_proof else {
+        return .None
+    }
+    let .Some(db_tok) = find_proof_db_token(proof, st.source_identity, req.fencing.generation) else {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "quiescence_proof does not contain a Database token matching '${st.source_identity}'"
+        }
+    }
+
+    let (wm_store_path, strictly_required) = match st.quiescence_watermark_path {
+        .Some(p) => (p.clone(), true)
+        .None => (default_freeze_watermark_path(st.staging_root_dir), false)
+    }
+    if !strictly_required && !path_exists_safe(wm_store_path) {
+        return .None
+    }
+    let store = read_freeze_watermark_store(wm_store_path)?
+    let .Some(bound) = store.entries.lookup(db_tok.token_id) else {
+        if strictly_required {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "quiescence freeze token '${db_tok.token_id}' has no recorded freeze-time SQLite write watermark"
+            }
+        }
+        return .None
+    }
+    if bound.barrier_id != db_tok.barrier_id
+        || bound.participant_id != db_tok.participant_id
+        || bound.target_identity != st.source_identity
+        || bound.fencing_generation != req.fencing.generation
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "recorded freeze watermark binding for token '${db_tok.token_id}' does not match quiescence proof"
+        }
+    }
+    if live_wm != bound.watermark {
+        return .Some(btm.core.CaptureOutcome.RefusedActiveWriters {
+            active_writer_count: 1
+            reason: "source SQLite database was modified between quiescence freeze and capture (change_counter ${bound.watermark.file_change_counter}->${live_wm.file_change_counter}, wal_commits ${bound.watermark.wal_commit_frames}->${live_wm.wal_commit_frames})"
+        })
+    }
+    .None
+}
+
 /// Checks live on-disk occupancy and `<dest>.btm-owner.json` ownership rules before restoring.
 /// Refuses foreign files (existing DB without valid marker), refuses `ownership_lost == true`
 /// even under higher-generation handoff, and requires verified strictly-higher-generation
@@ -533,16 +641,13 @@ pub layer DbAdapter.Sqlite(
 
             let staging_id = req.staging_destination.destination_identity
             let staging_dir = resolve_staging_dir_path(st, staging_id)
-            if paths_alias_on_disk(staging_dir, st.source_db_path) {
-                fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "staging destination path aliases source SQLite database"
-                }
-            }
-
             let stage_marker_path = ownership_sidecar_path(staging_dir)
-            if is_symlink_path(staging_dir) || is_symlink_path(stage_marker_path) {
+            if has_untrusted_symlink_component(staging_dir)
+                || has_untrusted_symlink_component(stage_marker_path)
+                || paths_alias_on_disk(staging_dir, st.source_db_path)
+            {
                 fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "refusing symbolic link at staging destination '$staging_id'"
+                    reason: "staging destination path '$staging_dir' is a symlink or aliases source SQLite database"
                 }
             }
             if path_exists_safe(stage_marker_path) {
@@ -555,6 +660,24 @@ pub layer DbAdapter.Sqlite(
                     current_owner_id: occ_owner
                     reason: "staging destination '$staging_id' already occupied"
                 }
+            }
+
+            // Predict final staging paths WITHOUT unlinking or mutating anything on disk yet.
+            let seq = st.next_art_seq
+            let rel = "db/sqlite_backup_$seq.sqlite"
+            let backup_dir = std.path.normalize("${staging_dir}/db")
+            let backup_path = std.path.normalize("${staging_dir}/$rel")
+            if has_untrusted_symlink_component(backup_dir)
+                || has_untrusted_symlink_component(backup_path)
+                || paths_alias_on_disk(backup_dir, st.source_db_path)
+                || paths_alias_on_disk(backup_path, st.source_db_path)
+            {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging backup path '$backup_path' traverses a symlink or aliases source SQLite database"
+                }
+            }
+            if check_staging_dir_unowned_contents(staging_id, staging_dir, backup_path) is .Some(refusal) {
+                return refusal
             }
 
             // 1. Separate-connection active-writer probe BEFORE opening backup reader.
@@ -582,31 +705,20 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Verify source file is non-empty and carries SQLite 3 header magic.
-            let src_bytes_probe = try {
-                std.sys.Fs.read(st.source_db_path)?
-            } catch {
-                err => fail btm.core.AdapterError.NotFound {
-                    resource: "source DB '${st.source_db_path}': $err"
-                }
-            }
-            if !has_sqlite3_header_magic(src_bytes_probe) {
-                return btm.core.CaptureOutcome.CorruptSource {
-                    reason: "source SQLite file is empty, truncated, or missing SQLite 3 header magic"
-                }
+            // Verify source file is non-empty, carries SQLite 3 magic, and read pre-backup write watermark.
+            let wm_before = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path) {
+                .Ok(w) => w
+                .Err(.NotFound { detail, .. }) => fail btm.core.AdapterError.NotFound { resource: detail }
+                .Err(.Corrupt { detail, .. }) => return btm.core.CaptureOutcome.CorruptSource { reason: detail }
+                .Err(err) => fail map_ffi_error("capture.read_watermark_before", err)
             }
 
-            // 2. Prepare staging directory and disposable backup destination path.
-            let seq = st.next_art_seq
-            st.next_art_seq = seq + 1
-            let rel = "db/sqlite_backup_$seq.sqlite"
-            let backup_dir = std.path.normalize("${staging_dir}/db")
-            let backup_path = std.path.normalize("${staging_dir}/$rel")
-            if paths_alias_on_disk(backup_path, st.source_db_path) {
-                fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "staging backup file path aliases source SQLite database"
-                }
+            // Verify source DB change counter / WAL state did NOT advance between quiescence freeze and capture.
+            if verify_freeze_to_capture_watermark(st, req, wm_before)? is .Some(refusal) {
+                return refusal
             }
+
+            // 2. Create staging backup directory and allocate an EXCLUSIVE (O_CREAT | O_EXCL) temp file.
             try {
                 std.sys.Fs.make_dir_all(backup_dir)?
             } catch {
@@ -615,49 +727,56 @@ pub layer DbAdapter.Sqlite(
                     reason: "failed to create staging directory '$backup_dir': $err"
                 }
             }
-            // Remove any leftover file at backup_path before backup_init.
-            let _ = try_remove_temp_file(backup_path)
-            let _ = try_remove_temp_file("${backup_path}-wal")
-            let _ = try_remove_temp_file("${backup_path}-shm")
-            let _ = try_remove_temp_file("${backup_path}-journal")
+            let tmp_seq = st.next_tmp_seq
+            st.next_tmp_seq = tmp_seq + 1
+            let tmp_backup_path = allocate_exclusive_temp_file(
+                backup_dir,
+                "btm-cap",
+                tmp_seq,
+                st.source_db_path,
+                .None,
+            )?
 
-            // 3. Online Backup API with bounded retries, requiring BOTH step_rc == SQLITE_DONE
-            //    AND finish_rc == SQLITE_OK and EXACTLY ONE sqlite3_backup_finish.
-            let backup_report = {
+            // 3. Online Backup API into our exclusively created temp file, requiring BOTH
+            //    step_rc == SQLITE_DONE AND finish_rc == SQLITE_OK, EXACTLY ONE finish, AND
+            //    zero source write-watermark advancement across the backup window.
+            let (backup_report, wm_after_res) = {
                 let src_conn = try {
                     btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
                 } catch {
                     err => {
-                        let _ = try_remove_temp_file(backup_path)
+                        let _ = try_remove_temp_file(tmp_backup_path)
                         fail map_ffi_error("capture.open_source", err)
                     }
                 }
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move src_conn)
 
                 let dst_conn = try {
-                    btm.adapter.sqlite_ffi.SqliteEngine.open(backup_path, .ReadWriteCreate, 50i32)?
+                    btm.adapter.sqlite_ffi.SqliteEngine.open(tmp_backup_path, .ReadWrite, 50i32)?
                 } catch {
                     err => {
-                        let _ = try_remove_temp_file(backup_path)
+                        let _ = try_remove_temp_file(tmp_backup_path)
                         fail map_ffi_error("capture.open_dest", err)
                     }
                 }
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move dst_conn)
 
-                btm.adapter.sqlite_ffi.SqliteEngine.backup_connections(
+                let rep = btm.adapter.sqlite_ffi.SqliteEngine.backup_connections(
                     src_conn,
                     dst_conn,
                     st.backup_pages_per_step,
                     st.backup_max_retries,
                     st.backup_retry_sleep_ms,
                 )
+                let after_wm = try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark(st.source_db_path)
+                (rep, after_wm)
             }
 
             if !backup_report.is_complete_success() {
-                let _ = try_remove_temp_file(backup_path)
-                let _ = try_remove_temp_file("${backup_path}-wal")
-                let _ = try_remove_temp_file("${backup_path}-shm")
-                let _ = try_remove_temp_file("${backup_path}-journal")
+                let _ = try_remove_temp_file(tmp_backup_path)
+                let _ = try_remove_temp_file("${tmp_backup_path}-wal")
+                let _ = try_remove_temp_file("${tmp_backup_path}-shm")
+                let _ = try_remove_temp_file("${tmp_backup_path}-journal")
                 let step_primary = backup_report.step_rc & 255i32
                 let fin_primary = backup_report.finish_rc & 255i32
                 if step_primary == btm.adapter.sqlite_ffi.SQLITE_BUSY
@@ -685,11 +804,39 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
+            // Detect any writer that committed during sqlite3_backup_step or became active right after.
+            let wm_after = match wm_after_res {
+                .Ok(w) => w
+                .Err(err) => {
+                    let _ = try_remove_temp_file(tmp_backup_path)
+                    fail map_ffi_error("capture.read_watermark_after", err)
+                }
+            }
+            if wm_after != wm_before {
+                let _ = try_remove_temp_file(tmp_backup_path)
+                let _ = try_remove_temp_file("${tmp_backup_path}-wal")
+                let _ = try_remove_temp_file("${tmp_backup_path}-shm")
+                let _ = try_remove_temp_file("${tmp_backup_path}-journal")
+                return btm.core.CaptureOutcome.RefusedActiveWriters {
+                    active_writer_count: 1
+                    reason: "source SQLite database write watermark advanced during online backup (change_counter ${wm_before.file_change_counter}->${wm_after.file_change_counter}, wal_commits ${wm_before.wal_commit_frames}->${wm_after.wal_commit_frames})"
+                }
+            }
+            if btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms)
+                is .ActiveWriter { detail, .. }
+            {
+                let _ = try_remove_temp_file(tmp_backup_path)
+                return btm.core.CaptureOutcome.RefusedActiveWriters {
+                    active_writer_count: 1
+                    reason: "active SQLite writer detected immediately after online backup: $detail"
+                }
+            }
+
             // 4. Strictly SQLITE_OPEN_READONLY PRAGMA integrity_check + canonical schema extraction
-            //    on the self-contained destination backup file.
-            let check_res = try check_integrity_and_schema_ro(backup_path, true)
+            //    on the self-contained temporary backup file BEFORE committing to backup_path.
+            let check_res = try check_integrity_and_schema_ro(tmp_backup_path, true)
             let .Ok((_, schema_fp)) = check_res else {
-                let _ = try_remove_temp_file(backup_path)
+                let _ = try_remove_temp_file(tmp_backup_path)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup failed PRAGMA integrity_check"
                 }
@@ -697,24 +844,40 @@ pub layer DbAdapter.Sqlite(
 
             // 5. Compute real SHA-256 over the destination backup bytes.
             let backup_bytes = try {
-                std.sys.Fs.read(backup_path)?
+                std.sys.Fs.read(tmp_backup_path)?
             } catch {
                 err => {
-                    let _ = try_remove_temp_file(backup_path)
+                    let _ = try_remove_temp_file(tmp_backup_path)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "capture.read_backup"
-                        reason: "failed to read captured backup '$backup_path': $err"
+                        reason: "failed to read captured backup '$tmp_backup_path': $err"
                     }
                 }
             }
             if !has_sqlite3_header_magic(backup_bytes) {
-                let _ = try_remove_temp_file(backup_path)
+                let _ = try_remove_temp_file(tmp_backup_path)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup file is empty or missing SQLite 3 header magic"
                 }
             }
             let sz = backup_bytes.len()
             let digest = btm.core.sha256_hex_digest(backup_bytes)
+
+            // 6. Atomically commit temp backup -> final backup_path WITHOUT overwriting any existing file.
+            let _ = try_remove_temp_file("${tmp_backup_path}-wal")
+            let _ = try_remove_temp_file("${tmp_backup_path}-shm")
+            let _ = try_remove_temp_file("${tmp_backup_path}-journal")
+            match commit_exclusive_new_file(tmp_backup_path, backup_path)? {
+                .Committed => ()
+                .AlreadyExists => {
+                    return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                        destination_identity: staging_id.clone()
+                        current_owner_id: "foreign"
+                        reason: "predicted staging backup path '$backup_path' already exists; refusing to overwrite foreign file"
+                    }
+                }
+            }
+            st.next_art_seq = seq + 1
 
             // Persist staging ownership marker atomically.
             write_ownership_sidecar_atomic(
@@ -865,13 +1028,13 @@ pub layer DbAdapter.Sqlite(
             let dest_id = req.destination.destination_identity
             let dest_path = resolve_fork_file_path(st, dest_id)
             let dest_marker_path = ownership_sidecar_path(dest_path)
-            if is_symlink_path(dest_path)
-                || is_symlink_path(dest_marker_path)
+            if has_untrusted_symlink_component(dest_path)
+                || has_untrusted_symlink_component(dest_marker_path)
                 || paths_alias_on_disk(dest_path, st.source_db_path)
             {
                 return btm.core.RestoreOutcome.RefusedNotDisposable {
                     destination_identity: dest_id.clone()
-                    reason: "disposable restore path '$dest_path' is a symlink or aliases live source SQLite database"
+                    reason: "disposable restore path '$dest_path' traverses a symbolic link or aliases live source SQLite database"
                 }
             }
 
@@ -911,31 +1074,35 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Ensure parent directory exists and write verified bytes into a disposable temp file first.
-            if (try std.path.parent(dest_path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
-                try {
-                    std.sys.Fs.make_dir_all(parent_dir)?
-                } catch {
-                    err => fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.make_dir"
-                        reason: "failed to create disposable fork directory '$parent_dir': $err"
-                    }
+            // Ensure parent directory exists (rejecting symlinks) and write verified bytes into an
+            // EXCLUSIVE (O_CREAT | O_EXCL) unique temp file — never clobbering foreign files.
+            let parent_dir = match try std.path.parent(dest_path) {
+                .Ok(p) if !p.is_empty() => p
+                _ => st.forks_root_dir.clone()
+            }
+            if has_untrusted_symlink_component(parent_dir) {
+                return btm.core.RestoreOutcome.RefusedNotDisposable {
+                    destination_identity: dest_id.clone()
+                    reason: "disposable fork parent directory '$parent_dir' contains a symbolic link"
+                }
+            }
+            try {
+                std.sys.Fs.make_dir_all(parent_dir)?
+            } catch {
+                err => fail btm.core.AdapterError.TransientFailure {
+                    operation: "restore.make_dir"
+                    reason: "failed to create disposable fork directory '$parent_dir': $err"
                 }
             }
             let tmp_seq = st.next_tmp_seq
             st.next_tmp_seq = tmp_seq + 1
-            let tmp_path = "${dest_path}.btm-restore-tmp-$tmp_seq"
-            try {
-                std.sys.Fs.write(tmp_path, backup_bytes)?
-            } catch {
-                err => {
-                    let _ = try_remove_temp_file(tmp_path)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.write_tmp"
-                        reason: "failed to write disposable SQLite temp file '$tmp_path': $err"
-                    }
-                }
-            }
+            let tmp_path = allocate_exclusive_temp_file(
+                parent_dir,
+                "btm-rst",
+                tmp_seq,
+                st.source_db_path,
+                .Some(backup_bytes),
+            )?
 
             // Run strictly SQLITE_OPEN_READONLY PRAGMA integrity_check and canonical schema check on temp file.
             let check_res = try check_integrity_and_schema_ro(tmp_path, true)
@@ -1033,7 +1200,9 @@ pub layer DbAdapter.Sqlite(
             let _ = try_remove_temp_file("${tmp_path}-shm")
             let _ = try_remove_temp_file("${tmp_path}-journal")
 
-            // If replacing an existing owned clone via verified OwnershipHandoff, clear old WAL/SHM sidecars.
+            // If replacing an existing owned clone via verified OwnershipHandoff, clear old WAL/SHM sidecars
+            // and atomically replace via rename; otherwise commit exclusively via link(2) so any raced
+            // foreign file at dest_path is NEVER overwritten!
             if req.ownership_handoff is .Some(_) {
                 try {
                     remove_sqlite_wal_sidecars(dest_path)?
@@ -1046,15 +1215,26 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
-            }
-            try {
-                std.sys.Fs.rename(tmp_path, dest_path)?
-            } catch {
-                err => {
-                    let _ = try_remove_temp_file(tmp_path)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "restore.commit_file"
-                        reason: "failed to promote disposable SQLite fork '$dest_path': $err"
+                try {
+                    std.sys.Fs.rename(tmp_path, dest_path)?
+                } catch {
+                    err => {
+                        let _ = try_remove_temp_file(tmp_path)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.commit_file"
+                            reason: "failed to promote disposable SQLite fork '$dest_path': $err"
+                        }
+                    }
+                }
+            } else {
+                match commit_exclusive_new_file(tmp_path, dest_path)? {
+                    .Committed => ()
+                    .AlreadyExists => {
+                        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            destination_identity: dest_id.clone()
+                            current_owner_id: "foreign"
+                            reason: "destination '$dest_path' became occupied before commit; refusing to overwrite foreign file"
+                        }
                     }
                 }
             }
@@ -1230,8 +1410,8 @@ pub layer DbAdapter.Sqlite(
             let marker_path = ownership_sidecar_path(target_path)
             // Never permit deleting the live source SQLite database or following symlinks.
             if rid == st.source_identity
-                || is_symlink_path(target_path)
-                || is_symlink_path(marker_path)
+                || has_untrusted_symlink_component(target_path)
+                || has_untrusted_symlink_component(marker_path)
                 || paths_alias_on_disk(target_path, st.source_db_path)
             {
                 return btm.core.CleanupOutcome.RefusedForeignOrUnowned {

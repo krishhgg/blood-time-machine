@@ -1469,3 +1469,133 @@ BtmSqliteTextResult btm_sqlite_exec(
     sqlite3_free(errmsg);
     return res;
 }
+
+/* ============================================================================
+ * Read-Only SQLite Write Watermark (Main Header Change Counter + WAL Frame State)
+ * ============================================================================ */
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24)
+         | ((uint32_t)p[1] << 16)
+         | ((uint32_t)p[2] << 8)
+         | (uint32_t)p[3];
+}
+
+static int is_valid_sqlite_page_size(uint32_t sz) {
+    if (sz < 512u || sz > 65536u) {
+        return 0;
+    }
+    return (sz & (sz - 1u)) == 0u;
+}
+
+BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
+    const uint8_t *path,
+    size_t path_len
+) {
+    BtmSqliteWatermarkResult res;
+    memset(&res, 0, sizeof(res));
+
+    char *cpath = copy_validated_cstr(path, path_len, 0);
+    if (cpath == NULL) {
+        res.rc = SQLITE_MISUSE;
+        res.err_buf = buf_from_cstr("invalid or empty SQLite path for write watermark");
+        return res;
+    }
+
+    FILE *fp = fopen(cpath, "rb");
+    if (fp == NULL) {
+        free(cpath);
+        res.rc = SQLITE_CANTOPEN;
+        res.err_buf = buf_from_cstr("unable to open SQLite database file for write watermark");
+        return res;
+    }
+
+    uint8_t hdr[100];
+    size_t nread = fread(hdr, 1, sizeof(hdr), fp);
+    long main_end = -1;
+    if (fseek(fp, 0, SEEK_END) == 0) {
+        main_end = ftell(fp);
+    }
+    fclose(fp);
+
+    if (nread < sizeof(hdr) || main_end < 100 || memcmp(hdr, "SQLite format 3\0", 16) != 0) {
+        free(cpath);
+        res.rc = SQLITE_NOTADB;
+        res.err_buf = buf_from_cstr("SQLite database file is truncated or missing SQLite 3 header magic");
+        return res;
+    }
+
+    res.file_change_counter = read_be32(hdr + 24);
+    res.db_page_count = read_be32(hdr + 28);
+    res.schema_cookie = read_be32(hdr + 40);
+    res.version_valid_for = read_be32(hdr + 92);
+    res.main_file_size = (uint64_t)main_end;
+
+    /* Inspect companion -wal file strictly read-only when present. */
+    size_t wal_path_len = path_len + 4u;
+    char *wal_path = (char *)malloc(wal_path_len + 1u);
+    if (wal_path == NULL) {
+        free(cpath);
+        res.rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory building WAL path");
+        return res;
+    }
+    memcpy(wal_path, cpath, path_len);
+    memcpy(wal_path + path_len, "-wal", 5u);
+    free(cpath);
+
+    FILE *wfp = fopen(wal_path, "rb");
+    free(wal_path);
+    if (wfp != NULL) {
+        res.has_wal = 1;
+        long wal_end = -1;
+        if (fseek(wfp, 0, SEEK_END) == 0) {
+            wal_end = ftell(wfp);
+        }
+        if (wal_end > 0) {
+            res.wal_file_size = (uint64_t)wal_end;
+        }
+        if (wal_end >= 32 && fseek(wfp, 0, SEEK_SET) == 0) {
+            uint8_t whdr[32];
+            if (fread(whdr, 1, sizeof(whdr), wfp) == sizeof(whdr)) {
+                uint32_t magic = read_be32(whdr + 0);
+                uint32_t page_size = read_be32(whdr + 8);
+                if ((magic == 0x377f0682u || magic == 0x377f0683u)
+                    && is_valid_sqlite_page_size(page_size))
+                {
+                    res.wal_checkpoint_seq = read_be32(whdr + 12);
+                    res.wal_salt1 = read_be32(whdr + 16);
+                    res.wal_salt2 = read_be32(whdr + 20);
+
+                    uint64_t stride = 24u + (uint64_t)page_size;
+                    uint64_t offset = 32u;
+                    while (offset + stride <= res.wal_file_size) {
+                        if (fseek(wfp, (long)offset, SEEK_SET) != 0) {
+                            break;
+                        }
+                        uint8_t fhdr[24];
+                        if (fread(fhdr, 1, sizeof(fhdr), wfp) != sizeof(fhdr)) {
+                            break;
+                        }
+                        uint32_t f_salt1 = read_be32(fhdr + 8);
+                        uint32_t f_salt2 = read_be32(fhdr + 12);
+                        if (f_salt1 != res.wal_salt1 || f_salt2 != res.wal_salt2) {
+                            break;
+                        }
+                        res.wal_valid_frames++;
+                        if (read_be32(fhdr + 4) != 0u) {
+                            res.wal_commit_frames++;
+                        }
+                        res.wal_last_cksum1 = read_be32(fhdr + 16);
+                        res.wal_last_cksum2 = read_be32(fhdr + 20);
+                        offset += stride;
+                    }
+                }
+            }
+        }
+        fclose(wfp);
+    }
+
+    res.rc = SQLITE_OK;
+    return res;
+}

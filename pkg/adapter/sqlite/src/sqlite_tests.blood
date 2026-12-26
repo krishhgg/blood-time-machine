@@ -153,6 +153,7 @@ test "sqlite adapter: passes btm.core.run_db_adapter_conformance and run_quiesce
             staging_root_dir: staging_dir.clone()
             forks_root_dir: forks_dir.clone()
             current_generation: 4
+            quiescence_watermark_path: .Some(recovery_watermark_path(rec_path))
         })?)
         defer std.sync.Shared.release_mutex(move st_h)
 
@@ -334,20 +335,19 @@ test "sqlite adapter: WAL-mode uncheckpointed rows captured into self-contained 
         assert std.sys.Fs.exists(wal_path)?
         assert std.sys.Fs.read(wal_path)?.len() > 0
 
-        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+        let adapter_cfg = AdapterConfig {
             source_identity: source_id.clone()
             source_db_path: src_path.clone()
             staging_root_dir: staging_dir.clone()
             forks_root_dir: forks_dir.clone()
             current_generation: 2
-        })?)
+            quiescence_watermark_path: .Some(default_freeze_watermark_path(staging_dir))
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(adapter_cfg)?)
         defer std.sync.Shared.release_mutex(move st_h)
-        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
-            participant_id: "part_sq_wal"
-            target_identity: source_id.clone()
-            source_db_path: src_path.clone()
-            current_generation: 2
-        })?)
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+            QuiescenceConfig.for_adapter("part_sq_wal", adapter_cfg, .None),
+        )?)
         defer std.sync.Shared.release_mutex(move q_h)
 
         let db_l = std.sync.Shared.share(st_h)
@@ -1386,6 +1386,484 @@ test "sqlite adapter: WITHOUT ROWID composite PKs, typed BLOB/REAL/NULL diff, SQ
                 rows_deleted: 0
                 schema_changed: true
             })
+        }
+    }
+}
+
+// ============================================================================
+// 9. P0 Regression: Capture Refuses Pre-Existing Foreign File at Predicted Backup Path
+// ============================================================================
+
+test "sqlite adapter: P0 capture refuses pre-existing foreign file and sidecar at predicted staging backup path without unlinking" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-p0-stage-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("src.sqlite")?
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:p0_stage.db"
+        let owner = mk_owner("owner_p0", "run_p0_01", .Some("fk_p0_00001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_p0_00001")?
+
+        seed_sample_sqlite_db(src_path, false)?
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir
+            current_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // Pre-plant a foreign file at the exact predicted backup path (`<staging_dir>/db/sqlite_backup_1.sqlite`)
+        // AND a companion `-wal` file with NO Time Machine ownership sidecar.
+        let stage_id = "stage:p0:foreign_target"
+        let resolved_stage_dir = std.sync.Shared.with_mutex(st_h) { st =>
+            resolve_staging_dir_path(st, stage_id)
+        }
+        let predicted_db_dir = std.path.normalize("$resolved_stage_dir/db")
+        let predicted_backup_path = std.path.normalize("$predicted_db_dir/sqlite_backup_1.sqlite")
+        let predicted_wal_path = "${predicted_backup_path}-wal"
+        std.sys.Fs.make_dir_all(predicted_db_dir)?
+        let foreign_payload = std.bytes.of_str("PRECIOUS_FOREIGN_BACKUP_CONTENT_DO_NOT_DELETE")
+        let foreign_wal_payload = std.bytes.of_str("PRECIOUS_FOREIGN_WAL_SIDECAR")
+        std.sys.Fs.write(predicted_backup_path, foreign_payload)?
+        std.sys.Fs.write(predicted_wal_path, foreign_wal_payload)?
+        let foreign_sha = btm.core.sha256_hex_digest(foreign_payload)
+        let foreign_wal_sha = btm.core.sha256_hex_digest(foreign_wal_payload)
+
+        // Also plant a second staging destination with a symlinked `db` subdirectory pointing at source's parent dir.
+        let sym_stage_id = "stage:p0:sym_subdir"
+        let sym_stage_dir = std.sync.Shared.with_mutex(st_h) { st =>
+            resolve_staging_dir_path(st, sym_stage_id)
+        }
+        std.sys.Fs.make_dir_all(sym_stage_dir)?
+        std.sys.Fs.symlink(tmp.path(), std.path.normalize("$sym_stage_dir/db"))?
+
+        let db_l = std.sync.Shared.share(st_h)
+        let f2 = mk_fence(source_id, 2, "holder_p0")
+
+        provide { DbAdapter.Sqlite(move db_l) } {
+            let cap_res = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, stage_id, source_id, owner, 2)
+                fencing: f2.clone()
+                require_quiesced: false
+            })?
+            assert cap_res is .RefusedStagingOccupied { current_owner_id: "foreign", .. }
+
+            // Foreign files MUST survive 100% byte-for-byte untouched and no ownership marker was written!
+            assert std.sys.Fs.exists(predicted_backup_path)?
+            assert std.sys.Fs.exists(predicted_wal_path)?
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(predicted_backup_path)?) == foreign_sha
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(predicted_wal_path)?) == foreign_wal_sha
+            assert !std.sys.Fs.exists(ownership_sidecar_path(resolved_stage_dir))?
+
+            // Symlinked intermediate `db/` subdirectory inside staging MUST be rejected!
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, sym_stage_id, source_id, owner, 2)
+                fencing: f2
+                require_quiesced: false
+            })) is .Err(.PreconditionFailed { .. })
+        }
+    }
+}
+
+// ============================================================================
+// 10. P1 Regression: Restore Exclusive Temp File, Foreign Temp/Target,
+//     Intermediate Symlinked Directory, & Hardlink Source Alias Refusal
+// ============================================================================
+
+test "sqlite adapter: P1 restore uses O_CREAT|O_EXCL temp files and refuses foreign files, symlinked parent dirs, and source aliases" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-p1-rst-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_dir = tmp.join("live_src_dir")?
+        std.sys.Fs.make_dir_all(src_dir)?
+        let src_path = std.path.normalize("$src_dir/primary.sqlite")
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:p1_rst.db"
+        let owner = mk_owner("owner_p1", "run_p1_01", .Some("fk_p1_00001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_p1_00001")?
+
+        seed_sample_sqlite_db(src_path, false)?
+        let src_sha_before = btm.core.sha256_hex_digest(std.sys.Fs.read(src_path)?)
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir.clone()
+            current_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // Create:
+        // 1. Intermediate symlinked parent dir pointing to live source DB directory.
+        let sym_parent = tmp.join("sym_parent_to_src")?
+        std.sys.Fs.symlink(src_dir, sym_parent)?
+        let via_sym_src_alias = std.path.normalize("$sym_parent/primary.sqlite")
+        let via_sym_new_file = std.path.normalize("$sym_parent/new_clone.sqlite")
+
+        // 2. Hardlink aliasing the live source DB inode under a distinct filename.
+        let hardlink_alias = tmp.join("hardlink_to_src.sqlite")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src_path), std.path.OsPath.from_str(hardlink_alias))?
+
+        // 3. Pre-existing foreign target file AND pre-planted foreign predictable `.btm-restore-tmp-1` file.
+        std.sys.Fs.make_dir_all(forks_dir)?
+        let foreign_target_path = tmp.join("foreign_target.sqlite")?
+        let foreign_target_bytes = std.bytes.of_str("FOREIGN_TARGET_FILE_BYTES_PRESERVE")
+        std.sys.Fs.write(foreign_target_path, foreign_target_bytes)?
+        let foreign_target_sha = btm.core.sha256_hex_digest(foreign_target_bytes)
+
+        let clean_fork_id = "sqlite:fork:p1_clean_ok"
+        let clean_fork_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, clean_fork_id) }
+        let predictable_tmp_path = "${clean_fork_path}.btm-restore-tmp-1"
+        let foreign_tmp_bytes = std.bytes.of_str("FOREIGN_PREDICTABLE_TMP_BYTES_PRESERVE")
+        std.sys.Fs.write(predictable_tmp_path, foreign_tmp_bytes)?
+        let foreign_tmp_sha = btm.core.sha256_hex_digest(foreign_tmp_bytes)
+
+        std.sync.Shared.with_mutex(st_h) { mut st =>
+            st.register_explicit_path("sqlite:fork:sym_src_alias", via_sym_src_alias)
+            st.register_explicit_path("sqlite:fork:sym_parent_new", via_sym_new_file)
+            st.register_explicit_path("sqlite:fork:hardlink_src", hardlink_alias)
+            st.register_explicit_path("sqlite:fork:foreign_target", foreign_target_path)
+        }
+
+        let db_l = std.sync.Shared.share(st_h)
+        let f2 = mk_fence(source_id, 2, "holder_p1")
+
+        provide { DbAdapter.Sqlite(move db_l) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:p1:cap01", source_id, owner, 2)
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected capture")
+                return
+            }
+            let mat = materialize_staged_file(st_h, cp_id, artifact, "lease_p1_01", 2)?
+
+            // A. Symlinked parent directory aliasing source DB MUST return RefusedNotDisposable!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, "sqlite:fork:sym_src_alias", source_id, owner, 2)
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedNotDisposable { .. }
+
+            // B. Symlinked intermediate parent directory even for a non-existent leaf MUST return RefusedNotDisposable!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, "sqlite:fork:sym_parent_new", source_id, owner, 2)
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedNotDisposable { .. }
+            assert !std.sys.Fs.exists(std.path.normalize("$src_dir/new_clone.sqlite"))?
+
+            // C. Hardlink to live source DB inode MUST return RefusedNotDisposable!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, "sqlite:fork:hardlink_src", source_id, owner, 2)
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedNotDisposable { .. }
+
+            // D. Pre-existing foreign target file MUST return RefusedDestinationOccupied and stay untouched!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: mk_dest(.SqliteClone, "sqlite:fork:foreign_target", source_id, owner, 2)
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+            })? is .RefusedDestinationOccupied { .. }
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(foreign_target_path)?) == foreign_target_sha
+
+            // E. Pre-planted foreign file at the old predictable `.btm-restore-tmp-1` path is NEVER
+            //    clobbered or deleted while exclusive O_CREAT|O_EXCL restore succeeds cleanly!
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: mk_dest(.SqliteClone, clean_fork_id, source_id, owner, 2)
+                fencing: f2
+                expected_source_identity: source_id
+                expected_schema_fingerprint: .Some(schema_fingerprint)
+            })? is .Restored { .. }
+            assert std.sys.Fs.exists(predictable_tmp_path)?
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(predictable_tmp_path)?) == foreign_tmp_sha
+
+            // Live source DB stayed 100% byte-for-byte untouched through every hostile attempt!
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(src_path)?) == src_sha_before
+        }
+    }
+}
+
+// ============================================================================
+// 11. P1 Regression: Post-Freeze Writer Commit Between `freeze` and `capture`
+//     Detected via SQLite Change Counter & WAL Watermark (RefusedActiveWriters)
+// ============================================================================
+
+test "sqlite adapter: P1 writer commit between freeze and capture is refused with RefusedActiveWriters in both WAL and rollback modes" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-p1-window-")?
+        defer close_test_temp_dir(move tmp)
+
+        // --- Subcase A: WAL mode (writer commits INSERT to -wal between freeze and capture) ---
+        {
+            let src_path = tmp.join("wal_window.sqlite")?
+            let staging_dir = tmp.join("staging_wal")?
+            let forks_dir = tmp.join("forks_wal")?
+            let wm_path = tmp.join("wal_watermarks.json")?
+            let source_id = "sqlite:local:wal_window.db"
+            let owner = mk_owner("owner_ww", "run_ww_01", .Some("fk_ww_00001"))
+            let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_ww_00001")?
+
+            let keeper = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWriteCreate, 100i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move keeper)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(keeper, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(keeper, "CREATE TABLE events (id INTEGER PRIMARY KEY, msg TEXT);")?
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(keeper, "INSERT INTO events VALUES (1, 'before_freeze');")?
+
+            let adapter_cfg = AdapterConfig {
+                source_identity: source_id.clone()
+                source_db_path: src_path.clone()
+                staging_root_dir: staging_dir
+                forks_root_dir: forks_dir
+                current_generation: 3
+                quiescence_watermark_path: .Some(wm_path)
+            }
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(adapter_cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+                QuiescenceConfig.for_adapter("part_wal_window", adapter_cfg, .None),
+            )?)
+            defer std.sync.Shared.release_mutex(move q_h)
+
+            let db_l = std.sync.Shared.share(st_h)
+            let q_l = std.sync.Shared.share(q_h)
+            let f3 = mk_fence(source_id, 3, "holder_ww")
+
+            provide {
+                DbAdapter.Sqlite(move db_l),
+                QuiescenceParticipant.Sqlite(move q_l),
+            } {
+                // 1. Freeze succeeds while DB is idle and binds WAL watermark to token.
+                let intent1 = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_ww_01"
+                    barrier_id: "bar_ww_01"
+                    participant_id: "part_wal_window"
+                    participant_kind: .Database
+                    target_identity: source_id.clone()
+                    fencing_generation: 3
+                    holder_id: "holder_ww"
+                    created_at_ms: 1735204000000
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok1 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_ww_01"
+                    participant_id: "part_wal_window"
+                    fencing: f3.clone()
+                    persisted_intent: intent1
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected WAL freeze")
+                    return
+                }
+                let plan1 = btm.core.QuiescencePlan.build(
+                    "bar_ww_01",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: "part_wal_window"
+                        kind: .Database
+                        target_identity: source_id.clone()
+                    }],
+                )?
+                let proof1 = plan1.verify_complete_acquisition([tok1.clone()])?
+
+                // 2. A separate writer commits an INSERT *between* freeze and capture!
+                {
+                    let sneaky = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 100i32)?
+                    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sneaky)
+                    btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sneaky, "INSERT INTO events VALUES (2, 'committed_after_freeze');")?
+                }
+
+                // 3. Even though no writer holds a lock anymore, capture MUST detect the post-freeze
+                //    WAL commit and refuse with RefusedActiveWriters!
+                let stage_refused = mk_dest(.StagingDir, "stage:ww:refused01", source_id, owner, 3)
+                let cap_out = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    source_identity: source_id.clone()
+                    staging_destination: stage_refused.clone()
+                    fencing: f3.clone()
+                    require_quiesced: true
+                    quiescence_proof: .Some(proof1)
+                })?
+                assert cap_out is .RefusedActiveWriters { .. }
+                let refused_dir = std.sync.Shared.with_mutex(st_h) { st =>
+                    resolve_staging_dir_path(st, "stage:ww:refused01")
+                }
+                assert !std.sys.Fs.exists(ownership_sidecar_path(refused_dir))?
+
+                // 4. Resume stale barrier, acquire a fresh freeze, and prove subsequent clean capture succeeds!
+                assert btm.core.QuiescenceParticipant.resume(tok1, f3)? is .Resumed { .. }
+
+                let intent2 = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_ww_02"
+                    barrier_id: "bar_ww_02"
+                    participant_id: "part_wal_window"
+                    participant_kind: .Database
+                    target_identity: source_id.clone()
+                    fencing_generation: 3
+                    holder_id: "holder_ww"
+                    created_at_ms: 1735204001000
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_ww_02"
+                    participant_id: "part_wal_window"
+                    fencing: f3.clone()
+                    persisted_intent: intent2
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected second WAL freeze")
+                    return
+                }
+                let plan2 = btm.core.QuiescencePlan.build(
+                    "bar_ww_02",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: "part_wal_window"
+                        kind: .Database
+                        target_identity: source_id.clone()
+                    }],
+                )?
+                let proof2 = plan2.verify_complete_acquisition([tok2.clone()])?
+                let cap_ok = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id
+                    source_identity: source_id.clone()
+                    staging_destination: mk_dest(.StagingDir, "stage:ww:clean02", source_id, owner, 3)
+                    fencing: f3.clone()
+                    require_quiesced: true
+                    quiescence_proof: .Some(proof2)
+                })?
+                assert cap_ok is .Captured { .. }
+                assert btm.core.QuiescenceParticipant.resume(tok2, f3)? is .Resumed { .. }
+            }
+        }
+
+        // --- Subcase B: Rollback DELETE journal mode (writer bumps header file_change_counter bytes 24..27) ---
+        {
+            let src_path = tmp.join("rb_window.sqlite")?
+            let staging_dir = tmp.join("staging_rb")?
+            let forks_dir = tmp.join("forks_rb")?
+            let wm_path = tmp.join("rb_watermarks.json")?
+            let source_id = "sqlite:local:rb_window.db"
+            let owner = mk_owner("owner_rw", "run_rw_01", .Some("fk_rw_00001"))
+            let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_rw_00001")?
+
+            seed_sample_sqlite_db(src_path, false)?
+
+            let adapter_cfg = AdapterConfig {
+                source_identity: source_id.clone()
+                source_db_path: src_path.clone()
+                staging_root_dir: staging_dir
+                forks_root_dir: forks_dir
+                current_generation: 3
+                quiescence_watermark_path: .Some(wm_path)
+            }
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(adapter_cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(
+                QuiescenceConfig.for_adapter("part_rb_window", adapter_cfg, .None),
+            )?)
+            defer std.sync.Shared.release_mutex(move q_h)
+
+            let db_l = std.sync.Shared.share(st_h)
+            let q_l = std.sync.Shared.share(q_h)
+            let f3 = mk_fence(source_id, 3, "holder_rw")
+
+            provide {
+                DbAdapter.Sqlite(move db_l),
+                QuiescenceParticipant.Sqlite(move q_l),
+            } {
+                let intent = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_rw_01"
+                    barrier_id: "bar_rw_01"
+                    participant_id: "part_rb_window"
+                    participant_kind: .Database
+                    target_identity: source_id.clone()
+                    fencing_generation: 3
+                    holder_id: "holder_rw"
+                    created_at_ms: 1735204002000
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_rw_01"
+                    participant_id: "part_rb_window"
+                    fencing: f3.clone()
+                    persisted_intent: intent
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected rollback freeze")
+                    return
+                }
+                let plan = btm.core.QuiescencePlan.build(
+                    "bar_rw_01",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: "part_rb_window"
+                        kind: .Database
+                        target_identity: source_id.clone()
+                    }],
+                )?
+                let proof = plan.verify_complete_acquisition([tok.clone()])?
+
+                // Separate writer commits an INSERT between freeze and capture in rollback mode.
+                {
+                    let sneaky = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 100i32)?
+                    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sneaky)
+                    btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sneaky, "INSERT INTO orders VALUES (888, 'post_freeze_rb', 888);")?
+                }
+
+                let cap_out = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    source_identity: source_id.clone()
+                    staging_destination: mk_dest(.StagingDir, "stage:rw:refused01", source_id, owner, 3)
+                    fencing: f3.clone()
+                    require_quiesced: true
+                    quiescence_proof: .Some(proof)
+                })?
+                assert cap_out is .RefusedActiveWriters { .. }
+                assert btm.core.QuiescenceParticipant.resume(tok, f3)? is .Resumed { .. }
+
+                // Forged/unrecorded token in CompleteBarrierProof MUST fail closed with PreconditionFailed!
+                let forged_tok = btm.core.QuiescenceRecoveryToken {
+                    token_id: "qtok_0000000000000000_g3_s999"
+                    ..tok
+                }
+                let forged_proof = plan.verify_complete_acquisition([forged_tok])?
+                assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_id
+                    source_identity: source_id.clone()
+                    staging_destination: mk_dest(.StagingDir, "stage:rw:forged02", source_id, owner, 3)
+                    fencing: f3
+                    require_quiesced: true
+                    quiescence_proof: .Some(forged_proof)
+                })) is .Err(.PreconditionFailed { .. })
+            }
         }
     }
 }

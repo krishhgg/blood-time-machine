@@ -1,0 +1,819 @@
+namespace btm.store
+
+// ============================================================================
+// Mandatory Simulated Crash-Cut Sweep (`std.sim.sim_fs_cut_sweep` + `CutSweepTarget`)
+// Exercises REAL `btm.store.DiskCheckpointStore` staging, publication, parent-dependent
+// updates, child deletion, and post-crash startup reconciliation across EVERY mutating
+// filesystem edge (before and after) x 16 power-loss crash seeds.
+// ============================================================================
+
+priv fn sim_io_err(msg: str) -> std.sys.IoError {
+    std.sys.IoError { kind: .Other { code: std.os.EIO }, path: msg.clone() }
+}
+
+priv fn sim_owner() -> btm.core.ResourceOwner {
+    btm.core.ResourceOwner {
+        owner_id: "owner_sim"
+        run_id: bdev.contract.RunId { value: "run_sim_01" }
+        fork_id: .None
+    }
+}
+
+priv fn sim_fence(target: str, gen: u64) -> btm.core.FencingToken {
+    btm.core.FencingToken {
+        target_identity: target.clone()
+        generation: gen
+        lease_id: "sim_fence_01"
+        holder_id: "holder_sim"
+    }
+}
+
+priv fn sim_dest(dest_id: str, source_id: str, gen: u64) -> btm.core.DisposableDestination {
+    let owner = sim_owner()
+    btm.core.DisposableDestination {
+        resource_kind: .StagingDir
+        destination_identity: dest_id.clone()
+        source_identity: source_id.clone()
+        disposable: true
+        isolated_from_source: true
+        ownership: btm.core.OwnershipMarker {
+            disposable: true
+            owner
+            resource_kind: .StagingDir
+            resource_identity: dest_id.clone()
+            generation: gen
+        }
+    }
+}
+
+priv fn sim_bundle_meta(
+    staging_root_id: str,
+    cp_id: str,
+    label: str,
+    target_id: str,
+    tag: str,
+) -> (btm.core.CheckpointManifest, Vec<btm.core.StagedArtifactTransfer>, Vec<u8>, Vec<u8>) {
+    let ws_bytes = std.bytes.of_str("sim-ws-payload:$tag")
+    let db_bytes = std.bytes.of_str("sim-db-payload:$tag")
+    let ws_rel = "ws/tree.tar"
+    let db_rel = "db/app.sqlite"
+
+    let ws_d = btm.core.sha256_hex_digest(ws_bytes)
+    let db_d = btm.core.sha256_hex_digest(db_bytes)
+    let sf = btm.core.sha256_str_digest("schema:sim:v1")
+
+    let ws_art = btm.core.ArtifactEntry {
+        artifact_id: "art_ws_$tag"
+        kind: .WorkspaceSnapshot
+        logical_name: "workspace"
+        relative_path: ws_rel.clone()
+        digest: ws_d.clone()
+        size_bytes: ws_bytes.len()
+        required: true
+        verified: true
+        redacted: true
+        locator: .StagedBlob {
+            staging_root_id: staging_root_id.clone()
+            relative_path: ws_rel.clone()
+            content_digest: ws_d.clone()
+            size_bytes: ws_bytes.len()
+        }
+    }
+    let db_art = btm.core.ArtifactEntry {
+        artifact_id: "art_db_$tag"
+        kind: .SqliteBackup
+        logical_name: "primary-db"
+        relative_path: db_rel.clone()
+        digest: db_d.clone()
+        size_bytes: db_bytes.len()
+        required: true
+        verified: true
+        redacted: true
+        locator: .StagedBlob {
+            staging_root_id: staging_root_id.clone()
+            relative_path: db_rel.clone()
+            content_digest: db_d.clone()
+            size_bytes: db_bytes.len()
+        }
+        schema_fingerprint: .Some(sf)
+    }
+    let manifest = btm.core.CheckpointManifest {
+        manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+        checkpoint_id: bdev.contract.CheckpointId { value: cp_id.clone() }
+        label: label.clone()
+        created_at_ms: 1735250000000
+        target: btm.core.TargetIdentity {
+            canonical_id: target_id.clone()
+            worktree_fingerprint: ws_d.clone()
+            db_identity: .Some("sqlite:local:sim.db")
+        }
+        workspace_artifact: .Some(ws_art)
+        db_artifacts: [db_art]
+        manifest_digest: ""
+    }.with_computed_digest()
+
+    let transfers: Vec<btm.core.StagedArtifactTransfer> = [
+        btm.core.StagedArtifactTransfer {
+            artifact_id: "art_ws_$tag"
+            source_staging_root_id: staging_root_id.clone()
+            relative_path: ws_rel
+            expected_digest: ws_d
+            size_bytes: ws_bytes.len()
+        },
+        btm.core.StagedArtifactTransfer {
+            artifact_id: "art_db_$tag"
+            source_staging_root_id: staging_root_id.clone()
+            relative_path: db_rel
+            expected_digest: db_d
+            size_bytes: db_bytes.len()
+        },
+    ]
+    (manifest, transfers, ws_bytes, db_bytes)
+}
+
+priv fn sim_seed_bundle(
+    src_dir: str,
+    staging_root_id: str,
+    cp_id: str,
+    label: str,
+    target_id: str,
+    tag: str,
+) -> (btm.core.CheckpointManifest, Vec<btm.core.StagedArtifactTransfer>, Vec<u8>, Vec<u8>)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let (manifest, transfers, ws_bytes, db_bytes) = sim_bundle_meta(staging_root_id, cp_id, label, target_id, tag)
+    std.sys.Fs.make_dir_all(join_path(src_dir, "ws"))?
+    std.sys.Fs.make_dir_all(join_path(src_dir, "db"))?
+    atomic_write_durable_bytes(join_path(src_dir, "ws/tree.tar"), ws_bytes)?
+    atomic_write_durable_bytes(join_path(src_dir, "db/app.sqlite"), db_bytes)?
+    sync_dir(src_dir)?
+    (manifest, transfers, ws_bytes, db_bytes)
+}
+
+priv fn has_manual_inspection(outcomes: Vec<btm.core.ReconcileOutcome>) -> bool {
+    for o in outcomes {
+        if o is .NeedsManualInspection { .. } {
+            return true
+        }
+    }
+    false
+}
+
+priv fn verify_materializable(
+    cp_id: bdev.contract.CheckpointId,
+    art_id: str,
+    expected_bytes: Vec<u8>,
+    lease_id: str,
+    fence: btm.core.FencingToken,
+) -> bool needs { btm.core.CheckpointStore } {
+    let res: Result<bool, btm.core.AdapterError> = try {
+        let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+            lease_id: lease_id.clone()
+            checkpoint_id: cp_id.clone()
+            holder_id: fence.holder_id.clone()
+            purpose: .Verify
+        }, fence)?
+        let mat = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+            checkpoint_id: cp_id.clone()
+            artifact_id: art_id.clone()
+            lease_id: lease_id.clone()
+            holder_id: fence.holder_id.clone()
+            fencing: fence.clone()
+        })?
+        btm.core.CheckpointStore.release_lease(cp_id, lease_id, fence.holder_id, fence)?
+        if mat.source is .PublishedBytes { bytes } {
+            bytes == expected_bytes
+        } else {
+            false
+        }
+    }
+    match res {
+        .Ok(matched) => matched
+        .Err(_) => false
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Target 1: Full Stage -> Validate -> Publish alongside durable sibling
+// ----------------------------------------------------------------------------
+
+priv layer PublishRootCutTarget(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let root = "/btm_store"
+        let target = "wt:main:cut-root"
+        let (sib_m, sib_tr, _, _) = sim_seed_bundle("/src_sib", "stage:sim:sib", "cp_sim_sib_001", "sib", target, "ssib")?
+        let (_, _, _, _) = sim_seed_bundle("/src_tgt", "stage:sim:tgt", "cp_sim_tgt_001", "tgt", target, "stgt")?
+
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:sib", "/src_sib")
+        sources.insert("stage:sim:tgt", "/src_tgt")
+
+        let store = try {
+            DiskStore.open(DiskStoreConfig {
+                root_dir: root
+                target_identity: target.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+        } catch {
+            err => fail sim_io_err("setup open: $err")
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: sib_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:s1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735250000001
+                    artifact_transfers: sib_tr
+                })?
+                if !btm.core.CheckpointStore.validate_staged(h, fence)?.valid {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "sibling validate failed" }
+                }
+                if !btm.core.CheckpointStore.publish_atomic(h, fence)?.is_durable() {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "sibling publish failed" }
+                }
+            } catch {
+                err => fail sim_io_err("setup sibling publish: $err")
+            }
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let root = "/btm_store"
+        let target = "wt:main:cut-root"
+        let (tgt_m, tgt_tr, _, _) = sim_bundle_meta("stage:sim:tgt", "cp_sim_tgt_001", "tgt", target, "stgt")
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:tgt", "/src_tgt")
+        let store = DiskStore {
+            root_dir: root
+            target_identity: target.clone()
+            staging_sources: sources
+            default_staging_sources_dir: .None
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: tgt_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:t1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735250000002
+                    artifact_transfers: tgt_tr
+                })?
+                if !btm.core.CheckpointStore.validate_staged(h, fence)?.valid {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "target validate failed" }
+                }
+                let out = btm.core.CheckpointStore.publish_atomic(h, fence)?
+                if !out.is_durable() {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "target publish not durable" }
+                }
+            } catch {
+                err => fail sim_io_err("run publish: $err")
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let root = "/btm_store"
+        let target = "wt:main:cut-root"
+        let sib_id = bdev.contract.CheckpointId { value: "cp_sim_sib_001" }
+        let tgt_id = bdev.contract.CheckpointId { value: "cp_sim_tgt_001" }
+        let expected_sib_ws = std.bytes.of_str("sim-ws-payload:ssib")
+        let expected_tgt_ws = std.bytes.of_str("sim-ws-payload:stgt")
+        let expected_tgt_db = std.bytes.of_str("sim-db-payload:stgt")
+
+        let reopened_res: Result<DiskStore, btm.core.AdapterError> = try {
+            Result.Ok(DiskStore.open(DiskStoreConfig {
+                root_dir: root.clone()
+                target_identity: target.clone()
+                generation: 3
+            })?)
+        } catch {
+            err => Result.Err(err)
+        }
+        let .Ok(reopened) = reopened_res else {
+            return false
+        }
+        let fence_3 = sim_fence(target, 3)
+
+        provide { DiskCheckpointStore(reopened) } {
+            let rec_res: Result<Vec<btm.core.ReconcileOutcome>, btm.core.AdapterError> = try {
+                Result.Ok(btm.core.CheckpointStore.reconcile_on_startup(fence_3)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            let .Ok(outcomes) = rec_res else {
+                return false
+            }
+            if has_manual_inspection(outcomes) {
+                return false
+            }
+            // Subsequent reconcile MUST be completely clean (all orphans/uncertain resolved).
+            let clean_ok = match try btm.core.CheckpointStore.reconcile_on_startup(fence_3) {
+                .Ok(o) => o == [btm.core.ReconcileOutcome.Clean]
+                .Err(_) => false
+            }
+            if !clean_ok {
+                return false
+            }
+
+            // Durable pre-existing sibling MUST ALWAYS survive intact and materializable!
+            if !verify_materializable(sib_id, "art_ws_ssib", expected_sib_ws, "l_sib", fence_3) {
+                return false
+            }
+
+            // Target checkpoint MUST be either cleanly absent OR cleanly published & SHA-256 verified!
+            let tgt_opt = match try btm.core.CheckpointStore.get(tgt_id) {
+                .Ok(opt) => opt
+                .Err(_) => return false
+            }
+            match tgt_opt {
+                .None => {
+                    // Must leave zero orphan blob dir and zero uncertain marker behind.
+                    !std.sys.Fs.exists(published_blobs_dir(root, "cp_sim_tgt_001"))?
+                        && !std.sys.Fs.exists(uncertain_marker_file(root, "cp_sim_tgt_001"))?
+                }
+                .Some(rec) => {
+                    if rec.durability_uncertain || !rec.is_restorable() {
+                        return false
+                    }
+                    if rec.manifest.compute_canonical_digest() != rec.manifest.manifest_digest {
+                        return false
+                    }
+                    verify_materializable(tgt_id, "art_ws_stgt", expected_tgt_ws, "l_tws", fence_3)
+                        && verify_materializable(tgt_id, "art_db_stgt", expected_tgt_db, "l_tdb", fence_3)
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Target 2: Child Publish (reciprocal parent `dependent_checkpoints` update)
+// ----------------------------------------------------------------------------
+
+priv layer PublishChildCutTarget(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let root = "/btm_store_child"
+        let target = "wt:main:cut-child"
+        let (par_m, par_tr, _, _) = sim_seed_bundle("/src_par", "stage:sim:par", "cp_sim_par_001", "par", target, "spar")?
+        let (_, _, _, _) = sim_seed_bundle("/src_chd", "stage:sim:chd", "cp_sim_chd_001", "chd", target, "schd")?
+
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:par", "/src_par")
+        sources.insert("stage:sim:chd", "/src_chd")
+        let store = try {
+            DiskStore.open(DiskStoreConfig {
+                root_dir: root
+                target_identity: target.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+        } catch {
+            err => fail sim_io_err("setup open: $err")
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: par_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:p1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735251000001
+                    artifact_transfers: par_tr
+                })?
+                let _ = btm.core.CheckpointStore.validate_staged(h, fence)?
+                if !btm.core.CheckpointStore.publish_atomic(h, fence)?.is_durable() {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "parent publish failed" }
+                }
+            } catch {
+                err => fail sim_io_err("setup parent: $err")
+            }
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let root = "/btm_store_child"
+        let target = "wt:main:cut-child"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_par_001" }
+        let (chd_m, chd_tr, _, _) = sim_bundle_meta("stage:sim:chd", "cp_sim_chd_001", "chd", target, "schd")
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:chd", "/src_chd")
+        let store = DiskStore {
+            root_dir: root
+            target_identity: target.clone()
+            staging_sources: sources
+            default_staging_sources_dir: .None
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: chd_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:c1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735251000002
+                    artifact_transfers: chd_tr
+                    parent_checkpoint_id: .Some(par_id)
+                })?
+                if !btm.core.CheckpointStore.validate_staged(h, fence)?.valid {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "child validate failed" }
+                }
+                if !btm.core.CheckpointStore.publish_atomic(h, fence)?.is_durable() {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "child publish not durable" }
+                }
+            } catch {
+                err => fail sim_io_err("run child publish: $err")
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let root = "/btm_store_child"
+        let target = "wt:main:cut-child"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_par_001" }
+        let chd_id = bdev.contract.CheckpointId { value: "cp_sim_chd_001" }
+
+        let .Ok(reopened) = (try DiskStore.open(DiskStoreConfig {
+            root_dir: root
+            target_identity: target.clone()
+            generation: 3
+        })) else {
+            return false
+        }
+        let fence_3 = sim_fence(target, 3)
+
+        provide { DiskCheckpointStore(reopened) } {
+            let .Ok(outcomes) = (try btm.core.CheckpointStore.reconcile_on_startup(fence_3)) else {
+                return false
+            }
+            if has_manual_inspection(outcomes) {
+                return false
+            }
+            let .Ok(.Some(par_rec)) = (try btm.core.CheckpointStore.get(par_id)) else {
+                return false
+            }
+            let .Ok(chd_opt) = (try btm.core.CheckpointStore.get(chd_id)) else {
+                return false
+            }
+            match chd_opt {
+                .None => {
+                    // Child never published -> parent must have zero dependents.
+                    par_rec.dependent_checkpoints.is_empty() && !par_rec.durability_uncertain
+                }
+                .Some(chd_rec) => {
+                    // Child published -> BOTH child and reciprocal parent edge MUST be intact!
+                    !chd_rec.durability_uncertain
+                        && chd_rec.is_restorable()
+                        && chd_rec.parent_checkpoint_id == .Some(par_id)
+                        && par_rec.dependent_checkpoints == [chd_id.clone()]
+                        && verify_materializable(
+                            chd_id,
+                            "art_ws_schd",
+                            std.bytes.of_str("sim-ws-payload:schd"),
+                            "l_chd",
+                            fence_3,
+                        )
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Target 3: Child Delete (transactional removal from parent `dependent_checkpoints`)
+// ----------------------------------------------------------------------------
+
+priv layer DeleteChildCutTarget(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let root = "/btm_store_del"
+        let target = "wt:main:cut-delete"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_dpar_01" }
+        let (par_m, par_tr, _, _) = sim_seed_bundle("/src_dp", "stage:sim:dp", "cp_sim_dpar_01", "dpar", target, "sdp")?
+        let (chd_m, chd_tr, _, _) = sim_seed_bundle("/src_dc", "stage:sim:dc", "cp_sim_dchd_01", "dchd", target, "sdc")?
+
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:dp", "/src_dp")
+        sources.insert("stage:sim:dc", "/src_dc")
+        let store = try {
+            DiskStore.open(DiskStoreConfig {
+                root_dir: root
+                target_identity: target.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+        } catch {
+            err => fail sim_io_err("setup open: $err")
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let hp = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: par_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:dp1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735252000001
+                    artifact_transfers: par_tr
+                })?
+                let _ = btm.core.CheckpointStore.validate_staged(hp, fence)?
+                let _ = btm.core.CheckpointStore.publish_atomic(hp, fence)?
+
+                let hc = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: chd_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:dc1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735252000002
+                    artifact_transfers: chd_tr
+                    parent_checkpoint_id: .Some(par_id)
+                })?
+                let _ = btm.core.CheckpointStore.validate_staged(hc, fence)?
+                let _ = btm.core.CheckpointStore.publish_atomic(hc, fence)?
+            } catch {
+                err => fail sim_io_err("setup parent+child: $err")
+            }
+        }
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let root = "/btm_store_del"
+        let target = "wt:main:cut-delete"
+        let chd_id = bdev.contract.CheckpointId { value: "cp_sim_dchd_01" }
+        let store = DiskStore {
+            root_dir: root
+            target_identity: target.clone()
+            staging_sources: Map.new()
+            default_staging_sources_dir: .None
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let del = btm.core.CheckpointStore.delete(chd_id, fence)?
+                if !del.deleted {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "child did not tombstone" }
+                }
+            } catch {
+                err => fail sim_io_err("run delete: $err")
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let root = "/btm_store_del"
+        let target = "wt:main:cut-delete"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_dpar_01" }
+        let chd_id = bdev.contract.CheckpointId { value: "cp_sim_dchd_01" }
+
+        let .Ok(reopened) = (try DiskStore.open(DiskStoreConfig {
+            root_dir: root
+            target_identity: target.clone()
+            generation: 3
+        })) else {
+            return false
+        }
+        let fence_3 = sim_fence(target, 3)
+
+        provide { DiskCheckpointStore(reopened) } {
+            let .Ok(outcomes) = (try btm.core.CheckpointStore.reconcile_on_startup(fence_3)) else {
+                return false
+            }
+            if has_manual_inspection(outcomes) {
+                return false
+            }
+            let .Ok(.Some(par_rec)) = (try btm.core.CheckpointStore.get(par_id)) else {
+                return false
+            }
+            let .Ok(.Some(chd_rec)) = (try btm.core.CheckpointStore.get(chd_id)) else {
+                return false
+            }
+            if chd_rec.deleted {
+                // Child tombstoned -> parent MUST have released dependent and now expire cleanly!
+                par_rec.dependent_checkpoints.is_empty()
+                    && (try btm.core.CheckpointStore.expire(par_id, fence_3)).is_ok()
+            } else {
+                // Delete did not land -> child still active and parent MUST still be protected!
+                par_rec.dependent_checkpoints == [chd_id]
+                    && (try btm.core.CheckpointStore.expire(par_id, fence_3)) is .Err(.PreconditionFailed { .. })
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------------------------
+// Target 4: Startup Reconciliation Crash-Cut Sweep (crashing mid-recovery!)
+// ----------------------------------------------------------------------------
+
+priv layer ReconcileCutTarget(): std.sim.CutSweepTarget needs { std.sys.Fs } {
+    fn setup() fails { std.sys.IoError } {
+        let root = "/btm_store_rec"
+        let target = "wt:main:cut-reconcile"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_rpar_01" }
+        let chd_id = bdev.contract.CheckpointId { value: "cp_sim_rchd_01" }
+        let (par_m, par_tr, _, _) = sim_seed_bundle("/src_rp", "stage:sim:rp", "cp_sim_rpar_01", "rpar", target, "srp")?
+        let (chd_m, _, chd_ws, chd_db) = sim_seed_bundle("/src_rc", "stage:sim:rc", "cp_sim_rchd_01", "rchd", target, "src")?
+        let (orp_m, orp_tr, _, _) = sim_seed_bundle("/src_ro", "stage:sim:ro", "cp_sim_rorp_01", "rorp", target, "sro")?
+
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:sim:rp", "/src_rp")
+        sources.insert("stage:sim:ro", "/src_ro")
+        let store = try {
+            DiskStore.open(DiskStoreConfig {
+                root_dir: root.clone()
+                target_identity: target.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+        } catch {
+            err => fail sim_io_err("setup open: $err")
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                // Durable parent checkpoint.
+                let hp = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: par_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:rp1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735253000001
+                    artifact_transfers: par_tr
+                })?
+                let _ = btm.core.CheckpointStore.validate_staged(hp, fence)?
+                let _ = btm.core.CheckpointStore.publish_atomic(hp, fence)?
+
+                // Valid orphaned staging directory.
+                let _ = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: orp_m
+                    publisher_id: "holder_sim"
+                    staging_destination: sim_dest("stage:sim:ro1", target, 2)
+                    fencing: fence.clone()
+                    created_at_ms: 1735253000002
+                    artifact_transfers: orp_tr
+                })?
+            } catch {
+                err => fail sim_io_err("setup reconcile base: $err")
+            }
+        }
+
+        // Plant a crash-interrupted uncertain child checkpoint (blobs + record + uncertain marker on disk,
+        // parent dependent_checkpoints not yet updated) AND one corrupt staging dir!
+        ensure_dir_durable(published_blobs_root(root), chd_id.value)?
+        atomic_write_durable_bytes(published_blob_file(root, chd_id.value, "art_ws_src"), chd_ws)?
+        atomic_write_durable_bytes(published_blob_file(root, chd_id.value, "art_db_src"), chd_db)?
+        atomic_write_durable_text(
+            uncertain_marker_file(root, chd_id.value),
+            std.json.encode(UncertainPublishMarker {
+                checkpoint_id: chd_id.clone()
+                manifest_digest: chd_m.manifest_digest.clone()
+                parent_checkpoint_id: .Some(par_id.clone())
+                generation: 2
+            }),
+        )?
+        atomic_write_durable_text(
+            checkpoint_record_file(root, chd_id.value),
+            std.json.encode(btm.core.HistoryRecord {
+                manifest: chd_m
+                durability_uncertain: false
+                pinned: false
+                expired: false
+                deleted: false
+                parent_checkpoint_id: .Some(par_id)
+                active_leases: []
+                dependent_checkpoints: []
+                generation: 2
+            }),
+        )?
+        ensure_dir_durable(staging_dir(root), "stg_sim_corrupt_01")?
+        atomic_write_durable_text(
+            join_path(staging_entry_dir(root, "stg_sim_corrupt_01"), "entry.json"),
+            "{truncated",
+        )?
+    }
+
+    fn run() fails { std.sys.IoError } {
+        let root = "/btm_store_rec"
+        let target = "wt:main:cut-reconcile"
+        let store = DiskStore {
+            root_dir: root
+            target_identity: target.clone()
+            staging_sources: Map.new()
+            default_staging_sources_dir: .None
+        }
+        let fence = sim_fence(target, 2)
+        provide { DiskCheckpointStore(store) } {
+            try {
+                let outcomes = btm.core.CheckpointStore.reconcile_on_startup(fence)?
+                if has_manual_inspection(outcomes) {
+                    fail btm.core.AdapterError.PreconditionFailed { reason: "unexpected manual inspection" }
+                }
+            } catch {
+                err => fail sim_io_err("run reconcile: $err")
+            }
+        }
+    }
+
+    fn verify() -> bool fails { std.sys.IoError } {
+        let root = "/btm_store_rec"
+        let target = "wt:main:cut-reconcile"
+        let par_id = bdev.contract.CheckpointId { value: "cp_sim_rpar_01" }
+        let chd_id = bdev.contract.CheckpointId { value: "cp_sim_rchd_01" }
+
+        let .Ok(reopened) = (try DiskStore.open(DiskStoreConfig {
+            root_dir: root.clone()
+            target_identity: target.clone()
+            generation: 3
+        })) else {
+            return false
+        }
+        let fence_3 = sim_fence(target, 3)
+
+        provide { DiskCheckpointStore(reopened) } {
+            // Re-running reconcile_on_startup after any mid-reconcile crash MUST converge cleanly!
+            let .Ok(outcomes) = (try btm.core.CheckpointStore.reconcile_on_startup(fence_3)) else {
+                return false
+            }
+            if has_manual_inspection(outcomes) {
+                return false
+            }
+            let .Ok(clean_out) = (try btm.core.CheckpointStore.reconcile_on_startup(fence_3)) else {
+                return false
+            }
+            if clean_out != [btm.core.ReconcileOutcome.Clean] {
+                return false
+            }
+            let .Ok(.Some(par_rec)) = (try btm.core.CheckpointStore.get(par_id)) else {
+                return false
+            }
+            let .Ok(.Some(chd_rec)) = (try btm.core.CheckpointStore.get(chd_id)) else {
+                return false
+            }
+            let stg_left = std.sys.Fs.list(staging_dir(root))?
+            !par_rec.durability_uncertain
+                && !chd_rec.durability_uncertain
+                && chd_rec.is_restorable()
+                && par_rec.dependent_checkpoints == [chd_id.clone()]
+                && stg_left.is_empty()
+                && verify_materializable(
+                    par_id,
+                    "art_ws_srp",
+                    std.bytes.of_str("sim-ws-payload:srp"),
+                    "l_rpar",
+                    fence_3,
+                )
+                && verify_materializable(
+                    chd_id,
+                    "art_ws_src",
+                    std.bytes.of_str("sim-ws-payload:src"),
+                    "l_rchd",
+                    fence_3,
+                )
+        }
+    }
+}
+
+test "disk store crash-cut sweep: stage, validate, and publish_atomic preserves invariants across every edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PublishRootCutTarget() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 60
+        assert sweep.checks() >= 1900
+        assert sweep.passed()
+    }
+}
+
+test "disk store crash-cut sweep: child publication preserves reciprocal parent dependent_checkpoints across every edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, PublishChildCutTarget() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 65
+        assert sweep.checks() >= 2000
+        assert sweep.passed()
+    }
+}
+
+test "disk store crash-cut sweep: child deletion atomically updates parent dependent_checkpoints across every edge" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, DeleteChildCutTarget() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 15
+        assert sweep.checks() >= 500
+        assert sweep.passed()
+    }
+}
+
+test "disk store crash-cut sweep: startup reconciliation converges idempotently across mid-recovery crash cuts" {
+    provide { std.sim.SimDisk(), std.sys.SimFs, ReconcileCutTarget() } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() >= 15
+        assert sweep.checks() >= 500
+        assert sweep.passed()
+    }
+}

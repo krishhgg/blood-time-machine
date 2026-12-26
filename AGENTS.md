@@ -1,0 +1,29 @@
+# Agent instructions
+
+## Toolchain
+
+This project is written in Anomaly's Blood language (`v0.0.23`).
+
+- Inner loop: `blood test`
+- Finish gate: `blood check && blood lint && blood test && blood build`
+- Read the Blood compiler skill (`blood guide` / `blood guide std`) before editing `.blood` files.
+
+## Safety boundaries
+
+- Never commit secrets, credentials, `.env` files, raw browser sessions, or database captures.
+- Every state-mutating operation must default to a disposable copy, verify target identity before writing, and preserve the source checkpoint and working tree on failure.
+- Never silently overwrite human edits or evict unknown database connections.
+
+## Verification workflow
+
+This repository uses project-local verification skills under `.cursor/skills/`:
+
+- End-to-end verification skill: `.cursor/skills/verify-blood-time-machine/` (added once the runnable app lands).
+- Formal verification skill: `.cursor/skills/verify-formal-blood-time-machine/` (added for the checkpoint/undo/fork/apply safety state machine).
+
+Upkeep rules:
+
+1. Any PR that adds, changes, or removes a user-facing feature must update `.cursor/skills/verify-blood-time-machine/` and its feature map in the same PR.
+2. Any PR that touches formally verified state-machine code must rerun and update `.cursor/skills/verify-formal-blood-time-machine/` before the PR is ready.
+3. Never weaken a test, invariant, or feature check to make a PR pass.
+4. Keep changes in small, independently reviewed PRs with green CI on standard GitHub Actions runners.

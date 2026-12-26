@@ -2,9 +2,10 @@
 """Formal verification runner for Blood Time Machine safety state machines.
 
 Runs the pinned Blood `pkg/verify` formal suites with verdict caching disabled,
-verifies zero skipped or refused tests, parses exact graph and mutation-gate
-metrics, and fails closed if any expected proof, truth-table check, or mutant
-gate is missing or non-Proved.
+verifies zero skipped or refused tests, parses explicit `*_verdict=Proved`
+fields and complete-alphabet coverage metrics, and fails closed if any proof
+returns `Bounded`, `Sampled`, `Unknown`, or `Violated`, or if any mutant gate
+or exact oracle check is missing or degraded.
 """
 
 from __future__ import annotations
@@ -29,11 +30,33 @@ FORMAL_TEST_FILES = [
 
 EXPECTED_TEST_COUNT = 7
 EXPECTED_MUTANTS = {
-    "checkpoint_sm": 11,
-    "fork_verify_sm": 13,
-    "workspace_mutation_sm": 18,
+    "checkpoint_sm": 12,
+    "fork_verify_sm": 17,
+    "workspace_mutation_sm": 26,
 }
-EXPECTED_TRUTH_TABLE_COMBINATIONS = 4096
+EXPECTED_EVENTS = {
+    "checkpoint_sm": 28,
+    "fork_verify_sm": 44,
+    "workspace_mutation_sm": 30,
+}
+REQUIRED_VERDICT_FIELDS = {
+    "checkpoint_sm": ("explore_verdict", "liveness_verdict", "refine_verdict"),
+    "fork_verify_sm": (
+        "explore_verdict",
+        "liveness_verdict",
+        "refine_verdict",
+        "binding_explore_verdict",
+        "binding_refine_verdict",
+    ),
+    "workspace_mutation_sm": (
+        "explore_verdict",
+        "liveness_verdict",
+        "refine_verdict",
+        "untouched_explore_verdict",
+        "untouched_liveness_verdict",
+    ),
+}
+EXPECTED_TRUTH_TABLE_COMBINATIONS = 8192
 
 SUMMARY_RE = re.compile(
     r"^ok\s+listed=(\d+)\s+picked=(\d+)\s+executed=(\d+)\s+passed=(\d+)\s+failed=(\d+)\s+skipped=(\d+)\s+refused=(\d+)"
@@ -43,10 +66,10 @@ MUTANT_RE = re.compile(r"FORMAL_MUTANTS\s+(.+)$")
 TRUTH_RE = re.compile(r"FORMAL_TRUTH_TABLE\s+(.+)$")
 
 FORBIDDEN_VERDICT_PATTERNS = [
-    ("non_proved_bounded", re.compile(r"\bgot bounded\b", re.IGNORECASE)),
-    ("non_proved_sampled", re.compile(r"\bgot sampled\b", re.IGNORECASE)),
-    ("non_proved_unknown", re.compile(r"\bgot unknown\b", re.IGNORECASE)),
-    ("non_proved_violated", re.compile(r"\bgot violated\b", re.IGNORECASE)),
+    ("non_proved_bounded", re.compile(r"(?:\bgot bounded\b|_verdict=Bounded\b)", re.IGNORECASE)),
+    ("non_proved_sampled", re.compile(r"(?:\bgot sampled\b|_verdict=Sampled\b)", re.IGNORECASE)),
+    ("non_proved_unknown", re.compile(r"(?:\bgot unknown\b|_verdict=Unknown\b)", re.IGNORECASE)),
+    ("non_proved_violated", re.compile(r"(?:\bgot violated\b|_verdict=Violated\b)", re.IGNORECASE)),
     ("mutant_survived", re.compile(r"\bSURVIVED\b")),
     ("mutant_wrong_failure", re.compile(r"\bWRONG_FAILURE\b")),
 ]
@@ -169,9 +192,17 @@ def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
             errors.append(f"missing FORMAL_METRIC output for model '{model_name}'")
         else:
             m = metrics[model_name]
+            for vfield in REQUIRED_VERDICT_FIELDS[model_name]:
+                got_v = m.get(vfield)
+                if got_v != "Proved":
+                    errors.append(
+                        f"model '{model_name}' field '{vfield}' must be 'Proved', got {got_v!r}"
+                    )
             exp_states = int(m.get("explore_states", "0"))
             ref_states = int(m.get("refine_states", "0"))
             fair_viol = int(m.get("liveness_fair", "1"))
+            events_offered = int(m.get("events_offered", "0"))
+            checked_pairs = int(m.get("checked_state_events", "0"))
             if exp_states <= 0 or ref_states < exp_states:
                 errors.append(
                     f"model '{model_name}' invalid state coverage: explore_states={exp_states}, refine_states={ref_states}"
@@ -179,6 +210,15 @@ def run_formal_suite(repo_root: Path) -> tuple[int, dict[str, object], str]:
             if fair_viol != 0:
                 errors.append(
                     f"model '{model_name}' reported non-zero violating fair cycles: liveness_fair={fair_viol}"
+                )
+            min_events = EXPECTED_EVENTS[model_name]
+            if events_offered < min_events:
+                errors.append(
+                    f"model '{model_name}' offered {events_offered} production events, expected at least {min_events}"
+                )
+            if checked_pairs < exp_states:
+                errors.append(
+                    f"model '{model_name}' checked_state_events={checked_pairs} is below explore_states={exp_states}"
                 )
         got_mut = mutants.get(model_name)
         if got_mut is None:
@@ -224,23 +264,29 @@ def _print_human(report: dict[str, object]) -> None:
                 continue
             caught = mutants.get(name, 0) if isinstance(mutants, dict) else 0
             line = (
-                f"  - {name}: Proved | states={m.get('explore_states')} "
+                f"  - {name}: explore={m.get('explore_verdict')} liveness={m.get('liveness_verdict')} "
+                f"refine={m.get('refine_verdict')} | states={m.get('explore_states')} "
                 f"edges={m.get('explore_edges')} depth={m.get('explore_depth')} "
                 f"sccs={m.get('liveness_sccs')} fair_viol={m.get('liveness_fair')} "
-                f"refine_states={m.get('refine_states')} refine_edges={m.get('refine_edges')} "
+                f"events={m.get('events_offered')} checked_pairs={m.get('checked_state_events')} "
                 f"mutants_caught={caught} fairness={m.get('fairness')}"
             )
+            if "binding_states" in m:
+                line += (
+                    f" 4field_binding=({m.get('binding_explore_verdict')}/{m.get('binding_refine_verdict')}, "
+                    f"states={m.get('binding_states')}, edges={m.get('binding_edges')}, depth={m.get('binding_depth')})"
+                )
             if "untouched_states" in m:
                 line += (
-                    f" untouched_exact=(states={m.get('untouched_states')}, "
-                    f"edges={m.get('untouched_edges')}, depth={m.get('untouched_depth')}, "
-                    f"sccs={m.get('untouched_sccs')})"
+                    f" untouched_exact=({m.get('untouched_explore_verdict')}/{m.get('untouched_liveness_verdict')}, "
+                    f"states={m.get('untouched_states')}, edges={m.get('untouched_edges')}, "
+                    f"depth={m.get('untouched_depth')}, sccs={m.get('untouched_sccs')})"
                 )
             print(line)
 
     if isinstance(truth, dict):
         print(
-            "  - classify_verdict truth table: "
+            "  - classify_verdict exact oracle: "
             f"{truth.get('combinations')}/{EXPECTED_TRUTH_TABLE_COMBINATIONS} checked "
             f"(pass={truth.get('pass')}, regression={truth.get('regression')}, "
             f"existing_failure={truth.get('existing_failure')}, unstable={truth.get('unstable')}, "

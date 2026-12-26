@@ -83,19 +83,65 @@ priv fn link_backed_up_file_phase1(
 }
 
 /// Unwinds any partial destination hard-links created during an aborted Phase 1 rollback,
-/// strictly re-verifying each path's `(dev, ino)` before unlinking so a split database
-/// (e.g., main DB without its committed `-wal`) is never left exposed at `dest_path` while
-/// foreign files remain untouched. Returns any incomplete-unwind diagnostics rather than
-/// discarding errors silently.
+/// strictly unwinding `ctx.dest_path` (main DB) FIRST and STOPPING BEFORE removing any
+/// companion (`-wal`/`-shm`/`-journal`) if `main` cannot be identity-verified and removed,
+/// so `dest_path` can NEVER be stripped into a main-only database without its committed WAL.
+/// Returns any incomplete-unwind diagnostics rather than discarding errors silently.
 priv fn unwind_newly_linked_phase1(
     newly_linked: Vec<(str, BoundFileId)>,
-    parent_dir: str,
+    ctx: HandoffRollbackCtx,
 ) -> Vec<str> needs { std.sys.Fs } {
     let warnings: Vec<str> = []
+    if newly_linked.is_empty() {
+        return warnings
+    }
+
+    // 1. Check and remove main DB (`ctx.dest_path`) FIRST if it was linked. If verifying or
+    //    removing main fails (or its inode drifted), STOP immediately and preserve all linked
+    //    companions untouched so `dest_path` is never left exposed as a main-only database!
+    for (orig_path, expected_fid) in newly_linked {
+        if orig_path == ctx.dest_path {
+            let main_removed = match try stat_bound_file_id(orig_path) {
+                .Ok(live_fid) => {
+                    if live_fid != expected_fid {
+                        warnings.push(
+                            "unwind skipped '$orig_path': live (dev, ino) drifted from expected recovery inode; preserved linked companions untouched so '$orig_path' is never left main-only",
+                        )
+                        false
+                    } else if (try std.sys.Fs.remove(orig_path)) is .Err(io_err) {
+                        warnings.push(
+                            "unwind failed removing '$orig_path': $io_err; preserved linked companions untouched so '$orig_path' is never left main-only",
+                        )
+                        false
+                    } else {
+                        true
+                    }
+                }
+                .Err(err) => {
+                    warnings.push(
+                        "unwind failed verifying (dev, ino) for '$orig_path': $err; preserved linked companions untouched so '$orig_path' is never left main-only",
+                    )
+                    false
+                }
+            }
+            if !main_removed {
+                if (try sync_dir(ctx.parent_dir)) is .Err(io_err) {
+                    warnings.push("unwind failed syncing parent directory '${ctx.parent_dir}': $io_err")
+                }
+                return warnings
+            }
+        }
+    }
+
+    // 2. Main DB is confirmed absent (never linked or cleanly verified & removed): now unwind
+    //    every newly linked companion (`-wal`/`-shm`/`-journal`) with strict `(dev, ino)` checks.
     let idx = newly_linked.len()
     while idx > 0 {
         idx -= 1
         let (orig_path, expected_fid) = newly_linked[idx]
+        if orig_path == ctx.dest_path {
+            continue
+        }
         match try stat_bound_file_id(orig_path) {
             .Ok(live_fid) => {
                 if live_fid != expected_fid {
@@ -109,10 +155,8 @@ priv fn unwind_newly_linked_phase1(
             }
         }
     }
-    if !newly_linked.is_empty() {
-        if (try sync_dir(parent_dir)) is .Err(io_err) {
-            warnings.push("unwind failed syncing parent directory '$parent_dir': $io_err")
-        }
+    if (try sync_dir(ctx.parent_dir)) is .Err(io_err) {
+        warnings.push("unwind failed syncing parent directory '${ctx.parent_dir}': $io_err")
     }
     warnings
 }
@@ -170,15 +214,29 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
         }
     }
 
-    // Build ordered restore manifest for ALL moved prior-fork family artifacts.
-    let specs: Vec<RestoreBackupSpec> = []
-    if ctx.prior_main_fid is .Some(expected_main_fid) {
-        specs.push(RestoreBackupSpec {
-            bak_path: ctx.rbk_main.clone()
-            orig_path: ctx.dest_path.clone()
-            expected_fid: expected_main_fid
-        })
+    // Before linking any prior companions, confirm `ctx.dest_path` is not occupied by a foreign
+    // file so we never attach prior companions beside another owner's database.
+    if ctx.prior_main_fid is .Some(_) {
+        match try probe_path_exists_strict(ctx.dest_path) {
+            .Ok(false) => ()
+            .Ok(true) => {
+                return RollbackOutcome.Incomplete {
+                    rollback_dir: ctx.rbk_dir.clone()
+                    detail: "destination '${ctx.dest_path}' is occupied by another file before rollback; refusing to attach prior companions"
+                }
+            }
+            .Err(err) => {
+                return RollbackOutcome.Incomplete {
+                    rollback_dir: ctx.rbk_dir.clone()
+                    detail: "strict metadata probe failed on '${ctx.dest_path}' before rollback: $err"
+                }
+            }
+        }
     }
+
+    // Build ordered restore manifest: companions BEFORE main (`[wal, shm, journal, main]`) so
+    // `dest_path` is linked LAST — if linking any companion fails, `dest_path` is never created!
+    let specs: Vec<RestoreBackupSpec> = []
     if ctx.moved_wal is .Some(expected_wal_fid) {
         specs.push(RestoreBackupSpec {
             bak_path: "${ctx.rbk_main}-wal"
@@ -200,16 +258,23 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
             expected_fid: expected_jrn_fid
         })
     }
+    if ctx.prior_main_fid is .Some(expected_main_fid) {
+        specs.push(RestoreBackupSpec {
+            bak_path: ctx.rbk_main.clone()
+            orig_path: ctx.dest_path.clone()
+            expected_fid: expected_main_fid
+        })
+    }
 
     // Phase 1 (link-only, ZERO unlinks inside rollback_dir):
-    // Link every moved artifact back to its original path and record each committed link in
-    // `newly_linked` IMMEDIATELY before any fallible post-link verification! On ANY failure,
-    // unwind every newly created link (surfacing any unwind warnings) so a split database
-    // (e.g., main DB without its committed -wal) is NEVER left exposed on disk!
+    // Link companions first and main last, recording each committed link in `newly_linked`
+    // IMMEDIATELY before any fallible post-link verification! On ANY failure, unwind removes
+    // main FIRST (preserving companions if main cannot be removed) so `dest_path` is NEVER
+    // left exposed as a main-only database without its committed WAL!
     let newly_linked: Vec<(str, BoundFileId)> = []
     for spec in specs {
         if (try link_backed_up_file_phase1(spec)) is .Err(err) {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: format_incomplete_with_unwind(
@@ -224,7 +289,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
     // Positively verify EVERY moved artifact is back at its original path with its exact FileId.
     for spec in specs {
         if (try stat_bound_file_id(spec.orig_path)) != .Ok(spec.expected_fid) {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: format_incomplete_with_unwind(
@@ -243,7 +308,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
     }
     if !marker_already_intact {
         if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(io_err) {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: format_incomplete_with_unwind(
@@ -257,7 +322,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
             .Err(_) => false
         }
         if !verified_marker {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
             return RollbackOutcome.Incomplete {
                 rollback_dir: ctx.rbk_dir.clone()
                 detail: format_incomplete_with_unwind(
@@ -270,7 +335,7 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
 
     // Durably sync parent_dir before entering Phase 2 cleanup.
     if (try sync_dir(ctx.parent_dir)) is .Err(io_err) {
-        let uw = unwind_newly_linked_phase1(newly_linked, ctx.parent_dir)
+        let uw = unwind_newly_linked_phase1(newly_linked, ctx)
         return RollbackOutcome.Incomplete {
             rollback_dir: ctx.rbk_dir.clone()
             detail: format_incomplete_with_unwind(

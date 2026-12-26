@@ -1,6 +1,6 @@
 # Cross-project linkage contract
 
-This document defines the wire identifier grammars, sibling provenance pins, HTTP correlation carrier mappings, conflict recording rules, run-scope separation, and trust boundaries shared across Blood Time Machine (`blood-suite/v1`, `schema_version: "1.0.0"`), Blood DevTools (`bdev.run-trace-linkage`), and Blood Localhost (`blood-localhost/v1`).
+This document defines the wire identifier grammars, sibling provenance pins, HTTP correlation carrier mappings, conflict recording rules, run-scope separation, strict JSON decoding rules, and trust boundaries shared across Blood Time Machine (`blood-suite/v1`, `schema_version: "1.0.0"`), Blood DevTools (`bdev.run-trace-linkage`), and Blood Localhost (`blood-localhost/v1`).
 
 Blood Time Machine works standalone without sibling services. Every sibling correlation field (`project_id`, `worktree_id`, `preview_id`, `run_id`, `request_id`, `trace_id`) is optional and omitted when unset, so standalone invocations emit an empty `correlation_ids` object.
 
@@ -37,10 +37,17 @@ Blood Time Machine owns the `sc_`, `cp_`, `fk_`, `vr_`, and `cand_` namespaces. 
 
 At the pinned sibling commits above, two upstream sample fixtures still contain non-canonical Time Machine prefixes:
 
-- Blood DevTools `integrated-time-machine.json` (at `049b936979eab33459af3f11a2e12b24efe734e0`) uses `scen_`, `ckpt_` (for example `ckpt_pre_submit_01`), `fork_`, and `verif_`.
-- Blood Localhost `service-snapshot-ready.json` (at `a1df0f934c74647e060dd116dafa54af3bf1663c`) uses `chk_` (for example `chk_demo_01`).
+- Blood DevTools `integrated-time-machine.json` (at `049b936979eab33459af3f11a2e12b24efe734e0`) uses `scen_`, `ckpt_` (upstream value `ckpt_pre_submit_01`), `fork_`, and `verif_`.
+- Blood Localhost `service-snapshot-ready.json` (at `a1df0f934c74647e060dd116dafa54af3bf1663c`) uses `chk_` (upstream value `chk_01j9x7m0a1b2c3d4e5f6`; test suites also include the synthetic example `chk_demo_01`).
 
 If any of those values is supplied as an authoritative Time Machine `scenario_id`, `checkpoint_id`, `fork_id`, or `verification_id` in a JSON envelope or on an `x-bdev-*` carrier header, Blood Time Machine rejects it with `invalid_id`. Sibling fixtures must adopt `sc_`, `cp_`, `fk_`, `vr_`, and `cand_` to validate as authoritative Time Machine records.
+
+### Strict JSON decoding parity (explicit `null` and duplicate keys)
+
+Both Blood (`pkg/contract`) and Python (`scripts/validate_contracts.py`, `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py`, and `scripts/test_cli_e2e.py`) enforce identical JSON wire decoding rules:
+
+- **Explicit `null` rejection.** Omitting an optional field is valid, whereas supplying explicit `null` on any of the 11 `correlation_ids` fields, `verdict`, `sibling_providers`, `missing_evidence`, `errors`, `RunScope` (`run_id`, `process_run_id`), `MutationApproval`, `CarrierConflict`, or `CarrierTrustPolicy` fields fails with `invalid_field`. Only `Envelope.data`, `ErrorDetail.details`, and non-duplicate additive unknown fields accept `null`.
+- **Duplicate-key rejection.** Any JSON object containing duplicate keys at any nesting depth fails with `duplicate_key` regardless of key ordering (invalid-then-valid or valid-then-invalid). Blood inspects the raw `std.json.Value` tree before typed decoding, and Python parses with a duplicate-rejecting `object_pairs_hook` (`loads_strict_json`). Non-duplicate additive unknown fields remain accepted on additive structs (`Envelope`, `CorrelationIds`, `RunScope`, `CarrierConflict`).
 
 ## Canonical HTTP carrier headers and W3C trace context
 
@@ -90,21 +97,30 @@ When two or more carriers report different values for the same logical field (us
 
 Blood Time Machine never silently picks a winner across conflicting carriers. Callers must surface the `CarrierConflict` or reject the ambiguous request.
 
+### Structural versus semantic validation boundary
+
+JSON Schema Draft 2020-12 enforces `CarrierConflict`'s structural shape (`field`, `observed` with `minItems: 2`, valid `CarrierKind`, and non-empty strings) because Draft 2020-12 cannot express cross-element field inequality inside object arrays. Both Blood (`CarrierConflict.validate`) and Python (`scripts/validate_contracts.py` via `validate_semantic_target`) enforce the semantic rule requiring at least two distinct case-sensitive `value` strings across `observed`, rejecting identical-value non-conflicts as `invalid_field`.
+
 ## Correlation-only trust policy
 
 `CarrierTrustPolicy` defines the mandatory fail-closed boundary for forwarding correlation headers:
 
 1. **Correlation only.** `correlation_only` must be `true`. The `x-bdev-*`, `traceparent`, and `tracestate` headers never authenticate a caller, grant authorization, or satisfy a `MutationApproval` precondition.
-2. **Explicit origin allowlist.** `forward_to_non_allowlisted_origins` must be `false`, and `allowlisted_origins` defaults to empty (`[]`). Adapters forward correlation headers only to origins listed verbatim in `allowlisted_origins`, validated as strict canonical lowercase `http(s)://host[:port]` origins without userinfo, wildcards, paths, queries, or fragments. Third-party or unlisted origins have correlation headers stripped (`StripNotAllowlistedOrigin`).
+2. **Explicit origin allowlist.** `forward_to_non_allowlisted_origins` must be `false`, and `allowlisted_origins` defaults to empty (`[]`). Adapters forward correlation headers only to origins listed verbatim in `allowlisted_origins`. Every origin must be a canonical lowercase `http://` or `https://` origin up to 256 ASCII bytes with no userinfo, wildcard, path, query, fragment, or newline, optional port `1..65535` (no leading zero), and either:
+   - a strict RFC 4291 lowercase hex IPv6 literal inside brackets (8 groups of 1 to 4 hex chars without `::`, or at most 7 explicit groups with a single `::`; rejects `[:::]`, `[1:2:3]`, `[1::2::3]`, `[12345::1]`, `[:1]`, `[1:]`), or
+   - a DNS hostname made of dot-separated labels of 1 to 63 lowercase `[a-z0-9-]` chars with no leading or trailing `-` and no empty labels (rejects `-bad.localhost`, `bad-.localhost`, `a..b.localhost`, `.localhost`, `localhost.`).
+   Third-party or unlisted origins have correlation headers stripped (`StripNotAllowlistedOrigin`).
 3. **Credentials excluded by default.** `include_credentials` must be `false`. Sensitive authentication and session headers (`Authorization`, `Proxy-Authorization`, `Cookie`, `Set-Cookie`, `WWW-Authenticate`, `Proxy-Authenticate`, `X-Api-Key`) are rejected (`RejectSensitiveHeader`) even for allowlisted origins.
 4. **No arbitrary header pass-through.** Unrecognized headers fail closed (`RejectNonCorrelationHeader`).
 
 ## Reciprocal fixtures and parity verification
 
-Contract parity between Blood and JSON Schema Draft 2020-12 is verified on every CI run across:
+Contract parity between Blood and JSON Schema Draft 2020-12 is verified on every CI run and in the `verify-blood-time-machine` skill across:
 
 - Schema: `contracts/v1/bdev-contract.schema.json`
 - Reciprocal valid linkage fixture: `contracts/v1/fixtures/valid/reciprocal_cross_project_linkage.json` (combining canonical TM IDs `sc_`/`cp_`/`fk_`/`vr_`/`cand_`, DevTools `1.0.0-rc1` W3C `trace_id` and opaque `run_id`/`request_id`, Localhost `blood-localhost/v1` `project_id`/`worktree_id`/`preview_id`, and pinned provisional provider refs)
-- Boundary fixtures and manifest: `contracts/v1/fixtures/manifest.json`
+- Named fixtures and manifest: `contracts/v1/fixtures/manifest.json`
+- Shared cross-language boundary corpus: `contracts/v1/fixtures/boundary_cases.json` (executed identically by both Blood and Python)
 - Blood tests: `pkg/contract/src/contract_tests.blood`, `pkg/contract/src/linkage_tests.blood`, `pkg/contract/src/fixtures_tests.blood`
-- Independent Python validator: `scripts/validate_contracts.py` (stdlib Draft 2020-12 evaluator cross-checked with `jsonschema`, including explicit trailing-newline rejection defenses in the schema so Python `re` `$` semantics cannot diverge from ECMA-262)
+- Independent Python validator: `scripts/validate_contracts.py` (duplicate-rejecting strict JSON parser, stdlib Draft 2020-12 evaluator cross-checked with `jsonschema`, semantic `CarrierConflict` distinct-value check, and explicit trailing-newline defenses)
+- Verification skill feature map: `.cursor/skills/verify-blood-time-machine/features/contract-linkage-parity.md`

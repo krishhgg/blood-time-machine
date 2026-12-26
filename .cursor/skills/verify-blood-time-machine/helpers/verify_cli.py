@@ -7,9 +7,10 @@ Implements the pstack verification lifecycle for the bdev-tm CLI:
              human edits, and clean up partial <run-dir> on build failure.
   - doctor:  Read-only readiness check verifying ownership, HEAD revision, binary
              SHA-256, version JSON contract conformance, and zero mutations.
-  - drive:   Exercise all mapped CLI feature groups (120 cases, 82 JSON schema
-             checks) in text and --json/--format json modes with per-invocation
-             SHA-256 content fingerprinting and pre-write hygiene gating.
+  - drive:   Exercise all mapped feature groups (140 cases across 4 groups: 120
+             CLI cases + 20 contract linkage parity cases; 90 positive JSON
+             schema checks) with duplicate-key-rejecting parsing, per-invocation
+             SHA-256 content fingerprinting, and pre-write hygiene gating.
   - exec:    Run a single isolated bdev-tm command with HEAD verification,
              optional --expect-exit/--expect-json assertions, timeout capture,
              and strict single-component --case path validation.
@@ -155,6 +156,7 @@ FEATURE_IDS = [
     "cli-version-help-json",
     "cli-malformed-arguments",
     "cli-unsupported-commands",
+    "contract-linkage-parity",
 ]
 
 
@@ -1255,7 +1257,14 @@ def run_isolated_bdev(
 
 def validate_json_envelope(raw_stdout: str, root_schema: dict[str, Any]) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     try:
-        parsed = json.loads(raw_stdout)
+        parsed = validate_contracts.loads_strict_json(raw_stdout)
+    except validate_contracts.DuplicateKeyError as exc:
+        return None, {
+            "checked": True,
+            "valid": False,
+            "jsonschema_cross_checked": False,
+            "errors": [f"duplicate JSON key: {exc}"],
+        }
     except json.JSONDecodeError as exc:
         return None, {
             "checked": True,
@@ -2287,6 +2296,431 @@ def drive_feature_unsupported_commands(
     }
 
 
+def run_isolated_validator(
+    validator_args: list[str],
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    *,
+    input_bytes: bytes | None = None,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    workspace_dir = run_dir / "workspace"
+    env_root = run_dir / "env"
+
+    ws_before = fingerprint_tree(workspace_dir)
+    env_before = fingerprint_tree(env_root)
+    repo_before = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
+
+    timed_out = False
+    validator_script = repo_root / "scripts" / "validate_contracts.py"
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-B", str(validator_script), *validator_args],
+            cwd=str(workspace_dir),
+            env=build_isolated_env(run_dir),
+            input=input_bytes,
+            capture_output=True,
+            text=False,
+            timeout=timeout_sec,
+            check=False,
+        )
+        returncode = proc.returncode
+        stdout_bytes = proc.stdout
+        stderr_bytes = proc.stderr
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        returncode = -1
+        stdout_bytes = _coerce_bytes(exc.stdout)
+        stderr_bytes = _coerce_bytes(exc.stderr)
+
+    ws_after = fingerprint_tree(workspace_dir)
+    env_after = fingerprint_tree(env_root)
+    repo_after = snapshot_repo_guard(sentinel_file, repo_root=repo_root)
+
+    ws_diffs = diff_tree_entries(ws_before, ws_after)
+    env_diffs = diff_tree_entries(env_before, env_after)
+    repo_unchanged = repo_before["digest"] == repo_after["digest"]
+
+    stdout_text = sanitize_text(stdout_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir, repo_root)
+    stderr_text = sanitize_text(stderr_bytes.decode("utf-8", errors="replace"), run_dir, evidence_dir, repo_root)
+
+    return {
+        "returncode": returncode,
+        "timed_out": timed_out,
+        "timeout_sec": timeout_sec,
+        "stdout_bytes": stdout_bytes,
+        "stderr_bytes": stderr_bytes,
+        "stdout": stdout_text,
+        "stderr": stderr_text,
+        "fingerprints": {
+            "workspace_before": ws_before["digest"],
+            "workspace_after": ws_after["digest"],
+            "workspace_entry_count": ws_after["entry_count"],
+            "workspace_unchanged": len(ws_diffs) == 0,
+            "workspace_diffs": ws_diffs,
+            "env_before": env_before["digest"],
+            "env_after": env_after["digest"],
+            "env_entry_count": env_after["entry_count"],
+            "env_unchanged": len(env_diffs) == 0,
+            "env_diffs": env_diffs,
+            "repo_guard_before": repo_before["digest"],
+            "repo_guard_after": repo_after["digest"],
+            "repo_guard_unchanged": repo_unchanged,
+        },
+    }
+
+
+def _record_validator_case(
+    *,
+    case_id: str,
+    feature_id: str,
+    sub_feature: str,
+    run_id: str,
+    binary_sha: str,
+    git_revision: str,
+    validator_args: list[str],
+    display_argv: list[str],
+    input_text: str | None,
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    expect_exit: int,
+    expect_valid_envelope: bool | None,
+    root_schema: dict[str, Any],
+    extra_checks: Any = None,
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    run_res = run_isolated_validator(
+        validator_args,
+        run_dir,
+        evidence_dir,
+        sentinel_file,
+        input_bytes=input_text.encode("utf-8") if input_text is not None else None,
+        timeout_sec=timeout_sec,
+        repo_root=repo_root,
+    )
+    failures: list[str] = []
+
+    if run_res["timed_out"]:
+        failures.append(f"validator subprocess timed out after {timeout_sec}s")
+    if run_res["returncode"] != expect_exit:
+        failures.append(f"expected exit {expect_exit}, got {run_res['returncode']}")
+
+    fp = run_res["fingerprints"]
+    if not fp["workspace_unchanged"]:
+        failures.append(f"workspace mutated: {fp['workspace_diffs']}")
+    if not fp["env_unchanged"]:
+        failures.append(f"isolated env mutated: {fp['env_diffs']}")
+    if not fp["repo_guard_unchanged"]:
+        failures.append("repo working tree, repo-root binary, or external sentinel mutated")
+
+    parsed_json: dict[str, Any] | None = None
+    if expect_valid_envelope is True and input_text is not None:
+        parsed_json, schema_res = validate_json_envelope(input_text, root_schema)
+        if not schema_res["valid"]:
+            failures.append(f"expected valid envelope but validate_json_envelope failed: {schema_res['errors']}")
+    elif expect_valid_envelope is False and input_text is not None:
+        parsed_json, local_res = validate_json_envelope(input_text, root_schema)
+        if local_res["valid"]:
+            failures.append("expected invalid envelope to be rejected by validate_json_envelope")
+        schema_res = {
+            "checked": False,
+            "valid": None,
+            "jsonschema_cross_checked": local_res["jsonschema_cross_checked"],
+            "errors": [],
+        }
+    else:
+        schema_res = {
+            "checked": False,
+            "valid": None,
+            "jsonschema_cross_checked": False,
+            "errors": [],
+        }
+
+    if not run_res["timed_out"] and extra_checks is not None:
+        extra_checks(run_res, parsed_json, failures)
+
+    return {
+        "case_id": case_id,
+        "feature_id": feature_id,
+        "sub_feature": sub_feature,
+        "run_id": run_id,
+        "git_revision": git_revision,
+        "binary_path": LOGICAL_BINARY_PATH,
+        "binary_sha256": binary_sha,
+        "argv": display_argv,
+        "exit_code": run_res["returncode"],
+        "timed_out": run_res["timed_out"],
+        "stdout": run_res["stdout"],
+        "stderr": run_res["stderr"],
+        "stdout_byte_length": len(run_res["stdout_bytes"]),
+        "stderr_byte_length": len(run_res["stderr_bytes"]),
+        "schema_validation": schema_res,
+        "fingerprints": fp,
+        "passed": len(failures) == 0,
+        "failures": failures,
+    }
+
+
+def drive_feature_contract_linkage_parity(
+    run_id: str,
+    binary_path: Path,
+    binary_sha: str,
+    git_revision: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    feature_id = "contract-linkage-parity"
+    fixtures_dir = repo_root / "contracts" / "v1" / "fixtures"
+    cases: list[dict[str, Any]] = []
+
+    # 1. Standalone behavior: real bdev-tm JSON invocations require zero sibling IDs.
+    def check_standalone_empty_ids(_res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+        if parsed is None:
+            return
+        if parsed.get("correlation_ids") != {}:
+            errs.append(f"standalone CLI envelope expected empty correlation_ids, got {parsed.get('correlation_ids')!r}")
+
+    standalone_specs: list[tuple[str, list[str], int]] = [
+        ("standalone-version-json", ["--version", "--json"], 0),
+        ("standalone-help-json", ["help", "--json"], 0),
+        ("standalone-refusal-json", ["save", "--json"], 2),
+        ("standalone-invalid-arg-json", ["--unknown-flag", "--json"], 2),
+    ]
+    for case_id, argv, expect_rc in standalone_specs:
+        cases.append(
+            _record_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="standalone-zero-sibling-ids",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=argv,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=expect_rc,
+                expect_json=True,
+                root_schema=root_schema,
+                extra_checks=check_standalone_empty_ids,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+            )
+        )
+
+    # 2. Reciprocal TM + DevTools 1.0.0-rc1 + Localhost blood-localhost/v1 linkage fixtures.
+    def check_reciprocal(_res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+        if parsed is None:
+            return
+        ids = parsed.get("correlation_ids") or {}
+        if ids.get("scenario_id") != "sc_checkout_bug01" or ids.get("checkpoint_id") != "cp_pre_submit_01":
+            errs.append("reciprocal fixture missing canonical TM scenario_id/checkpoint_id")
+        if ids.get("project_id") != "proj_demo.app-01" or ids.get("preview_id") != "prv_demo_01":
+            errs.append("reciprocal fixture missing Localhost opaque project_id/preview_id")
+        if ids.get("run_id") != "run_replay_002" or ids.get("request_id") != "req_001":
+            errs.append("reciprocal fixture missing DevTools opaque run_id/request_id")
+        if ids.get("trace_id") != "4bf92f3577b34da6a3ce929d0e0e4736":
+            errs.append("reciprocal fixture missing W3C 32-hex trace_id")
+        providers = {p.get("provider_name"): p for p in parsed.get("sibling_providers") or []}
+        if providers.get("blood-devtools", {}).get("provider_version") != "1.0.0-rc1":
+            errs.append("reciprocal fixture missing blood-devtools 1.0.0-rc1 ref")
+        if providers.get("blood-localhost", {}).get("provider_version") != "blood-localhost/v1":
+            errs.append("reciprocal fixture missing blood-localhost/v1 ref")
+
+    def check_opaque_boundaries(_res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+        if parsed is None:
+            return
+        ids = parsed.get("correlation_ids") or {}
+        if len(ids.get("project_id", "")) != 1 or len(ids.get("worktree_id", "")) != 128:
+            errs.append("opaque_id_boundaries fixture missing length 1 / 128 values")
+        if ids.get("preview_id") == ids.get("run_id"):
+            errs.append("opaque_id_boundaries failed case preservation")
+
+    valid_fixture_specs: list[tuple[str, str, str, Any]] = [
+        (
+            "reciprocal-cross-project-linkage",
+            "reciprocal-linkage-fixture",
+            "valid/reciprocal_cross_project_linkage.json",
+            check_reciprocal,
+        ),
+        (
+            "optional-project-id-only",
+            "reciprocal-linkage-fixture",
+            "valid/optional_project_id_only.json",
+            None,
+        ),
+        (
+            "opaque-id-boundaries",
+            "reciprocal-linkage-fixture",
+            "valid/opaque_id_boundaries.json",
+            check_opaque_boundaries,
+        ),
+        (
+            "w3c-trace-provisional-siblings",
+            "w3c-trace-and-tr-retirement",
+            "valid/provisional_sibling_providers.json",
+            None,
+        ),
+    ]
+    for case_id, sub_feature, rel, extra_fn in valid_fixture_specs:
+        raw_text = (fixtures_dir / rel).read_text(encoding="utf-8")
+        cases.append(
+            _record_validator_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature=sub_feature,
+                run_id=run_id,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                validator_args=["--validate-envelope-stdin"],
+                display_argv=["python3", "scripts/validate_contracts.py", "--validate-envelope-stdin", f"<contracts/v1/fixtures/{rel}>"],
+                input_text=raw_text,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=0,
+                expect_valid_envelope=True,
+                root_schema=root_schema,
+                extra_checks=extra_fn,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+            )
+        )
+
+    # 3. Canonical TM prefix authority & 4. Retired tr_ / all-zero trace_id rejections.
+    negative_fixture_specs: list[tuple[str, str, str]] = [
+        ("reject-devtools-ckpt", "canonical-tm-prefix-authority", "invalid/canonical_tm_rejects_devtools_ckpt_prefix.json"),
+        ("reject-localhost-upstream-chk", "canonical-tm-prefix-authority", "invalid/canonical_tm_rejects_localhost_upstream_chk_prefix.json"),
+        ("reject-devtools-scen", "canonical-tm-prefix-authority", "invalid/canonical_tm_rejects_devtools_scen_prefix.json"),
+        ("reject-devtools-fork", "canonical-tm-prefix-authority", "invalid/canonical_tm_rejects_devtools_fork_prefix.json"),
+        ("reject-devtools-verif", "canonical-tm-prefix-authority", "invalid/canonical_tm_rejects_devtools_verif_prefix.json"),
+        ("reject-retired-tr-trace", "w3c-trace-and-tr-retirement", "invalid/trace_id_retired_tr_prefix.json"),
+        ("reject-all-zero-trace", "w3c-trace-and-tr-retirement", "invalid/trace_id_all_zero.json"),
+        ("reject-explicit-null-checkpoint", "duplicate-key-and-explicit-null-parity", "invalid/explicit_null_checkpoint_id.json"),
+        ("reject-explicit-null-verdict", "duplicate-key-and-explicit-null-parity", "invalid/explicit_null_verdict.json"),
+    ]
+    for case_id, sub_feature, rel in negative_fixture_specs:
+        raw_text = (fixtures_dir / rel).read_text(encoding="utf-8")
+        cases.append(
+            _record_validator_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature=sub_feature,
+                run_id=run_id,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                validator_args=["--validate-envelope-stdin"],
+                display_argv=["python3", "scripts/validate_contracts.py", "--validate-envelope-stdin", f"<contracts/v1/fixtures/{rel}>"],
+                input_text=raw_text,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=1,
+                expect_valid_envelope=False,
+                root_schema=root_schema,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+            )
+        )
+
+    # 5. Duplicate-key rejection in BOTH key orders + full shared corpus parity.
+    def check_dup_stderr(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+        if "duplicate" not in res["stderr"].lower():
+            errs.append(f"expected duplicate key diagnostic in stderr, got {res['stderr']!r}")
+
+    dup_invalid_then_valid = (fixtures_dir / "invalid/duplicate_key_correlation_id.json").read_text(encoding="utf-8")
+    dup_valid_then_invalid = (
+        '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+        '"command":"save","status":"ok","ok":true,'
+        '"correlation_ids":{"checkpoint_id":"cp_pre_submit_01","checkpoint_id":"ckpt_pre_submit_01"}}\n'
+    )
+    for case_id, label, raw_dup in (
+        (
+            "reject-duplicate-key-invalid-then-valid",
+            "<contracts/v1/fixtures/invalid/duplicate_key_correlation_id.json>",
+            dup_invalid_then_valid,
+        ),
+        (
+            "reject-duplicate-key-valid-then-invalid",
+            "<inline:duplicate_key_valid_then_invalid>",
+            dup_valid_then_invalid,
+        ),
+    ):
+        cases.append(
+            _record_validator_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="duplicate-key-and-explicit-null-parity",
+                run_id=run_id,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                validator_args=["--validate-envelope-stdin"],
+                display_argv=["python3", "scripts/validate_contracts.py", "--validate-envelope-stdin", label],
+                input_text=raw_dup,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=1,
+                expect_valid_envelope=False,
+                root_schema=root_schema,
+                extra_checks=check_dup_stderr,
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+            )
+        )
+
+    def check_full_suite_stdout(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+        if "OK: validated" not in res["stdout"] or "shared boundary cases" not in res["stdout"]:
+            errs.append(f"unexpected validate_contracts.py stdout: {res['stdout']!r}")
+
+    cases.append(
+        _record_validator_case(
+            case_id="full-contract-fixture-and-shared-corpus-parity",
+            feature_id=feature_id,
+            sub_feature="duplicate-key-and-explicit-null-parity",
+            run_id=run_id,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            validator_args=[],
+            display_argv=["python3", "scripts/validate_contracts.py"],
+            input_text=None,
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_valid_envelope=None,
+            root_schema=root_schema,
+            extra_checks=check_full_suite_stdout,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+        )
+    )
+
+    passed_count = sum(1 for c in cases if c["passed"])
+    return {
+        "feature_id": feature_id,
+        "timestamp": utc_now_iso(),
+        "run_id": run_id,
+        "git_revision": git_revision,
+        "binary_path": LOGICAL_BINARY_PATH,
+        "binary_sha256": binary_sha,
+        "total_cases": len(cases),
+        "passed_cases": passed_count,
+        "failed_cases": len(cases) - passed_count,
+        "passed": passed_count == len(cases),
+        "cases": cases,
+    }
+
+
 def _check_binding(
     report: dict[str, Any] | None,
     rel_name: str,
@@ -2645,6 +3079,7 @@ def mode_drive(
         "cli-version-help-json": drive_feature_version_help_json,
         "cli-malformed-arguments": drive_feature_malformed_arguments,
         "cli-unsupported-commands": drive_feature_unsupported_commands,
+        "contract-linkage-parity": drive_feature_contract_linkage_parity,
     }
 
     selected = FEATURE_IDS if feature_filter == "all" else [feature_filter]

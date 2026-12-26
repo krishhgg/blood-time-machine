@@ -20,6 +20,29 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SCHEMA_PATH = REPO_ROOT / "contracts" / "v1" / "bdev-contract.schema.json"
 FIXTURES_DIR = REPO_ROOT / "contracts" / "v1" / "fixtures"
 MANIFEST_PATH = FIXTURES_DIR / "manifest.json"
+BOUNDARY_CASES_PATH = FIXTURES_DIR / "boundary_cases.json"
+
+
+class DuplicateKeyError(ValueError):
+    """Raised when a JSON object contains duplicate keys at any nesting depth."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(f"duplicate JSON object key {key!r}")
+        self.key = key
+
+
+def _reject_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DuplicateKeyError(key)
+        obj[key] = value
+    return obj
+
+
+def loads_strict_json(raw: str) -> Any:
+    """Parse JSON text while rejecting duplicate object keys at every nesting level."""
+    return json.loads(raw, object_pairs_hook=_reject_duplicate_object_pairs)
 
 
 class SchemaError:
@@ -301,6 +324,8 @@ def classify_error(err: SchemaError) -> str:
         "maxLength",
     }:
         return "trust_policy_violation"
+    if err.keyword == "distinct_values":
+        return "invalid_field"
     if err.keyword == "required":
         return "missing_required_field"
     if err.keyword == "additionalProperties":
@@ -321,21 +346,54 @@ def classify_error(err: SchemaError) -> str:
 
 def load_schema() -> dict[str, Any]:
     with SCHEMA_PATH.open("r", encoding="utf-8") as fh:
-        return json.load(fh)
+        return loads_strict_json(fh.read())
 
 
-def validate_target(instance: Any, target: str, root_schema: dict[str, Any]) -> list[SchemaError]:
-    allowed_targets = {
+ALLOWED_SCHEMA_TARGETS = frozenset(
+    {
         "Envelope",
         "MutationApproval",
         "RunScope",
         "CarrierConflict",
         "CarrierTrustPolicy",
     }
-    if target not in allowed_targets:
+)
+
+
+def validate_structural_target(
+    instance: Any, target: str, root_schema: dict[str, Any]
+) -> list[SchemaError]:
+    if target not in ALLOWED_SCHEMA_TARGETS:
         raise ValueError(f"unsupported schema target: {target!r}")
     subschema = {"$ref": f"#/$defs/{target}"}
     return validate_against_schema(instance, subschema, root_schema)
+
+
+def validate_semantic_target(instance: Any, target: str) -> list[SchemaError]:
+    """Enforce semantic invariants beyond JSON Schema Draft 2020-12 structural rules."""
+    if target == "CarrierConflict" and isinstance(instance, dict):
+        observed = instance.get("observed")
+        if isinstance(observed, list) and len(observed) >= 2:
+            values = [
+                item.get("value")
+                for item in observed
+                if isinstance(item, dict) and isinstance(item.get("value"), str)
+            ]
+            if len(values) == len(observed) and len(set(values)) < 2:
+                return [
+                    SchemaError(
+                        "$.observed",
+                        "distinct_values",
+                        "carrier conflict requires at least two distinct observed values",
+                    )
+                ]
+    return []
+
+
+def validate_target(instance: Any, target: str, root_schema: dict[str, Any]) -> list[SchemaError]:
+    errs = validate_structural_target(instance, target, root_schema)
+    errs.extend(validate_semantic_target(instance, target))
+    return errs
 
 
 def _optional_jsonschema_check(
@@ -355,152 +413,92 @@ def _optional_jsonschema_check(
     return True, validator.is_valid(instance)
 
 
-def _envelope_with_ids(correlation_ids: dict[str, Any], command: str = "fork") -> dict[str, Any]:
-    env: dict[str, Any] = {
-        "contract": "blood-suite/v1",
-        "schema_version": "1.0.0",
-        "product": "time-machine",
-        "command": command,
-        "status": "ok",
-        "ok": True,
-        "correlation_ids": correlation_ids,
-    }
-    if command == "verify":
-        env["verdict"] = "pass"
-    return env
+def _evaluate_raw_json_case(
+    raw_text: str,
+    target: str,
+    root_schema: dict[str, Any],
+    label: str,
+) -> tuple[Any | None, bool, set[str], bool, list[str]]:
+    """Parse raw JSON with duplicate-key rejection, run structural+semantic checks, and cross-check jsonschema."""
+    disagreements: list[str] = []
+    try:
+        data = loads_strict_json(raw_text)
+    except DuplicateKeyError:
+        return None, False, {"duplicate_key"}, False, disagreements
+    except json.JSONDecodeError:
+        return None, False, {"json_decode"}, False, disagreements
+
+    structural_errs = validate_structural_target(data, target, root_schema)
+    semantic_errs = validate_semantic_target(data, target)
+    errs = [*structural_errs, *semantic_errs]
+    structural_valid = len(structural_errs) == 0
+    is_valid = len(errs) == 0
+
+    used_lib, lib_valid = _optional_jsonschema_check(data, target, root_schema)
+    if used_lib and lib_valid != structural_valid:
+        disagreements.append(
+            f"stdlib structural validator ({structural_valid}) disagreed with jsonschema ({lib_valid}) on {label}"
+        )
+
+    reasons = {classify_error(e) for e in errs}
+    return data, is_valid, reasons, used_lib, disagreements
 
 
-def check_id_grammar_boundaries(root_schema: dict[str, Any]) -> tuple[int, int, int]:
-    """Verify every agreed wire ID boundary in both stdlib validator and jsonschema."""
-    opaque_fields = ("project_id", "worktree_id", "preview_id", "run_id", "request_id")
-    valid_opaque_values = [
-        "a",
-        "Z",
-        "0",
-        "a" + "._~-09Az" * 15 + "a123456",  # exact length 128
-        "AbC",
-        "abc",
-        "req_001",
-        "run_replay_002",
-        "prv_demo_01",
-        "proj.demo~01-a_b",
-    ]
-    assert len(valid_opaque_values[3]) == 128
+def check_shared_boundary_corpus(root_schema: dict[str, Any]) -> tuple[int, int, int]:
+    """Validate every entry in contracts/v1/fixtures/boundary_cases.json (shared with Blood)."""
+    if not BOUNDARY_CASES_PATH.is_file():
+        print(f"FAIL: missing shared boundary corpus {BOUNDARY_CASES_PATH}", file=sys.stderr)
+        return 0, 0, 1
 
-    invalid_opaque_values = [
-        "",
-        "a" * 129,
-        ".leading_dot",
-        "_leading_underscore",
-        "~leading_tilde",
-        "-leading_hyphen",
-        "has space",
-        " leading",
-        "trailing ",
-        "猫",
-        "proj_猫",
-        "has\ttab",
-        "has\x00nul",
-        "has\x07bell",
-        "has\x1funit",
-        "has\x7fdel",
-        "trailing_newline\n",
-        "a\n",
-        "localhost:3000",
-    ]
-
-    cases: list[tuple[str, dict[str, Any], bool, str | None]] = []
-
-    # Optional project_id & standalone operation
-    cases.append(("standalone_no_sibling_ids", _envelope_with_ids({}), True, None))
-    cases.append(
-        ("optional_project_id_only", _envelope_with_ids({"project_id": "proj_standalone-01"}), True, None)
-    )
-
-    # Opaque ID boundaries across all 5 sibling-owned fields
-    for field in opaque_fields:
-        for idx, val in enumerate(valid_opaque_values):
-            cases.append((f"{field}_valid_{idx}", _envelope_with_ids({field: val}), True, None))
-        for idx, val in enumerate(invalid_opaque_values):
-            cases.append((f"{field}_invalid_{idx}", _envelope_with_ids({field: val}), False, "invalid_id"))
-
-    # Case preservation check: AbC and abc are both valid and distinct
-    env_upper = _envelope_with_ids({"project_id": "AbC"})
-    env_lower = _envelope_with_ids({"project_id": "abc"})
-    if env_upper["correlation_ids"]["project_id"] == env_lower["correlation_ids"]["project_id"]:
-        raise AssertionError("opaque ID case preservation check failed")
-
-    # W3C trace_id boundaries
-    for idx, val in enumerate(
-        [
-            "4bf92f3577b34da6a3ce929d0e0e4736",
-            "00000000000000000000000000000001",
-            "ffffffffffffffffffffffffffffffff",
-        ]
-    ):
-        cases.append((f"trace_id_valid_{idx}", _envelope_with_ids({"trace_id": val}), True, None))
-
-    for idx, val in enumerate(
-        [
-            "00000000000000000000000000000000",
-            "4BF92F3577B34DA6A3CE929D0E0E4736",
-            "4bf92f3577b34da6a3ce929d0e0e473F",
-            "tr_span_0000001",
-            "4bf92f3577b34da6a3ce929d0e0e473",  # 31 chars
-            "4bf92f3577b34da6a3ce929d0e0e47360",  # 33 chars
-            "4bf92f3577b34da6a3ce929d0e0e473g",  # non-hex
-            "4bf92f3577b34da6a3ce929d0e0e4736\n",  # trailing newline
-            "4bf92f3577b34da6a3ce929d0e0e473\n",  # 31 hex + newline
-            " 4bf92f3577b34da6a3ce929d0e0e4736",
-            "",
-        ]
-    ):
-        cases.append((f"trace_id_invalid_{idx}", _envelope_with_ids({"trace_id": val}), False, "invalid_id"))
-
-    # Strict Time Machine canonical authority (no sibling prefix rewriting)
-    tm_rejects = [
-        ("checkpoint_devtools_ckpt", {"checkpoint_id": "ckpt_pre_submit_01"}, "save"),
-        ("checkpoint_localhost_chk", {"checkpoint_id": "chk_demo_01"}, "save"),
-        ("scenario_devtools_scen", {"scenario_id": "scen_checkout_01"}, "save"),
-        ("fork_devtools_fork", {"fork_id": "fork_candidate_01"}, "fork"),
-        ("verification_devtools_verif", {"verification_id": "verif_replay_01"}, "verify"),
-        ("cross_field_cp_in_vr", {"verification_id": "cp_baseline_0001"}, "verify"),
-        ("canonical_trailing_newline", {"checkpoint_id": "cp_baseline_0001\n"}, "save"),
-    ]
-    for label, ids, cmd in tm_rejects:
-        cases.append((label, _envelope_with_ids(ids, command=cmd), False, "invalid_id"))
+    corpus = loads_strict_json(BOUNDARY_CASES_PATH.read_text(encoding="utf-8"))
+    cases = corpus.get("cases", [])
+    if not cases:
+        print("FAIL: boundary_cases.json lists zero cases", file=sys.stderr)
+        return 0, 0, 1
 
     checked = 0
     jsonschema_checked = 0
     failures = 0
+    seen_ids: set[str] = set()
 
-    for label, payload, expect_valid, expected_err in cases:
-        errs = validate_target(payload, "Envelope", root_schema)
-        is_valid = len(errs) == 0
-        used_lib, lib_valid = _optional_jsonschema_check(payload, "Envelope", root_schema)
+    for entry in cases:
+        case_id = entry["id"]
+        if case_id in seen_ids:
+            print(f"FAIL: duplicate boundary case id {case_id!r}", file=sys.stderr)
+            failures += 1
+        seen_ids.add(case_id)
+
+        target = entry["target"]
+        expect_valid = entry["expect_valid"]
+        expected_error = entry.get("expected_error")
+        raw_json = entry["raw_json"]
+
+        _, is_valid, reasons, used_lib, disagreements = _evaluate_raw_json_case(
+            raw_json, target, root_schema, f"boundary:{case_id}"
+        )
         if used_lib:
             jsonschema_checked += 1
-            if lib_valid != is_valid:
+        for msg in disagreements:
+            print(f"FAIL: {msg}", file=sys.stderr)
+            failures += 1
+
+        if expect_valid:
+            if not is_valid:
                 print(
-                    f"FAIL: boundary {label}: stdlib ({is_valid}) disagreed with jsonschema ({lib_valid})",
+                    f"FAIL: boundary {case_id} expected valid but failed with {sorted(reasons)}",
                     file=sys.stderr,
                 )
                 failures += 1
-        if expect_valid and not is_valid:
-            print(f"FAIL: boundary {label} unexpectedly failed: {errs}", file=sys.stderr)
-            failures += 1
-        elif not expect_valid:
+        else:
             if is_valid:
-                print(f"FAIL: boundary {label} unexpectedly passed", file=sys.stderr)
+                print(f"FAIL: boundary {case_id} unexpectedly passed validation", file=sys.stderr)
                 failures += 1
-            else:
-                reasons = {classify_error(e) for e in errs}
-                if expected_err and expected_err not in reasons:
-                    print(
-                        f"FAIL: boundary {label} failed with {sorted(reasons)}, expected {expected_err!r}",
-                        file=sys.stderr,
-                    )
-                    failures += 1
+            elif expected_error and expected_error not in reasons:
+                print(
+                    f"FAIL: boundary {case_id} failed with {sorted(reasons)}, expected {expected_error!r}",
+                    file=sys.stderr,
+                )
+                failures += 1
         checked += 1
 
     return checked, jsonschema_checked, failures
@@ -508,8 +506,7 @@ def check_id_grammar_boundaries(root_schema: dict[str, Any]) -> tuple[int, int, 
 
 def check_all_fixtures() -> int:
     root_schema = load_schema()
-    with MANIFEST_PATH.open("r", encoding="utf-8") as fh:
-        manifest = json.load(fh)
+    manifest = loads_strict_json(MANIFEST_PATH.read_text(encoding="utf-8"))
 
     fixtures = manifest.get("fixtures", [])
     if not fixtures:
@@ -543,25 +540,22 @@ def check_all_fixtures() -> int:
         expected_error = entry.get("expected_error")
         fixture_path = FIXTURES_DIR / rel
 
-        with fixture_path.open("r", encoding="utf-8") as fh:
-            data = json.load(fh)
-
-        errs = validate_target(data, target, root_schema)
-        is_valid = len(errs) == 0
-
-        used_lib, lib_valid = _optional_jsonschema_check(data, target, root_schema)
+        raw_text = fixture_path.read_text(encoding="utf-8")
+        data, is_valid, reasons, used_lib, disagreements = _evaluate_raw_json_case(
+            raw_text, target, root_schema, rel
+        )
         if used_lib:
             jsonschema_checked += 1
-            if lib_valid != is_valid:
-                print(
-                    f"FAIL: stdlib validator ({is_valid}) disagreed with jsonschema ({lib_valid}) on {rel}",
-                    file=sys.stderr,
-                )
-                failures += 1
+        for msg in disagreements:
+            print(f"FAIL: {msg}", file=sys.stderr)
+            failures += 1
 
         if expect_valid:
-            if not is_valid:
-                print(f"FAIL: valid fixture {rel} failed schema validation: {errs}", file=sys.stderr)
+            if not is_valid or data is None:
+                print(
+                    f"FAIL: valid fixture {rel} failed schema validation: {sorted(reasons)}",
+                    file=sys.stderr,
+                )
                 failures += 1
             else:
                 if target == "Envelope":
@@ -619,17 +613,16 @@ def check_all_fixtures() -> int:
                 print(f"FAIL: invalid fixture {rel} unexpectedly passed schema validation", file=sys.stderr)
                 failures += 1
             else:
-                reasons = {classify_error(e) for e in errs}
                 if expected_error and expected_error not in reasons:
                     print(
-                        f"FAIL: invalid fixture {rel} failed with {sorted(reasons)}, expected {expected_error!r} (details: {errs})",
+                        f"FAIL: invalid fixture {rel} failed with {sorted(reasons)}, expected {expected_error!r}",
                         file=sys.stderr,
                     )
                     failures += 1
                 else:
                     invalid_checked += 1
 
-    boundary_checked, boundary_js_checked, boundary_failures = check_id_grammar_boundaries(root_schema)
+    boundary_checked, boundary_js_checked, boundary_failures = check_shared_boundary_corpus(root_schema)
     failures += boundary_failures
 
     if failures:
@@ -637,12 +630,12 @@ def check_all_fixtures() -> int:
         return 1
 
     extra = (
-        f" (cross-checked {jsonschema_checked} fixtures + {boundary_js_checked} boundary cases with jsonschema)"
+        f" (cross-checked {jsonschema_checked} fixtures + {boundary_js_checked} shared boundary cases with jsonschema)"
         if jsonschema_checked
         else ""
     )
     print(
-        f"OK: validated {valid_checked} positive and {invalid_checked} negative contract fixtures plus {boundary_checked} ID grammar boundary cases against {SCHEMA_PATH.name}{extra}"
+        f"OK: validated {valid_checked} positive and {invalid_checked} negative contract fixtures plus {boundary_checked} shared boundary cases against {SCHEMA_PATH.name}{extra}"
     )
     return 0
 
@@ -650,7 +643,10 @@ def check_all_fixtures() -> int:
 def validate_envelope_text(raw: str) -> int:
     root_schema = load_schema()
     try:
-        data = json.loads(raw)
+        data = loads_strict_json(raw)
+    except DuplicateKeyError as exc:
+        print(f"FAIL: duplicate JSON key in envelope: {exc}", file=sys.stderr)
+        return 1
     except json.JSONDecodeError as exc:
         print(f"FAIL: invalid JSON envelope: {exc}", file=sys.stderr)
         return 1

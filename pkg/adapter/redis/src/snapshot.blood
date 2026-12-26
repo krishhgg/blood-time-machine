@@ -1,0 +1,1098 @@
+namespace btm.adapter.redis
+
+/// Current wire schema version for logical typed Redis snapshot artifacts.
+pub const REDIS_SNAPSHOT_FORMAT_VERSION: u32 = 1
+
+/// Internal ownership marker key suffix written inside each disposable destination namespace
+/// (`<dest_ns>:__btm_owner__`) storing canonical `btm.core.OwnershipMarker` JSON.
+pub const OWNERSHIP_MARKER_KEY_SUFFIX: str = "__btm_owner__"
+
+/// Internal ownership-lost marker key suffix (`<dest_ns>:__btm_ownership_lost__`).
+pub const OWNERSHIP_LOST_KEY_SUFFIX: str = "__btm_ownership_lost__"
+
+/// Global metadata prefix for quiescence barrier recovery records stored outside application namespaces.
+pub const QUIESCE_META_PREFIX: str = "__btm_quiesce__:"
+
+/// Classification of a live Redis `TYPE <key>` response against supported and disallowed types.
+@derive(Copy, Eq, Show)
+pub enum TypeClassification {
+    Supported { kind: btm.core.RedisValueKind }
+    Missing
+    Unsupported
+}
+
+/// Classifies a raw Redis `TYPE` string against the six supported logical types and any
+/// configured `unsupported_types` policy. Unknown module types always classify as `Unsupported`.
+pub fn classify_redis_type(
+    type_name: str,
+    unsupported_types: [str],
+) -> TypeClassification {
+    if type_name == "none" {
+        return .Missing
+    }
+    for disallowed in unsupported_types {
+        if disallowed == type_name {
+            return .Unsupported
+        }
+    }
+    if type_name == "string" {
+        return .Supported { kind: .String }
+    }
+    if type_name == "hash" {
+        return .Supported { kind: .Hash }
+    }
+    if type_name == "list" {
+        return .Supported { kind: .List }
+    }
+    if type_name == "set" {
+        return .Supported { kind: .Set }
+    }
+    if type_name == "zset" {
+        return .Supported { kind: .ZSet }
+    }
+    if type_name == "stream" {
+        return .Supported { kind: .Stream }
+    }
+    .Unsupported
+}
+
+/// Byte-exact unsigned lexicographical comparison over arbitrary raw byte slices.
+pub fn cmp_bytes_lex(a: [u8], b: [u8]) -> std.Ordering {
+    let min_len = std.num.min<u64>(a.len(), b.len())
+    for i in 0..min_len {
+        if a[i] < b[i] {
+            return .Less
+        }
+        if a[i] > b[i] {
+            return .Greater
+        }
+    }
+    if a.len() < b.len() {
+        return .Less
+    }
+    if a.len() > b.len() {
+        return .Greater
+    }
+    .Equal
+}
+
+/// Returns true iff `a` and `b` have identical length and byte contents.
+pub fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    cmp_bytes_lex(a, b) is .Equal
+}
+
+/// Returns true iff `full` begins with exact byte sequence `prefix`.
+pub fn bytes_starts_with(full: [u8], prefix: [u8]) -> bool {
+    if full.len() < prefix.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if full[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Copies a byte slice into a fresh `Vec<u8>`.
+pub fn slice_to_vec(bs: [u8]) -> Vec<u8> {
+    let n = bs.len()
+    if n == 0 {
+        return []
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    out.push_bytes(bs)
+    out.into_vec()
+}
+
+/// Normalizes a namespace target identity into its canonical key prefix bytes,
+/// ensuring a trailing `:` separator so `ns:1:` never matches `ns:10:`.
+pub fn namespace_key_prefix(ns: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(ns.len() + 1)
+    out.push_str(ns)
+    if !ns.ends_with(":") {
+        out.push_byte(':')
+    }
+    out.into_vec()
+}
+
+/// Returns true when either namespace prefix is a byte prefix of the other, preventing
+/// nested source/destination overlap during restore or cleanup.
+pub fn prefixes_overlap(a: [u8], b: [u8]) -> bool {
+    bytes_starts_with(a, b) || bytes_starts_with(b, a)
+}
+
+/// Concatenates a namespace prefix with a logical key's raw bytes.
+pub fn prefixed_key(prefix: [u8], logical_key: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + logical_key.len())
+    out.push_bytes(prefix)
+    out.push_bytes(logical_key)
+    out.into_vec()
+}
+
+/// Concatenates a namespace prefix with an ASCII suffix (such as `__btm_owner__`).
+pub fn prefixed_str_key(prefix: [u8], suffix: str) -> Vec<u8> {
+    let sbs: [u8] = suffix
+    prefixed_key(prefix, sbs)
+}
+
+/// Strips `prefix` from `full_key`, returning `.None` if `full_key` does not start with `prefix`.
+pub fn strip_prefix_bytes(full_key: [u8], prefix: [u8]) -> Option<Vec<u8>> {
+    if !bytes_starts_with(full_key, prefix) {
+        return .None
+    }
+    .Some(slice_to_vec(full_key[prefix.len()..full_key.len()]))
+}
+
+/// Escapes Redis `SCAN MATCH` glob metacharacters (`\`, `*`, `?`, `[`, `]`) in `prefix`
+/// and appends `*` to scan strictly within that prefix.
+pub fn scan_match_pattern(prefix: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + 4)
+    for i in 0..prefix.len() {
+        let b = prefix[i]
+        if b == '\\' || b == '*' || b == '?' || b == '[' || b == ']' {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+    }
+    out.push_byte('*')
+    out.into_vec()
+}
+
+/// Returns true iff `logical_key` names a reserved internal Time Machine metadata key.
+pub fn is_reserved_internal_logical_key(logical_key: [u8]) -> bool {
+    let owner_bs: [u8] = OWNERSHIP_MARKER_KEY_SUFFIX
+    let lost_bs: [u8] = OWNERSHIP_LOST_KEY_SUFFIX
+    bytes_eq(logical_key, owner_bs) || bytes_eq(logical_key, lost_bs)
+}
+
+/// Encodes arbitrary raw bytes as standard padded Base64 for binary-safe JSON serialization.
+pub fn encode_b64(bytes: [u8]) -> str {
+    std.enc.base64_str(bytes, .Standard)
+}
+
+/// Decodes a standard Base64 string back into exact raw bytes, failing with `CorruptArtifact`
+/// on any malformed input.
+pub fn decode_b64(raw: str) -> Vec<u8> fails { btm.core.AdapterError } {
+    if raw.is_empty() {
+        return []
+    }
+    let decoded = try {
+        std.enc.base64_decode_vec(raw, .Standard)?
+    } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "invalid Base64 byte encoding in Redis snapshot payload"
+        }
+    }
+    if std.enc.base64_str(decoded.view_of(), .Standard) != raw {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "non-canonical Base64 byte encoding in Redis snapshot payload"
+        }
+    }
+    decoded
+}
+
+/// Parses a Redis stream ID (`<ms>-<seq>`) into its numeric `(ms, seq)` tuple.
+pub fn parse_stream_id(id: str) -> (u64, u64) fails { btm.core.AdapterError } {
+    let bs: [u8] = id
+    let n = bs.len()
+    let dash = std.bytes.find_byte(bs, 0, n, '-')
+    if dash == 0 || dash + 1 >= n {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "malformed Redis stream ID '$id'"
+        }
+    }
+    let ms_str = id[0..dash]
+    let seq_str = id[(dash + 1)..n]
+    let ms = try { std.num.parse_u64(ms_str)? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "malformed stream ID timestamp in '$id'"
+        }
+    }
+    let seq = try { std.num.parse_u64(seq_str)? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "malformed stream ID sequence in '$id'"
+        }
+    }
+    (ms, seq)
+}
+
+/// Compares two Redis stream IDs numerically by `(ms, seq)`, falling back to lexical order.
+pub fn cmp_stream_id(a: str, b: str) -> std.Ordering {
+    let pa = try parse_stream_id(a)
+    let pb = try parse_stream_id(b)
+    match (pa, pb) {
+        (.Ok((ams, aseq)), .Ok((bms, bseq))) => {
+            if ams < bms { return .Less }
+            if ams > bms { return .Greater }
+            if aseq < bseq { return .Less }
+            if aseq > bseq { return .Greater }
+            .Equal
+        }
+        _ => a.cmp(b)
+    }
+}
+
+/// Formats an IEEE-754 `f64` ZSet score cleanly for Redis (`inf`, `-inf`, or canonical decimal).
+pub fn format_zset_score(x: f64) -> str fails { btm.core.AdapterError } {
+    let bits = x.to_bits()
+    let exp = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000f_ffff_ffff_ffff
+    if exp == 0x7ff {
+        if mant != 0 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "NaN is not a valid Redis ZSet score"
+            }
+        }
+        return if (bits >> 63) != 0 { "-inf" } else { "inf" }
+    }
+    // Normalize -0.0 to "0" so canonical digests stay deterministic.
+    if bits == 0x8000_0000_0000_0000u64 {
+        return "0"
+    }
+    std.text.show(x)
+}
+
+/// Parses a Redis ZSet score string (`inf`, `+inf`, `-inf`, or finite decimal float), rejecting NaN.
+pub fn parse_zset_score(raw: str) -> f64 fails { btm.core.AdapterError } {
+    if raw.is_empty() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "empty Redis ZSet score"
+        }
+    }
+    if raw == "inf" || raw == "+inf" || raw == "INF" || raw == "+INF" {
+        return std.f64.from_bits(0x7ff0_0000_0000_0000u64)
+    }
+    if raw == "-inf" || raw == "-INF" {
+        return std.f64.from_bits(0xfff0_0000_0000_0000u64)
+    }
+    let val = try { std.num.parse_f64(raw)? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "invalid Redis ZSet score '$raw'"
+        }
+    }
+    let bits = val.to_bits()
+    let exp = (bits >> 52) & 0x7ff
+    let mant = bits & 0x000f_ffff_ffff_ffff
+    if exp == 0x7ff && mant != 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "NaN ZSet score is invalid"
+        }
+    }
+    val
+}
+
+priv fn cmp_f64_non_nan(a: f64, b: f64) -> std.Ordering {
+    if a < b { return .Less }
+    if a > b { return .Greater }
+    .Equal
+}
+
+// ============================================================================
+// Binary-Safe Domain Snapshot Model (All 6 Redis Data Structures)
+// ============================================================================
+
+/// Exact binary field/value pair used by Redis hashes and stream entries.
+@derive(Eq, Show)
+pub struct BinaryFieldValue {
+    pub field: Vec<u8>
+    pub value: Vec<u8>
+}
+
+/// Exact binary sorted-set member paired with its canonical Redis score string.
+@derive(Eq, Show)
+pub struct ZSetMemberScore {
+    pub member: Vec<u8>
+    pub score_str: str
+}
+
+/// Single Redis stream entry preserving exact entry ID and ordered binary field/value pairs.
+@derive(Eq, Show)
+pub struct StreamEntryData {
+    pub id: str
+    pub fields: Vec<BinaryFieldValue>
+}
+
+/// Single Pending Entry List (PEL) record captured via `XPENDING <key> <group> - + <count>`.
+@derive(Eq, Show)
+pub struct StreamPendingEntryData {
+    pub entry_id: str
+    pub consumer: Vec<u8>
+    pub idle_ms: u64
+    pub delivery_count: u64
+}
+
+/// Consumer group metadata and pending entries captured via `XINFO GROUPS`, `XINFO CONSUMERS`,
+/// and `XPENDING`.
+@derive(Eq, Show)
+pub struct StreamGroupData {
+    pub name: Vec<u8>
+    pub last_delivered_id: str
+    pub entries_read: Option<u64> = .None
+    pub consumers: Vec<Vec<u8>> = []
+    pub pending: Vec<StreamPendingEntryData> = []
+}
+
+/// Complete logical state of a Redis stream (entries, generator metadata, groups, consumers, PEL).
+@derive(Eq, Show)
+pub struct StreamData {
+    pub last_generated_id: str
+    pub entries_added: Option<u64> = .None
+    pub max_deleted_entry_id: Option<str> = .None
+    pub entries: Vec<StreamEntryData> = []
+    pub groups: Vec<StreamGroupData> = []
+}
+
+/// Complete binary-safe value representation covering all six Redis data structures.
+@derive(Eq, Show)
+pub enum TypedValue {
+    String { value: Vec<u8> }
+    Hash { entries: Vec<BinaryFieldValue> }
+    List { items: Vec<Vec<u8>> }
+    Set { members: Vec<Vec<u8>> }
+    ZSet { entries: Vec<ZSetMemberScore> }
+    Stream { stream: StreamData }
+}
+
+pub fn TypedValue.kind(v: TypedValue) -> btm.core.RedisValueKind {
+    match v {
+        .String { .. } => .String
+        .Hash { .. } => .Hash
+        .List { .. } => .List
+        .Set { .. } => .Set
+        .ZSet { .. } => .ZSet
+        .Stream { .. } => .Stream
+    }
+}
+
+/// Returns a canonically sorted copy of `v` so identical Redis logical state produces identical
+/// SHA-256 payload digests regardless of hash/set iteration order.
+pub fn TypedValue.canonicalize(v: TypedValue) -> TypedValue fails { btm.core.AdapterError } {
+    match v {
+        .String { value } => .String { value: value.clone() }
+        .Hash { entries } => {
+            let sorted = entries.clone()
+            sorted.sort_by { a, b => cmp_bytes_lex(a.field.view_of(), b.field.view_of()) }
+            .Hash { entries: sorted }
+        }
+        .List { items } => .List { items: items.clone() }
+        .Set { members } => {
+            let sorted = members.clone()
+            sorted.sort_by { a, b => cmp_bytes_lex(a.view_of(), b.view_of()) }
+            .Set { members: sorted }
+        }
+        .ZSet { entries } => {
+            let normalized: Vec<ZSetMemberScore> = Vec.with_capacity(entries.len())
+            for e in entries {
+                let sc = parse_zset_score(e.score_str)?
+                let canonical_sc = format_zset_score(sc)?
+                normalized.push(ZSetMemberScore {
+                    member: e.member.clone()
+                    score_str: canonical_sc
+                })
+            }
+            normalized.sort_by { a, b =>
+                let sa = parse_zset_score(a.score_str) ?? 0.0
+                let sb = parse_zset_score(b.score_str) ?? 0.0
+                let ord = cmp_f64_non_nan(sa, sb)
+                if ord is .Equal {
+                    cmp_bytes_lex(a.member.view_of(), b.member.view_of())
+                } else {
+                    ord
+                }
+            }
+            .ZSet { entries: normalized }
+        }
+        .Stream { stream } => {
+            let entries = stream.entries.clone()
+            entries.sort_by { a, b => cmp_stream_id(a.id, b.id) }
+            let groups: Vec<StreamGroupData> = Vec.with_capacity(stream.groups.len())
+            for g in stream.groups {
+                let consumers = g.consumers.clone()
+                consumers.sort_by { a, b => cmp_bytes_lex(a.view_of(), b.view_of()) }
+                let pending = g.pending.clone()
+                pending.sort_by { a, b => cmp_stream_id(a.entry_id, b.entry_id) }
+                groups.push(StreamGroupData {
+                    name: g.name.clone()
+                    last_delivered_id: g.last_delivered_id.clone()
+                    entries_read: g.entries_read
+                    consumers
+                    pending
+                })
+            }
+            groups.sort_by { a, b => cmp_bytes_lex(a.name.view_of(), b.name.view_of()) }
+            .Stream {
+                stream: StreamData {
+                    last_generated_id: stream.last_generated_id.clone()
+                    entries_added: stream.entries_added
+                    max_deleted_entry_id: stream.max_deleted_entry_id.clone()
+                    entries
+                    groups
+                }
+            }
+        }
+    }
+}
+
+priv fn push_len_bytes(mut buf: std.bytes.Bytes, bs: [u8]) {
+    buf.push_u64_be(bs.len())
+    buf.push_bytes(bs)
+}
+
+priv fn push_len_str(mut buf: std.bytes.Bytes, s: str) {
+    let bs: [u8] = s
+    push_len_bytes(mut buf, bs)
+}
+
+priv fn push_opt_u64(mut buf: std.bytes.Bytes, v: Option<u64>) {
+    if v is .Some(n) {
+        buf.push_byte(1u8)
+        buf.push_u64_be(n)
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+priv fn push_opt_str(mut buf: std.bytes.Bytes, v: Option<str>) {
+    if v is .Some(s) {
+        buf.push_byte(1u8)
+        push_len_str(mut buf, s)
+    } else {
+        buf.push_byte(0u8)
+    }
+}
+
+/// Computes the deterministic SHA-256 digest of a canonical `TypedValue` using
+/// unambiguous length-prefixed binary framing.
+pub fn compute_typed_value_digest(v: TypedValue) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    push_len_str(mut buf, "btm.redis.value.v1")
+    match v {
+        .String { value } => {
+            buf.push_byte(1u8)
+            push_len_bytes(mut buf, value.view_of())
+        }
+        .Hash { entries } => {
+            buf.push_byte(2u8)
+            buf.push_u64_be(entries.len())
+            for e in entries {
+                push_len_bytes(mut buf, e.field.view_of())
+                push_len_bytes(mut buf, e.value.view_of())
+            }
+        }
+        .List { items } => {
+            buf.push_byte(3u8)
+            buf.push_u64_be(items.len())
+            for item in items {
+                push_len_bytes(mut buf, item.view_of())
+            }
+        }
+        .Set { members } => {
+            buf.push_byte(4u8)
+            buf.push_u64_be(members.len())
+            for m in members {
+                push_len_bytes(mut buf, m.view_of())
+            }
+        }
+        .ZSet { entries } => {
+            buf.push_byte(5u8)
+            buf.push_u64_be(entries.len())
+            for e in entries {
+                push_len_str(mut buf, e.score_str)
+                push_len_bytes(mut buf, e.member.view_of())
+            }
+        }
+        .Stream { stream } => {
+            buf.push_byte(6u8)
+            push_len_str(mut buf, stream.last_generated_id)
+            push_opt_u64(mut buf, stream.entries_added)
+            push_opt_str(mut buf, stream.max_deleted_entry_id)
+            buf.push_u64_be(stream.entries.len())
+            for e in stream.entries {
+                push_len_str(mut buf, e.id)
+                buf.push_u64_be(e.fields.len())
+                for fv in e.fields {
+                    push_len_bytes(mut buf, fv.field.view_of())
+                    push_len_bytes(mut buf, fv.value.view_of())
+                }
+            }
+            buf.push_u64_be(stream.groups.len())
+            for g in stream.groups {
+                push_len_bytes(mut buf, g.name.view_of())
+                push_len_str(mut buf, g.last_delivered_id)
+                push_opt_u64(mut buf, g.entries_read)
+                buf.push_u64_be(g.consumers.len())
+                for c in g.consumers {
+                    push_len_bytes(mut buf, c.view_of())
+                }
+                buf.push_u64_be(g.pending.len())
+                for p in g.pending {
+                    push_len_str(mut buf, p.entry_id)
+                    push_len_bytes(mut buf, p.consumer.view_of())
+                    buf.push_u64_be(p.idle_ms)
+                    buf.push_u64_be(p.delivery_count)
+                }
+            }
+        }
+    }
+    btm.core.sha256_hex_digest(buf.view_of())
+}
+
+/// Complete captured record for a single Redis key (logical unprefixed raw key bytes +
+/// canonical full typed payload + expiry policy + capture timestamp + payload SHA-256).
+@derive(Eq, Show)
+pub struct TypedKeyRecord {
+    pub key_bytes: Vec<u8>
+    pub value: TypedValue
+    pub payload_digest: str
+    pub expiry: btm.core.RedisExpiryPolicy
+    pub captured_at_ms: u64
+}
+
+pub fn TypedKeyRecord.build(
+    key_bytes: Vec<u8>,
+    value: TypedValue,
+    expiry: btm.core.RedisExpiryPolicy,
+    captured_at_ms: u64,
+) -> TypedKeyRecord fails { btm.core.AdapterError } {
+    if key_bytes.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_record.key_bytes"
+            reason: "logical Redis key bytes must be non-empty"
+        }
+    }
+    if is_reserved_internal_logical_key(key_bytes.view_of()) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_record.key_bytes"
+            reason: "reserved internal BTM metadata key cannot be stored in user snapshot"
+        }
+    }
+    expiry.validate()?
+    if captured_at_ms == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_record.captured_at_ms"
+            reason: "captured_at_ms must be > 0"
+        }
+    }
+    let canonical_val = value.canonicalize()?
+    validate_typed_value(canonical_val)?
+    let digest = compute_typed_value_digest(canonical_val)
+    TypedKeyRecord {
+        key_bytes: key_bytes.clone()
+        value: canonical_val
+        payload_digest: digest
+        expiry
+        captured_at_ms
+    }
+}
+
+/// Validates structural invariants of a decoded `TypedValue`.
+pub fn validate_typed_value(v: TypedValue) fails { btm.core.AdapterError } {
+    match v {
+        .String { .. } | .List { .. } | .Set { .. } => ()
+        .Hash { entries } => {
+            let seen: Set<str> = Set.new()
+            for e in entries {
+                let tag = btm.core.sha256_hex_digest(e.field.view_of())
+                if !seen.insert(tag) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "duplicate hash field in Redis snapshot record"
+                    }
+                }
+            }
+        }
+        .ZSet { entries } => {
+            let seen: Set<str> = Set.new()
+            for e in entries {
+                let _ = parse_zset_score(e.score_str)?
+                let tag = btm.core.sha256_hex_digest(e.member.view_of())
+                if !seen.insert(tag) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "duplicate zset member in Redis snapshot record"
+                    }
+                }
+            }
+        }
+        .Stream { stream } => {
+            if !stream.last_generated_id.is_empty() {
+                let _ = parse_stream_id(stream.last_generated_id)?
+            }
+            if stream.max_deleted_entry_id is .Some(mid) {
+                let _ = parse_stream_id(mid)?
+            }
+            let seen_entry_ids: Set<str> = Set.new()
+            for e in stream.entries {
+                let _ = parse_stream_id(e.id)?
+                if e.fields.is_empty() {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "stream entry '${e.id}' must contain at least one field-value pair"
+                    }
+                }
+                if !seen_entry_ids.insert(e.id.clone()) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "duplicate stream entry ID '${e.id}' in snapshot"
+                    }
+                }
+            }
+            let seen_groups: Set<str> = Set.new()
+            for g in stream.groups {
+                if g.name.is_empty() {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "stream consumer group name cannot be empty"
+                    }
+                }
+                let gtag = btm.core.sha256_hex_digest(g.name.view_of())
+                if !seen_groups.insert(gtag) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "redis_snapshot"
+                        reason: "duplicate stream consumer group in snapshot"
+                    }
+                }
+                let _ = parse_stream_id(g.last_delivered_id)?
+                let seen_pending: Set<str> = Set.new()
+                for p in g.pending {
+                    let _ = parse_stream_id(p.entry_id)?
+                    if p.consumer.is_empty() {
+                        fail btm.core.AdapterError.CorruptArtifact {
+                            artifact_id: "redis_snapshot"
+                            reason: "stream pending entry '${p.entry_id}' must name a non-empty consumer"
+                        }
+                    }
+                    if p.delivery_count == 0 {
+                        fail btm.core.AdapterError.CorruptArtifact {
+                            artifact_id: "redis_snapshot"
+                            reason: "stream pending entry '${p.entry_id}' must have delivery_count >= 1"
+                        }
+                    }
+                    if !seen_pending.insert(p.entry_id.clone()) {
+                        fail btm.core.AdapterError.CorruptArtifact {
+                            artifact_id: "redis_snapshot"
+                            reason: "duplicate pending entry ID '${p.entry_id}' in consumer group"
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Complete self-contained logical Redis snapshot stored in the published artifact bytes.
+/// Carries both the canonical `btm.core.RedisSnapshotEnvelope` metadata AND the full binary
+/// values for every key so verified artifact bytes are the sole authority at restore time.
+@derive(Eq, Show)
+pub struct LogicalSnapshot {
+    pub format_version: u32
+    pub envelope: btm.core.RedisSnapshotEnvelope
+    pub records: Vec<TypedKeyRecord>
+    pub expired_during_capture_count: u64 = 0
+}
+
+/// Constructs a validated, canonically ordered `LogicalSnapshot` from captured records.
+pub fn LogicalSnapshot.build(
+    namespace_key: str,
+    captured_at_ms: u64,
+    records_in: Vec<TypedKeyRecord>,
+    expired_during_capture_count: u64,
+) -> LogicalSnapshot fails { btm.core.AdapterError } {
+    let sorted = records_in.clone()
+    sorted.sort_by { a, b => cmp_bytes_lex(a.key_bytes.view_of(), b.key_bytes.view_of()) }
+    let env_entries: Vec<btm.core.RedisKeySnapshotEntry> = Vec.with_capacity(sorted.len())
+    for rec in sorted {
+        env_entries.push(btm.core.RedisKeySnapshotEntry {
+            key_bytes: rec.key_bytes.clone()
+            value_kind: rec.value.kind()
+            payload_digest: rec.payload_digest.clone()
+            expiry: rec.expiry
+            captured_at_ms: rec.captured_at_ms
+        })
+    }
+    let envelope = btm.core.RedisSnapshotEnvelope {
+        namespace_key: namespace_key.clone()
+        captured_at_ms
+        entries: env_entries
+    }
+    let snap = LogicalSnapshot {
+        format_version: REDIS_SNAPSHOT_FORMAT_VERSION
+        envelope
+        records: sorted
+        expired_during_capture_count
+    }
+    snap.validate()?
+    snap
+}
+
+/// Validates complete structural integrity and cross-checks `envelope` against `records`
+/// (recomputing every key's canonical `payload_digest`).
+pub fn LogicalSnapshot.validate(snap: LogicalSnapshot) fails { btm.core.AdapterError } {
+    if snap.format_version != REDIS_SNAPSHOT_FORMAT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "unsupported Redis snapshot format_version ${snap.format_version}; expected $REDIS_SNAPSHOT_FORMAT_VERSION"
+        }
+    }
+    snap.envelope.validate()?
+    if snap.records.len() != snap.envelope.entries.len() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "record count (${snap.records.len()}) diverges from envelope entries (${snap.envelope.entries.len()})"
+        }
+    }
+    for i in 0..snap.records.len() {
+        let rec = snap.records[i]
+        let env_e = snap.envelope.entries[i]
+        if is_reserved_internal_logical_key(rec.key_bytes.view_of()) {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "snapshot contains reserved internal BTM ownership key"
+            }
+        }
+        if !bytes_eq(rec.key_bytes.view_of(), env_e.key_bytes.view_of()) {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "record[$i] key_bytes diverges from envelope.entries[$i]"
+            }
+        }
+        if rec.value.kind() != env_e.value_kind {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "record[$i] value_kind diverges from envelope.entries[$i]"
+            }
+        }
+        if rec.expiry != env_e.expiry || rec.captured_at_ms != env_e.captured_at_ms {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "record[$i] expiry or captured_at_ms diverges from envelope.entries[$i]"
+            }
+        }
+        validate_typed_value(rec.value)?
+        let recomputed = compute_typed_value_digest(rec.value)
+        if recomputed != rec.payload_digest || recomputed != env_e.payload_digest {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_snapshot"
+                reason: "record[$i] recomputed payload_digest does not match envelope"
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Deterministic Binary-Safe JSON Wire Codec (Base64 for Raw Byte Payloads)
+// ============================================================================
+
+@derive(Eq, Show, std.Json)
+priv struct WireFieldValue {
+    field_b64: str
+    value_b64: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireZSetEntry {
+    member_b64: str
+    score_str: str
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireStreamEntry {
+    id: str
+    fields: Vec<WireFieldValue>
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireStreamPending {
+    entry_id: str
+    consumer_b64: str
+    idle_ms: u64
+    delivery_count: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireStreamGroup {
+    name_b64: str
+    last_delivered_id: str
+    @std.Json(omit_empty) entries_read: Option<u64> = .None
+    consumers_b64: Vec<str> = []
+    pending: Vec<WireStreamPending> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireStreamData {
+    last_generated_id: str
+    @std.Json(omit_empty) entries_added: Option<u64> = .None
+    @std.Json(omit_empty) max_deleted_entry_id: Option<str> = .None
+    entries: Vec<WireStreamEntry> = []
+    groups: Vec<WireStreamGroup> = []
+}
+
+@derive(Eq, Show, std.Json)
+priv enum WireTypedValue {
+    String { value_b64: str }
+    Hash { entries: Vec<WireFieldValue> }
+    List { items_b64: Vec<str> }
+    Set { members_b64: Vec<str> }
+    ZSet { entries: Vec<WireZSetEntry> }
+    Stream { stream: WireStreamData }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireKeyRecord {
+    key_b64: str
+    value: WireTypedValue
+    payload_digest: str
+    expiry: btm.core.RedisExpiryPolicy
+    captured_at_ms: u64
+}
+
+@derive(Eq, Show, std.Json)
+priv struct WireLogicalSnapshot {
+    format_version: u32
+    envelope: btm.core.RedisSnapshotEnvelope
+    records: Vec<WireKeyRecord>
+    expired_during_capture_count: u64 = 0
+}
+
+priv fn to_wire_value(v: TypedValue) -> WireTypedValue {
+    match v {
+        .String { value } => .String { value_b64: encode_b64(value.view_of()) }
+        .Hash { entries } => {
+            let out: Vec<WireFieldValue> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(WireFieldValue {
+                    field_b64: encode_b64(e.field.view_of())
+                    value_b64: encode_b64(e.value.view_of())
+                })
+            }
+            .Hash { entries: out }
+        }
+        .List { items } => {
+            let out: Vec<str> = Vec.with_capacity(items.len())
+            for item in items {
+                out.push(encode_b64(item.view_of()))
+            }
+            .List { items_b64: out }
+        }
+        .Set { members } => {
+            let out: Vec<str> = Vec.with_capacity(members.len())
+            for m in members {
+                out.push(encode_b64(m.view_of()))
+            }
+            .Set { members_b64: out }
+        }
+        .ZSet { entries } => {
+            let out: Vec<WireZSetEntry> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(WireZSetEntry {
+                    member_b64: encode_b64(e.member.view_of())
+                    score_str: e.score_str.clone()
+                })
+            }
+            .ZSet { entries: out }
+        }
+        .Stream { stream } => {
+            let w_entries: Vec<WireStreamEntry> = Vec.with_capacity(stream.entries.len())
+            for e in stream.entries {
+                let w_fields: Vec<WireFieldValue> = Vec.with_capacity(e.fields.len())
+                for fv in e.fields {
+                    w_fields.push(WireFieldValue {
+                        field_b64: encode_b64(fv.field.view_of())
+                        value_b64: encode_b64(fv.value.view_of())
+                    })
+                }
+                w_entries.push(WireStreamEntry { id: e.id.clone(), fields: w_fields })
+            }
+            let w_groups: Vec<WireStreamGroup> = Vec.with_capacity(stream.groups.len())
+            for g in stream.groups {
+                let w_consumers: Vec<str> = Vec.with_capacity(g.consumers.len())
+                for c in g.consumers {
+                    w_consumers.push(encode_b64(c.view_of()))
+                }
+                let w_pending: Vec<WireStreamPending> = Vec.with_capacity(g.pending.len())
+                for p in g.pending {
+                    w_pending.push(WireStreamPending {
+                        entry_id: p.entry_id.clone()
+                        consumer_b64: encode_b64(p.consumer.view_of())
+                        idle_ms: p.idle_ms
+                        delivery_count: p.delivery_count
+                    })
+                }
+                w_groups.push(WireStreamGroup {
+                    name_b64: encode_b64(g.name.view_of())
+                    last_delivered_id: g.last_delivered_id.clone()
+                    entries_read: g.entries_read
+                    consumers_b64: w_consumers
+                    pending: w_pending
+                })
+            }
+            .Stream {
+                stream: WireStreamData {
+                    last_generated_id: stream.last_generated_id.clone()
+                    entries_added: stream.entries_added
+                    max_deleted_entry_id: stream.max_deleted_entry_id.clone()
+                    entries: w_entries
+                    groups: w_groups
+                }
+            }
+        }
+    }
+}
+
+priv fn from_wire_value(w: WireTypedValue) -> TypedValue fails { btm.core.AdapterError } {
+    match w {
+        .String { value_b64 } => .String { value: decode_b64(value_b64)? }
+        .Hash { entries } => {
+            let out: Vec<BinaryFieldValue> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(BinaryFieldValue {
+                    field: decode_b64(e.field_b64)?
+                    value: decode_b64(e.value_b64)?
+                })
+            }
+            .Hash { entries: out }
+        }
+        .List { items_b64 } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(items_b64.len())
+            for s in items_b64 {
+                out.push(decode_b64(s)?)
+            }
+            .List { items: out }
+        }
+        .Set { members_b64 } => {
+            let out: Vec<Vec<u8>> = Vec.with_capacity(members_b64.len())
+            for s in members_b64 {
+                out.push(decode_b64(s)?)
+            }
+            .Set { members: out }
+        }
+        .ZSet { entries } => {
+            let out: Vec<ZSetMemberScore> = Vec.with_capacity(entries.len())
+            for e in entries {
+                out.push(ZSetMemberScore {
+                    member: decode_b64(e.member_b64)?
+                    score_str: e.score_str.clone()
+                })
+            }
+            .ZSet { entries: out }
+        }
+        .Stream { stream } => {
+            let out_entries: Vec<StreamEntryData> = Vec.with_capacity(stream.entries.len())
+            for e in stream.entries {
+                let out_fields: Vec<BinaryFieldValue> = Vec.with_capacity(e.fields.len())
+                for fv in e.fields {
+                    out_fields.push(BinaryFieldValue {
+                        field: decode_b64(fv.field_b64)?
+                        value: decode_b64(fv.value_b64)?
+                    })
+                }
+                out_entries.push(StreamEntryData { id: e.id.clone(), fields: out_fields })
+            }
+            let out_groups: Vec<StreamGroupData> = Vec.with_capacity(stream.groups.len())
+            for g in stream.groups {
+                let out_consumers: Vec<Vec<u8>> = Vec.with_capacity(g.consumers_b64.len())
+                for c in g.consumers_b64 {
+                    out_consumers.push(decode_b64(c)?)
+                }
+                let out_pending: Vec<StreamPendingEntryData> = Vec.with_capacity(g.pending.len())
+                for p in g.pending {
+                    out_pending.push(StreamPendingEntryData {
+                        entry_id: p.entry_id.clone()
+                        consumer: decode_b64(p.consumer_b64)?
+                        idle_ms: p.idle_ms
+                        delivery_count: p.delivery_count
+                    })
+                }
+                out_groups.push(StreamGroupData {
+                    name: decode_b64(g.name_b64)?
+                    last_delivered_id: g.last_delivered_id.clone()
+                    entries_read: g.entries_read
+                    consumers: out_consumers
+                    pending: out_pending
+                })
+            }
+            .Stream {
+                stream: StreamData {
+                    last_generated_id: stream.last_generated_id.clone()
+                    entries_added: stream.entries_added
+                    max_deleted_entry_id: stream.max_deleted_entry_id.clone()
+                    entries: out_entries
+                    groups: out_groups
+                }
+            }
+        }
+    }
+}
+
+/// Serializes a validated `LogicalSnapshot` into deterministic UTF-8 JSON bytes.
+pub fn LogicalSnapshot.encode_bytes(snap: LogicalSnapshot) -> Vec<u8> fails { btm.core.AdapterError } {
+    snap.validate()?
+    let w_recs: Vec<WireKeyRecord> = Vec.with_capacity(snap.records.len())
+    for rec in snap.records {
+        w_recs.push(WireKeyRecord {
+            key_b64: encode_b64(rec.key_bytes.view_of())
+            value: to_wire_value(rec.value)
+            payload_digest: rec.payload_digest.clone()
+            expiry: rec.expiry
+            captured_at_ms: rec.captured_at_ms
+        })
+    }
+    let wire = WireLogicalSnapshot {
+        format_version: snap.format_version
+        envelope: snap.envelope.clone()
+        records: w_recs
+        expired_during_capture_count: snap.expired_during_capture_count
+    }
+    std.bytes.of_str(std.json.encode(wire))
+}
+
+/// Decodes and fully validates a `LogicalSnapshot` from published artifact bytes,
+/// verifying envelope consistency and recomputing every per-key payload SHA-256 digest.
+pub fn LogicalSnapshot.decode_bytes(raw: [u8]) -> LogicalSnapshot fails { btm.core.AdapterError } {
+    if raw.is_empty() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "Redis snapshot artifact bytes cannot be empty"
+        }
+    }
+    let text = try { std.bytes.to_str(raw)? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "Redis snapshot artifact bytes are not valid UTF-8 JSON"
+        }
+    }
+    let wire = try { std.json.decode<WireLogicalSnapshot>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_snapshot"
+            reason: "failed to decode Redis logical snapshot JSON: $err"
+        }
+    }
+    let recs: Vec<TypedKeyRecord> = Vec.with_capacity(wire.records.len())
+    for wr in wire.records {
+        recs.push(TypedKeyRecord {
+            key_bytes: decode_b64(wr.key_b64)?
+            value: from_wire_value(wr.value)?
+            payload_digest: wr.payload_digest.clone()
+            expiry: wr.expiry
+            captured_at_ms: wr.captured_at_ms
+        })
+    }
+    let snap = LogicalSnapshot {
+        format_version: wire.format_version
+        envelope: wire.envelope
+        records: recs
+        expired_during_capture_count: wire.expired_during_capture_count
+    }
+    snap.validate()?
+    snap
+}

@@ -1,0 +1,1413 @@
+namespace btm.adapter.redis
+
+priv const SCAN_COUNT_BATCH: u64 = 256
+priv const WRITE_CHUNK_PAIRS: u64 = 256
+priv const WRITE_CHUNK_ITEMS: u64 = 512
+priv const STREAM_PAGE_SIZE: u64 = 500
+priv const UNLINK_CHUNK_SIZE: u64 = 256
+priv const PEL_SEED_CONSUMER: str = "__btm_pel_seed__"
+priv const EMPTY_STREAM_INIT_GROUP: str = "__btm_empty_init__"
+
+/// Connection configuration for a Redis 7 server (`std.Show` always redacts `password`).
+@derive(Eq)
+pub struct ConnectionConfig {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 6379
+    pub username: str = ""
+    pub password: str = ""
+    pub db: u32 = 0
+    pub protocol: redis.Protocol = .Resp3
+    pub connect_timeout_ms: u64 = 5_000
+    pub read_timeout_ms: u64 = 10_000
+    pub write_timeout_ms: u64 = 10_000
+}
+
+impl std.Show for ConnectionConfig {
+    fn show(x: Self, mut s: str) {
+        s.push("ConnectionConfig { host: \"")
+        s.push(x.host)
+        s.push("\", port: ")
+        std.text.push_u64(mut s, x.port.to_u64())
+        s.push(", username: \"")
+        s.push(x.username)
+        s.push("\", password: \"<REDACTED>\", db: ")
+        std.text.push_u64(mut s, x.db.to_u64())
+        s.push(", protocol: ")
+        std.Show.show(x.protocol, mut s)
+        s.push(" }")
+    }
+}
+
+pub fn ConnectionConfig.to_redis_config(c: ConnectionConfig) -> redis.Config {
+    redis.Config {
+        host: c.host.clone()
+        port: c.port
+        username: c.username.clone()
+        password: c.password.clone()
+        db: c.db
+        protocol: c.protocol
+        client_name: "btm-adapter-redis"
+        connect_timeout_ms: c.connect_timeout_ms
+        read_timeout_ms: c.read_timeout_ms
+        write_timeout_ms: c.write_timeout_ms
+    }
+}
+
+/// Maps `pkg/redis` errors into `btm.core.AdapterError` without exposing secrets.
+pub fn map_redis_error(operation: str, err: redis.Error) -> btm.core.AdapterError {
+    match err {
+        .Config(msg) => btm.core.AdapterError.InvalidInput {
+            field: "redis_config"
+            reason: msg.clone()
+        }
+        .Io(msg) => btm.core.AdapterError.Unavailable {
+            provider: "redis"
+            reason: "$operation I/O error: $msg"
+        }
+        .Timeout(msg) => btm.core.AdapterError.Unavailable {
+            provider: "redis"
+            reason: "$operation timed out: $msg"
+        }
+        .Closed => btm.core.AdapterError.Unavailable {
+            provider: "redis"
+            reason: "$operation failed because Redis connection closed"
+        }
+        .Tls(msg) => btm.core.AdapterError.Unavailable {
+            provider: "redis"
+            reason: "$operation TLS error: $msg"
+        }
+        .Auth(_) => btm.core.AdapterError.PreconditionFailed {
+            reason: "$operation Redis authentication failed"
+        }
+        .Server(se) => {
+            if se.is_auth() {
+                btm.core.AdapterError.PreconditionFailed {
+                    reason: "$operation Redis authorization error: ${se.code()}"
+                }
+            } else if se.is_loading() || se.is_cluster_down() || se.is_readonly() {
+                btm.core.AdapterError.Unavailable {
+                    provider: "redis"
+                    reason: "$operation Redis unavailable: ${se.raw}"
+                }
+            } else {
+                btm.core.AdapterError.TransientFailure {
+                    operation: operation.clone()
+                    reason: "Redis server error: ${se.raw}"
+                }
+            }
+        }
+        .Protocol(pe) => btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "Redis protocol error: $pe"
+        }
+        .TypeMismatch { expected, got } => btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "unexpected Redis reply type (expected $expected, got $got)"
+        }
+        .BufferLimit(msg) => btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "Redis buffer limit exceeded: $msg"
+        }
+        .Unsupported(msg) => btm.core.AdapterError.TransientFailure {
+            operation: operation.clone()
+            reason: "Redis unsupported feature: $msg"
+        }
+    }
+}
+
+/// Connects to Redis 7 using `config`, failing loudly with `AdapterError.Unavailable` when unreachable.
+pub fn connect_redis(
+    config: ConnectionConfig,
+) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { btm.core.AdapterError }
+{
+    try {
+        redis.Client.connect(config.to_redis_config())?
+    } catch {
+        err => fail map_redis_error("connect(${config.host}:${config.port})", err)
+    }
+}
+
+/// Runs a binary-safe `redis.Client.cmd` call and maps errors to `AdapterError`.
+pub fn redis_cmd(
+    mut client: redis.Client,
+    op: str,
+    args: [redis.Arg],
+) -> redis.Value
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    try {
+        client.cmd(args)?
+    } catch {
+        err => fail map_redis_error(op, err)
+    }
+}
+
+/// Executes `PING` and verifies `"PONG"`.
+pub fn redis_ping(
+    mut client: redis.Client,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    let reply = redis_cmd(mut client, "PING", [.Str("PING")])?
+    let pong = try { reply.into_str()? } catch {
+        err => fail map_redis_error("PING", err)
+    }
+    if pong != "PONG" {
+        fail btm.core.AdapterError.Unavailable {
+            provider: "redis"
+            reason: "unexpected PING reply: '$pong'"
+        }
+    }
+}
+
+/// Binary-safe `GET <key>` returning raw bytes or `.None`.
+pub fn redis_get_bytes(
+    mut client: redis.Client,
+    key: [u8],
+) -> Option<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let reply = redis_cmd(mut client, "GET", [.Str("GET"), .Bytes(slice_to_vec(key))])?
+    try {
+        reply.into_opt_bytes()?
+    } catch {
+        err => fail map_redis_error("GET", err)
+    }
+}
+
+/// Binary-safe `SET <key> <value>` (persistent).
+pub fn redis_set_bytes(
+    mut client: redis.Client,
+    key: [u8],
+    value: [u8],
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    let _ = redis_cmd(
+        mut client,
+        "SET",
+        [.Str("SET"), .Bytes(slice_to_vec(key)), .Bytes(slice_to_vec(value))],
+    )?
+}
+
+/// Binary-safe `SET <key> <value> PX <ms>` (`ms` must be >= 1).
+pub fn redis_set_bytes_px(
+    mut client: redis.Client,
+    key: [u8],
+    value: [u8],
+    ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    if ms == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis.px_ms"
+            reason: "PX millisecond TTL must be >= 1"
+        }
+    }
+    let _ = redis_cmd(
+        mut client,
+        "SET PX",
+        [
+            .Str("SET"),
+            .Bytes(slice_to_vec(key)),
+            .Bytes(slice_to_vec(value)),
+            .Str("PX"),
+            .Uint(ms),
+        ],
+    )?
+}
+
+/// Binary-safe `PEXPIRE <key> <ms>` (`ms` must be >= 1).
+pub fn redis_pexpire(
+    mut client: redis.Client,
+    key: [u8],
+    ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    if ms == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis.pexpire_ms"
+            reason: "PEXPIRE millisecond TTL must be >= 1"
+        }
+    }
+    let _ = redis_cmd(
+        mut client,
+        "PEXPIRE",
+        [.Str("PEXPIRE"), .Bytes(slice_to_vec(key)), .Uint(ms)],
+    )?
+}
+
+/// Binary-safe `PTTL <key>` returning raw millisecond reply (`-2` missing, `-1` persistent, `>= 0` TTL).
+pub fn redis_pttl(
+    mut client: redis.Client,
+    key: [u8],
+) -> i64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let reply = redis_cmd(mut client, "PTTL", [.Str("PTTL"), .Bytes(slice_to_vec(key))])?
+    try {
+        reply.into_i64()?
+    } catch {
+        err => fail map_redis_error("PTTL", err)
+    }
+}
+
+/// Binary-safe `TYPE <key>` returning Redis's type name (`"string"`, `"hash"`, `"none"`, etc.).
+pub fn redis_type(
+    mut client: redis.Client,
+    key: [u8],
+) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let reply = redis_cmd(mut client, "TYPE", [.Str("TYPE"), .Bytes(slice_to_vec(key))])?
+    try {
+        reply.into_str()?
+    } catch {
+        err => fail map_redis_error("TYPE", err)
+    }
+}
+
+/// Binary-safe `EXISTS <key>`.
+pub fn redis_exists(
+    mut client: redis.Client,
+    key: [u8],
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let reply = redis_cmd(mut client, "EXISTS", [.Str("EXISTS"), .Bytes(slice_to_vec(key))])?
+    let n = try { reply.into_i64()? } catch {
+        err => fail map_redis_error("EXISTS", err)
+    }
+    n > 0
+}
+
+/// Deletes an explicit list of keys in chunks via `UNLINK` (NEVER calling `FLUSHDB` or `FLUSHALL`).
+pub fn redis_unlink_keys(
+    mut client: redis.Client,
+    keys: Vec<Vec<u8>>,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let deleted: u64 = 0
+    let idx: u64 = 0
+    while idx < keys.len() {
+        let end = std.num.min<u64>(idx + UNLINK_CHUNK_SIZE, keys.len())
+        let args: Vec<redis.Arg> = Vec.with_capacity(1 + (end - idx))
+        args.push(.Str("UNLINK"))
+        for i in idx..end {
+            args.push(.Bytes(keys[i].clone()))
+        }
+        let reply = redis_cmd(mut client, "UNLINK", args.view_of())?
+        let n = try { reply.into_i64()? } catch {
+            err => fail map_redis_error("UNLINK", err)
+        }
+        if n > 0 {
+            deleted += n.to_u64()
+        }
+        idx = end
+    }
+    deleted
+}
+
+/// Binary-safe paginated `SCAN` returning all deduplicated, canonically sorted keys strictly
+/// starting with exact byte prefix `prefix`.
+pub fn redis_scan_prefix(
+    mut client: redis.Client,
+    prefix: [u8],
+) -> Vec<Vec<u8>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let pattern = scan_match_pattern(prefix)
+    let cursor: str = "0"
+    let seen: Set<str> = Set.new()
+    let found: Vec<Vec<u8>> = []
+
+    while true {
+        let reply = redis_cmd(
+            mut client,
+            "SCAN",
+            [
+                .Str("SCAN"),
+                .Str(cursor.clone()),
+                .Str("MATCH"),
+                .Bytes(pattern.clone()),
+                .Str("COUNT"),
+                .Uint(SCAN_COUNT_BATCH),
+            ],
+        )?
+        let outer = try { reply.into_array()? } catch {
+            err => fail map_redis_error("SCAN", err)
+        }
+        if outer.len() != 2 {
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "SCAN"
+                reason: "expected 2-element SCAN reply, got ${outer.len()}"
+            }
+        }
+        let batch_val = outer.pop() ?? .Null
+        let cursor_val = outer.pop() ?? .Null
+        let next_cursor = try { cursor_val.into_str()? } catch {
+            err => fail map_redis_error("SCAN cursor", err)
+        }
+        let batch = try { batch_val.into_array()? } catch {
+            err => fail map_redis_error("SCAN batch", err)
+        }
+        for key_val in move batch {
+            let key_bs = try { key_val.into_bytes()? } catch {
+                err => fail map_redis_error("SCAN key", err)
+            }
+            if !bytes_starts_with(key_bs.view_of(), prefix) {
+                continue
+            }
+            let tag = btm.core.sha256_hex_digest(key_bs.view_of())
+            if seen.insert(tag) {
+                found.push(move key_bs)
+            }
+        }
+        if next_cursor == "0" {
+            break
+        }
+        cursor = next_cursor
+    }
+    found.sort_by { a, b => cmp_bytes_lex(a.view_of(), b.view_of()) }
+    found
+}
+
+/// Formats arbitrary binary key bytes into a safe ASCII diagnostic label (never crashing on NUL/non-UTF-8).
+pub fn format_key_diagnostic(key_bytes: [u8]) -> str {
+    let valid_ascii = for i in 0..key_bytes.len() {
+        let b = key_bytes[i]
+        if b < 0x20 || b >= 0x7f {
+            break false
+        }
+    } else {
+        true
+    }
+    if valid_ascii && !key_bytes.is_empty() {
+        if (try std.bytes.to_str(key_bytes)) is .Ok(s) {
+            return s
+        }
+    }
+    "b64:${encode_b64(key_bytes)}"
+}
+
+/// Result of attempting to capture a single discovered Redis key.
+@derive(Eq, Show)
+pub enum KeyCaptureResult {
+    Captured { record: TypedKeyRecord }
+    ExpiredAtCapture
+    Unsupported { key_label: str, redis_type: str }
+}
+
+priv fn is_no_such_key_error(err: redis.Error) -> bool {
+    if err is .Server(se) {
+        let msg = se.raw
+        if msg.contains("no such key") || msg.contains("NOGROUP") {
+            return true
+        }
+    }
+    false
+}
+
+priv fn value_into_score_str(move v: redis.Value) -> str fails { btm.core.AdapterError } {
+    let inner = try { v.check_error()? } catch {
+        err => fail map_redis_error("ZRANGE score", err)
+    }
+    match move inner {
+        .Double(d) => format_zset_score(d)?
+        .Int(n) => format_zset_score(n.to_f64())?
+        .Bulk(bs) => {
+            let s = try { std.bytes.to_str(bs.view_of())? } catch {
+                _ => fail btm.core.AdapterError.TransientFailure {
+                    operation: "ZRANGE score"
+                    reason: "non-UTF-8 score bulk reply"
+                }
+            }
+            let d = parse_zset_score(s)?
+            format_zset_score(d)?
+        }
+        .SimpleString(s) => {
+            let d = parse_zset_score(s)?
+            format_zset_score(d)?
+        }
+        other => fail btm.core.AdapterError.TransientFailure {
+            operation: "ZRANGE score"
+            reason: "unexpected score RESP type: ${other.type_name()}"
+        }
+    }
+}
+
+priv fn capture_zset_entries(
+    mut client: redis.Client,
+    full_key: [u8],
+) -> Vec<ZSetMemberScore>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let reply = redis_cmd(
+        mut client,
+        "ZRANGE",
+        [
+            .Str("ZRANGE"),
+            .Bytes(slice_to_vec(full_key)),
+            .Int(0),
+            .Int(-1),
+            .Str("WITHSCORES"),
+        ],
+    )?
+    let items = try { reply.into_array()? } catch {
+        err => fail map_redis_error("ZRANGE", err)
+    }
+    if items.is_empty() {
+        return []
+    }
+    // Redis 7 RESP3 returns `[[member, score], ...]`; RESP2 returns flat `[member, score, ...]`.
+    let is_nested = items[0] is .Array(_)
+    if is_nested {
+        let out: Vec<ZSetMemberScore> = Vec.with_capacity(items.len())
+        for pair_val in move items {
+            let pair = try { pair_val.into_array()? } catch {
+                err => fail map_redis_error("ZRANGE pair", err)
+            }
+            if pair.len() != 2 {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "ZRANGE"
+                    reason: "expected 2-element [member, score] pair, got ${pair.len()}"
+                }
+            }
+            let score_val = pair.pop() ?? .Null
+            let member_val = pair.pop() ?? .Null
+            let member = try { member_val.into_bytes()? } catch {
+                err => fail map_redis_error("ZRANGE member", err)
+            }
+            let score_str = value_into_score_str(move score_val)?
+            out.push(ZSetMemberScore { member, score_str })
+        }
+        return out
+    }
+    if (items.len() & 1) != 0 {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "ZRANGE"
+            reason: "odd-length flat ZRANGE WITHSCORES reply"
+        }
+    }
+    let out: Vec<ZSetMemberScore> = Vec.with_capacity(items.len() / 2)
+    let pending_member: Option<Vec<u8>> = .None
+    for item in move items {
+        let cur = std.mem.replace(mut pending_member, .None)
+        match move cur {
+            .None => {
+                let m = try { item.into_bytes()? } catch {
+                    err => fail map_redis_error("ZRANGE member", err)
+                }
+                pending_member = .Some(move m)
+            }
+            .Some(member) => {
+                let score_str = value_into_score_str(move item)?
+                out.push(ZSetMemberScore { member, score_str })
+            }
+        }
+    }
+    out
+}
+
+priv fn capture_stream_data(
+    mut client: redis.Client,
+    full_key: [u8],
+) -> Option<StreamData>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    // 1. Read stream metadata (`XINFO STREAM`). Missing key => expired mid-capture.
+    let info_res: Result<redis.Value, redis.Error> = try {
+        .Ok(client.cmd([.Str("XINFO"), .Str("STREAM"), .Bytes(slice_to_vec(full_key))])?)
+    } catch { err => .Err(err) }
+    let info_val = match move info_res {
+        .Ok(v) => v
+        .Err(err) => {
+            if is_no_such_key_error(err) {
+                return .None
+            }
+            fail map_redis_error("XINFO STREAM", err)
+        }
+    }
+    let info_map = try { info_val.into_map()? } catch {
+        err => fail map_redis_error("XINFO STREAM", err)
+    }
+    let last_generated_id: str = "0-0"
+    let entries_added: Option<u64> = .None
+    let max_deleted_entry_id: Option<str> = .None
+    for entry in move info_map {
+        let redis.MapEntry { key: kv, value: vv } = move entry
+        let k_res: Result<str, redis.Error> = try { .Ok(kv.into_str()?) } catch { e => .Err(e) }
+        let .Ok(k) = k_res else { continue }
+        if k == "last-generated-id" {
+            if (try vv.into_opt_str()) is .Ok(.Some(id_s)) {
+                last_generated_id = id_s
+            }
+        } else if k == "entries-added" {
+            if (try vv.into_i64()) is .Ok(n) && n >= 0 {
+                entries_added = .Some(n.to_u64())
+            }
+        } else if k == "max-deleted-entry-id" {
+            if (try vv.into_opt_str()) is .Ok(.Some(mid)) && !mid.is_empty() && mid != "0-0" {
+                max_deleted_entry_id = .Some(mid)
+            }
+        }
+    }
+
+    // 2. Paginate all entries via `XRANGE <key> <start> + COUNT 500`.
+    let entries: Vec<StreamEntryData> = []
+    let start_id: str = "-"
+    while true {
+        let xrange_reply = redis_cmd(
+            mut client,
+            "XRANGE",
+            [
+                .Str("XRANGE"),
+                .Bytes(slice_to_vec(full_key)),
+                .Str(start_id.clone()),
+                .Str("+"),
+                .Str("COUNT"),
+                .Uint(STREAM_PAGE_SIZE),
+            ],
+        )?
+        let batch = try { xrange_reply.into_array()? } catch {
+            err => fail map_redis_error("XRANGE", err)
+        }
+        let batch_len = batch.len()
+        if batch_len == 0 {
+            break
+        }
+        let last_seen_id: str = ""
+        for item in move batch {
+            let pair = try { item.into_array()? } catch {
+                err => fail map_redis_error("XRANGE entry", err)
+            }
+            if pair.len() != 2 {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "XRANGE"
+                    reason: "expected [id, fields] stream entry, got ${pair.len()} items"
+                }
+            }
+            let fields_val = pair.pop() ?? .Null
+            let id_val = pair.pop() ?? .Null
+            let entry_id = try { id_val.into_str()? } catch {
+                err => fail map_redis_error("XRANGE entry id", err)
+            }
+            let flat = try { fields_val.into_array()? } catch {
+                err => fail map_redis_error("XRANGE fields", err)
+            }
+            if (flat.len() & 1) != 0 {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "XRANGE"
+                    reason: "odd-length field/value array on stream entry '$entry_id'"
+                }
+            }
+            let fields: Vec<BinaryFieldValue> = Vec.with_capacity(flat.len() / 2)
+            let pending_field: Option<Vec<u8>> = .None
+            for fv in move flat {
+                let cur = std.mem.replace(mut pending_field, .None)
+                match move cur {
+                    .None => {
+                        let f = try { fv.into_bytes()? } catch {
+                            err => fail map_redis_error("XRANGE field", err)
+                        }
+                        pending_field = .Some(move f)
+                    }
+                    .Some(field) => {
+                        let value = try { fv.into_bytes()? } catch {
+                            err => fail map_redis_error("XRANGE value", err)
+                        }
+                        fields.push(BinaryFieldValue { field, value })
+                    }
+                }
+            }
+            last_seen_id = entry_id.clone()
+            entries.push(StreamEntryData { id: entry_id, fields })
+        }
+        if batch_len < STREAM_PAGE_SIZE {
+            break
+        }
+        start_id = "($last_seen_id"
+    }
+
+    // 3. Capture consumer groups (`XINFO GROUPS`), consumers (`XINFO CONSUMERS`), and PEL (`XPENDING`).
+    let groups_res: Result<redis.Value, redis.Error> = try {
+        .Ok(client.cmd([.Str("XINFO"), .Str("GROUPS"), .Bytes(slice_to_vec(full_key))])?)
+    } catch { err => .Err(err) }
+    let groups_val = match move groups_res {
+        .Ok(v) => v
+        .Err(err) => {
+            if is_no_such_key_error(err) {
+                return .None
+            }
+            fail map_redis_error("XINFO GROUPS", err)
+        }
+    }
+    let raw_groups = try { groups_val.into_array()? } catch {
+        err => fail map_redis_error("XINFO GROUPS", err)
+    }
+    let groups: Vec<StreamGroupData> = Vec.with_capacity(raw_groups.len())
+    for g_val in move raw_groups {
+        let g_map = try { g_val.into_map()? } catch {
+            err => fail map_redis_error("XINFO GROUPS entry", err)
+        }
+        let g_name: Vec<u8> = []
+        let g_last_id: str = "0-0"
+        let g_entries_read: Option<u64> = .None
+        let g_pending_count: u64 = 0
+        for kv in move g_map {
+            let redis.MapEntry { key: fk, value: fv } = move kv
+            let k_res: Result<str, redis.Error> = try { .Ok(fk.into_str()?) } catch { e => .Err(e) }
+            let .Ok(k) = k_res else { continue }
+            if k == "name" {
+                g_name = try { fv.into_bytes()? } catch {
+                    err => fail map_redis_error("XINFO GROUPS name", err)
+                }
+            } else if k == "last-delivered-id" {
+                g_last_id = try { fv.into_str()? } catch {
+                    err => fail map_redis_error("XINFO GROUPS last-delivered-id", err)
+                }
+            } else if k == "entries-read" {
+                if !(fv.is_null()) {
+                    if (try fv.into_i64()) is .Ok(n) && n >= 0 {
+                        g_entries_read = .Some(n.to_u64())
+                    }
+                }
+            } else if k == "pending" {
+                if (try fv.into_i64()) is .Ok(n) && n > 0 {
+                    g_pending_count = n.to_u64()
+                }
+            }
+        }
+        if g_name.is_empty() {
+            continue
+        }
+
+        // Capture known consumers for this group (`XINFO CONSUMERS`).
+        let consumers: Vec<Vec<u8>> = []
+        let cons_res: Result<redis.Value, redis.Error> = try {
+            .Ok(client.cmd([
+                .Str("XINFO"),
+                .Str("CONSUMERS"),
+                .Bytes(slice_to_vec(full_key)),
+                .Bytes(g_name.clone()),
+            ])?)
+        } catch { err => .Err(err) }
+        match move cons_res {
+            .Ok(cval) => {
+                let raw_cons = try { cval.into_array()? } catch {
+                    err => fail map_redis_error("XINFO CONSUMERS", err)
+                }
+                for c_entry in move raw_cons {
+                    let cmap = try { c_entry.into_map()? } catch {
+                        err => fail map_redis_error("XINFO CONSUMERS entry", err)
+                    }
+                    for ckv in move cmap {
+                        let redis.MapEntry { key: ck, value: cv } = move ckv
+                        if (try ck.into_str()) is .Ok(cname_key) && cname_key == "name" {
+                            let cname = try { cv.into_bytes()? } catch {
+                                err => fail map_redis_error("XINFO CONSUMERS name", err)
+                            }
+                            if !cname.is_empty() {
+                                consumers.push(move cname)
+                            }
+                        }
+                    }
+                }
+            }
+            .Err(err) => {
+                if is_no_such_key_error(err) {
+                    return .None
+                }
+                fail map_redis_error("XINFO CONSUMERS", err)
+            }
+        }
+
+        // Paginate pending entries (`XPENDING <key> <group> <start> + <count>`).
+        let pending: Vec<StreamPendingEntryData> = []
+        if g_pending_count > 0 {
+            let p_start: str = "-"
+            while true {
+                let pend_res: Result<redis.Value, redis.Error> = try {
+                    .Ok(client.cmd([
+                        .Str("XPENDING"),
+                        .Bytes(slice_to_vec(full_key)),
+                        .Bytes(g_name.clone()),
+                        .Str(p_start.clone()),
+                        .Str("+"),
+                        .Uint(STREAM_PAGE_SIZE),
+                    ])?)
+                } catch { err => .Err(err) }
+                let pend_val = match move pend_res {
+                    .Ok(v) => v
+                    .Err(err) => {
+                        if is_no_such_key_error(err) {
+                            return .None
+                        }
+                        fail map_redis_error("XPENDING", err)
+                    }
+                }
+                let p_batch = try { pend_val.into_array()? } catch {
+                    err => fail map_redis_error("XPENDING", err)
+                }
+                let p_len = p_batch.len()
+                if p_len == 0 {
+                    break
+                }
+                let last_pid: str = ""
+                for p_item in move p_batch {
+                    let cols = try { p_item.into_array()? } catch {
+                        err => fail map_redis_error("XPENDING row", err)
+                    }
+                    if cols.len() != 4 {
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "XPENDING"
+                            reason: "expected 4 columns in XPENDING row, got ${cols.len()}"
+                        }
+                    }
+                    let dc_val = cols.pop() ?? .Null
+                    let idle_val = cols.pop() ?? .Null
+                    let cons_val = cols.pop() ?? .Null
+                    let id_val = cols.pop() ?? .Null
+                    let p_id = try { id_val.into_str()? } catch {
+                        err => fail map_redis_error("XPENDING id", err)
+                    }
+                    let p_cons = try { cons_val.into_bytes()? } catch {
+                        err => fail map_redis_error("XPENDING consumer", err)
+                    }
+                    let raw_idle = try { idle_val.into_i64()? } catch {
+                        err => fail map_redis_error("XPENDING idle", err)
+                    }
+                    let raw_dc = try { dc_val.into_i64()? } catch {
+                        err => fail map_redis_error("XPENDING delivery_count", err)
+                    }
+                    let idle_ms: u64 = if raw_idle < 0 { 0u64 } else { raw_idle.to_u64() }
+                    let delivery_count: u64 = if raw_dc <= 0 { 1u64 } else { raw_dc.to_u64() }
+                    last_pid = p_id.clone()
+                    pending.push(StreamPendingEntryData {
+                        entry_id: p_id
+                        consumer: p_cons
+                        idle_ms
+                        delivery_count
+                    })
+                }
+                if p_len < STREAM_PAGE_SIZE {
+                    break
+                }
+                p_start = "($last_pid"
+            }
+        }
+
+        groups.push(StreamGroupData {
+            name: g_name
+            last_delivered_id: g_last_id
+            entries_read: g_entries_read
+            consumers
+            pending
+        })
+    }
+
+    .Some(StreamData {
+        last_generated_id
+        entries_added
+        max_deleted_entry_id
+        entries
+        groups
+    })
+}
+
+/// Captures a single Redis key with binary safety and 3-variant `RedisExpiryPolicy` handling.
+/// Keys expiring between discovery and capture return `.ExpiredAtCapture` and are never
+/// coerced to persistent.
+pub fn capture_single_key(
+    mut client: redis.Client,
+    full_key: [u8],
+    logical_key: [u8],
+    captured_at_ms: u64,
+    unsupported_types: [str],
+) -> KeyCaptureResult
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let type_name = redis_type(mut client, full_key)?
+    let kind: btm.core.RedisValueKind = match classify_redis_type(type_name, unsupported_types) {
+        .Missing => return .ExpiredAtCapture
+        .Unsupported => return .Unsupported {
+            key_label: format_key_diagnostic(logical_key)
+            redis_type: type_name
+        }
+        .Supported { kind } => kind
+    }
+
+    let raw_pttl = redis_pttl(mut client, full_key)?
+    let expiry = btm.core.RedisExpiryPolicy.from_pttl_ms(raw_pttl)
+    if expiry is .ExpiredAtCapture {
+        return .ExpiredAtCapture
+    }
+
+    let typed_val: TypedValue = match kind {
+        .String => {
+            let .Some(bs) = redis_get_bytes(mut client, full_key)? else {
+                return .ExpiredAtCapture
+            }
+            .String { value: bs }
+        }
+        .Hash => {
+            let reply = redis_cmd(mut client, "HGETALL", [.Str("HGETALL"), .Bytes(slice_to_vec(full_key))])?
+            let map_entries = try { reply.into_map()? } catch {
+                err => fail map_redis_error("HGETALL", err)
+            }
+            let out: Vec<BinaryFieldValue> = Vec.with_capacity(map_entries.len())
+            for me in move map_entries {
+                let redis.MapEntry { key: fk, value: fv } = move me
+                let field = try { fk.into_bytes()? } catch {
+                    err => fail map_redis_error("HGETALL field", err)
+                }
+                let value = try { fv.into_bytes()? } catch {
+                    err => fail map_redis_error("HGETALL value", err)
+                }
+                out.push(BinaryFieldValue { field, value })
+            }
+            if out.is_empty() && redis_pttl(mut client, full_key)? <= 0 {
+                return .ExpiredAtCapture
+            }
+            .Hash { entries: out }
+        }
+        .List => {
+            let reply = redis_cmd(
+                mut client,
+                "LRANGE",
+                [.Str("LRANGE"), .Bytes(slice_to_vec(full_key)), .Int(0), .Int(-1)],
+            )?
+            let arr = try { reply.into_array()? } catch {
+                err => fail map_redis_error("LRANGE", err)
+            }
+            let items: Vec<Vec<u8>> = Vec.with_capacity(arr.len())
+            for item in move arr {
+                let bs = try { item.into_bytes()? } catch {
+                    err => fail map_redis_error("LRANGE item", err)
+                }
+                items.push(move bs)
+            }
+            if items.is_empty() && redis_pttl(mut client, full_key)? <= 0 {
+                return .ExpiredAtCapture
+            }
+            .List { items }
+        }
+        .Set => {
+            let reply = redis_cmd(mut client, "SMEMBERS", [.Str("SMEMBERS"), .Bytes(slice_to_vec(full_key))])?
+            let arr = try { reply.into_array()? } catch {
+                err => fail map_redis_error("SMEMBERS", err)
+            }
+            let members: Vec<Vec<u8>> = Vec.with_capacity(arr.len())
+            for item in move arr {
+                let bs = try { item.into_bytes()? } catch {
+                    err => fail map_redis_error("SMEMBERS member", err)
+                }
+                members.push(move bs)
+            }
+            if members.is_empty() && redis_pttl(mut client, full_key)? <= 0 {
+                return .ExpiredAtCapture
+            }
+            .Set { members }
+        }
+        .ZSet => {
+            let entries = capture_zset_entries(mut client, full_key)?
+            if entries.is_empty() && redis_pttl(mut client, full_key)? <= 0 {
+                return .ExpiredAtCapture
+            }
+            .ZSet { entries }
+        }
+        .Stream => {
+            let .Some(sdata) = capture_stream_data(mut client, full_key)? else {
+                return .ExpiredAtCapture
+            }
+            .Stream { stream: sdata }
+        }
+    }
+
+    let rec = TypedKeyRecord.build(slice_to_vec(logical_key), typed_val, expiry, captured_at_ms)?
+    .Captured { record: rec }
+}
+
+/// Extracts delivered entry IDs from an `XREADGROUP` reply in both RESP3 (Map) and RESP2 (Array) shapes.
+priv fn extract_xreadgroup_entry_ids(move reply: redis.Value) -> Vec<str> fails { btm.core.AdapterError } {
+    let inner = try { reply.check_error()? } catch {
+        err => fail map_redis_error("XREADGROUP", err)
+    }
+    let out: Vec<str> = []
+    match move inner {
+        .Null => return out
+        .Map(streams) => {
+            for st_entry in move streams {
+                let redis.MapEntry { key: _, value: entries_val } = move st_entry
+                let entries = try { entries_val.into_array()? } catch {
+                    err => fail map_redis_error("XREADGROUP entries", err)
+                }
+                for e in move entries {
+                    let cols = try { e.into_array()? } catch {
+                        err => fail map_redis_error("XREADGROUP row", err)
+                    }
+                    if cols.len() >= 1 {
+                        let id_v = cols[0].clone()
+                        let id_s = try { id_v.into_str()? } catch {
+                            err => fail map_redis_error("XREADGROUP id", err)
+                        }
+                        out.push(id_s)
+                    }
+                }
+            }
+        }
+        .Array(streams) => {
+            for st_val in move streams {
+                let pair = try { st_val.into_array()? } catch {
+                    err => fail map_redis_error("XREADGROUP stream", err)
+                }
+                if pair.len() != 2 { continue }
+                let entries_val = pair.pop() ?? .Null
+                let entries = try { entries_val.into_array()? } catch {
+                    err => fail map_redis_error("XREADGROUP entries", err)
+                }
+                for e in move entries {
+                    let cols = try { e.into_array()? } catch {
+                        err => fail map_redis_error("XREADGROUP row", err)
+                    }
+                    if cols.len() >= 1 {
+                        let id_v = cols[0].clone()
+                        let id_s = try { id_v.into_str()? } catch {
+                            err => fail map_redis_error("XREADGROUP id", err)
+                        }
+                        out.push(id_s)
+                    }
+                }
+            }
+        }
+        other => fail btm.core.AdapterError.TransientFailure {
+            operation: "XREADGROUP"
+            reason: "unexpected XREADGROUP reply type: ${other.type_name()}"
+        }
+    }
+    out
+}
+
+priv fn restore_stream_value(
+    mut client: redis.Client,
+    full_key: [u8],
+    stream: StreamData,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    // 1. Restore all stream entries with exact IDs and binary field/value pairs.
+    for entry in stream.entries {
+        let args: Vec<redis.Arg> = Vec.with_capacity(3 + entry.fields.len() * 2)
+        args.push(.Str("XADD"))
+        args.push(.Bytes(slice_to_vec(full_key)))
+        args.push(.Str(entry.id.clone()))
+        for fv in entry.fields {
+            args.push(.Bytes(fv.field.clone()))
+            args.push(.Bytes(fv.value.clone()))
+        }
+        let _ = redis_cmd(mut client, "XADD", args.view_of())?
+    }
+
+    // 2. Ensure stream key exists even when 0 entries were present.
+    if stream.entries.is_empty() {
+        let _ = redis_cmd(
+            mut client,
+            "XGROUP CREATE empty",
+            [
+                .Str("XGROUP"),
+                .Str("CREATE"),
+                .Bytes(slice_to_vec(full_key)),
+                .Str(EMPTY_STREAM_INIT_GROUP),
+                .Str("0-0"),
+                .Str("MKSTREAM"),
+            ],
+        )?
+        let _ = redis_cmd(
+            mut client,
+            "XGROUP DESTROY empty",
+            [
+                .Str("XGROUP"),
+                .Str("DESTROY"),
+                .Bytes(slice_to_vec(full_key)),
+                .Str(EMPTY_STREAM_INIT_GROUP),
+            ],
+        )?
+    }
+
+    // 3. Synchronize stream-level ID generator metadata (`XSETID`) when non-zero.
+    if !stream.last_generated_id.is_empty() && stream.last_generated_id != "0-0" {
+        let setid_args: Vec<redis.Arg> = [
+            .Str("XSETID"),
+            .Bytes(slice_to_vec(full_key)),
+            .Str(stream.last_generated_id.clone()),
+        ]
+        if stream.entries_added is .Some(ea) {
+            setid_args.push(.Str("ENTRIESADDED"))
+            setid_args.push(.Uint(ea))
+        }
+        if stream.max_deleted_entry_id is .Some(mid) && !mid.is_empty() && mid != "0-0" {
+            setid_args.push(.Str("MAXDELETEDID"))
+            setid_args.push(.Str(mid.clone()))
+        }
+        let _ = redis_cmd(mut client, "XSETID", setid_args.view_of())?
+    }
+
+    // 4. Restore consumer groups, consumers, and exact PEL metadata via `XREADGROUP` + `XCLAIM`.
+    for g in stream.groups {
+        if g.pending.is_empty() {
+            let create_args: Vec<redis.Arg> = [
+                .Str("XGROUP"),
+                .Str("CREATE"),
+                .Bytes(slice_to_vec(full_key)),
+                .Bytes(g.name.clone()),
+                .Str(g.last_delivered_id.clone()),
+                .Str("MKSTREAM"),
+            ]
+            if g.entries_read is .Some(er) {
+                create_args.push(.Str("ENTRIESREAD"))
+                create_args.push(.Uint(er))
+            }
+            let _ = redis_cmd(mut client, "XGROUP CREATE", create_args.view_of())?
+            for cons in g.consumers {
+                let _ = redis_cmd(
+                    mut client,
+                    "XGROUP CREATECONSUMER",
+                    [
+                        .Str("XGROUP"),
+                        .Str("CREATECONSUMER"),
+                        .Bytes(slice_to_vec(full_key)),
+                        .Bytes(g.name.clone()),
+                        .Bytes(cons.clone()),
+                    ],
+                )?
+            }
+            continue
+        }
+
+        // Create group at `0-0` so `XREADGROUP` can deliver stream entries into PEL, then
+        // `XACK` non-pending entries and `XCLAIM` pending entries to their exact owners with
+        // captured `IDLE` and `RETRYCOUNT` before setting final `last_delivered_id` & `ENTRIESREAD`.
+        let _ = redis_cmd(
+            mut client,
+            "XGROUP CREATE pel",
+            [
+                .Str("XGROUP"),
+                .Str("CREATE"),
+                .Bytes(slice_to_vec(full_key)),
+                .Bytes(g.name.clone()),
+                .Str("0-0"),
+                .Str("MKSTREAM"),
+            ],
+        )?
+        for cons in g.consumers {
+            let _ = redis_cmd(
+                mut client,
+                "XGROUP CREATECONSUMER",
+                [
+                    .Str("XGROUP"),
+                    .Str("CREATECONSUMER"),
+                    .Bytes(slice_to_vec(full_key)),
+                    .Bytes(g.name.clone()),
+                    .Bytes(cons.clone()),
+                ],
+            )?
+        }
+
+        let pending_by_id: Map<str, StreamPendingEntryData> = Map.new()
+        let remaining_ids: Set<str> = Set.new()
+        for p in g.pending {
+            pending_by_id.insert(p.entry_id.clone(), p.clone())
+            let _ = remaining_ids.insert(p.entry_id.clone())
+        }
+
+        while !remaining_ids.is_empty() {
+            let xr_reply = redis_cmd(
+                mut client,
+                "XREADGROUP",
+                [
+                    .Str("XREADGROUP"),
+                    .Str("GROUP"),
+                    .Bytes(g.name.clone()),
+                    .Str(PEL_SEED_CONSUMER),
+                    .Str("COUNT"),
+                    .Uint(STREAM_PAGE_SIZE),
+                    .Str("STREAMS"),
+                    .Bytes(slice_to_vec(full_key)),
+                    .Str(">"),
+                ],
+            )?
+            let delivered = extract_xreadgroup_entry_ids(move xr_reply)?
+            if delivered.is_empty() {
+                break
+            }
+            let ack_args: Vec<redis.Arg> = [
+                .Str("XACK"),
+                .Bytes(slice_to_vec(full_key)),
+                .Bytes(g.name.clone()),
+            ]
+            let ack_count: u64 = 0
+            for eid in delivered {
+                if pending_by_id.lookup(eid) is .Some(p) {
+                    let _ = redis_cmd(
+                        mut client,
+                        "XCLAIM",
+                        [
+                            .Str("XCLAIM"),
+                            .Bytes(slice_to_vec(full_key)),
+                            .Bytes(g.name.clone()),
+                            .Bytes(p.consumer.clone()),
+                            .Uint(0),
+                            .Str(p.entry_id.clone()),
+                            .Str("IDLE"),
+                            .Uint(p.idle_ms),
+                            .Str("RETRYCOUNT"),
+                            .Uint(p.delivery_count),
+                            .Str("JUSTID"),
+                        ],
+                    )?
+                    let _ = remaining_ids.remove(eid)
+                } else {
+                    ack_args.push(.Str(eid.clone()))
+                    ack_count += 1
+                }
+            }
+            if ack_count > 0 {
+                let _ = redis_cmd(mut client, "XACK", ack_args.view_of())?
+            }
+        }
+
+        // Fallback for any pending ID not reached via `XREADGROUP`: force-claim into PEL.
+        for rem_id in remaining_ids.items_view() {
+            if pending_by_id.lookup(rem_id) is .Some(p) {
+                let _ = redis_cmd(
+                    mut client,
+                    "XCLAIM FORCE",
+                    [
+                        .Str("XCLAIM"),
+                        .Bytes(slice_to_vec(full_key)),
+                        .Bytes(g.name.clone()),
+                        .Bytes(p.consumer.clone()),
+                        .Uint(0),
+                        .Str(p.entry_id.clone()),
+                        .Str("IDLE"),
+                        .Uint(p.idle_ms),
+                        .Str("RETRYCOUNT"),
+                        .Uint(p.delivery_count),
+                        .Str("FORCE"),
+                        .Str("JUSTID"),
+                    ],
+                )?
+            }
+        }
+
+        // Remove temporary seed consumer (0 pending entries remain on it).
+        let _ = redis_cmd(
+            mut client,
+            "XGROUP DELCONSUMER",
+            [
+                .Str("XGROUP"),
+                .Str("DELCONSUMER"),
+                .Bytes(slice_to_vec(full_key)),
+                .Bytes(g.name.clone()),
+                .Str(PEL_SEED_CONSUMER),
+            ],
+        )?
+
+        // Restore exact `last_delivered_id` and `entries_read`.
+        let setid_args: Vec<redis.Arg> = [
+            .Str("XGROUP"),
+            .Str("SETID"),
+            .Bytes(slice_to_vec(full_key)),
+            .Bytes(g.name.clone()),
+            .Str(g.last_delivered_id.clone()),
+        ]
+        if g.entries_read is .Some(er) {
+            setid_args.push(.Str("ENTRIESREAD"))
+            setid_args.push(.Uint(er))
+        }
+        let _ = redis_cmd(mut client, "XGROUP SETID", setid_args.view_of())?
+    }
+}
+
+/// Restores a single validated `TypedKeyRecord` into `dest_prefix` applying elapsed-time
+/// TTL resolution (`RedisExpiryPolicy.resolve_at_restore`). Returns `true` if written or `false`
+/// if omitted because it already expired.
+pub fn restore_single_record(
+    mut client: redis.Client,
+    dest_prefix: [u8],
+    rec: TypedKeyRecord,
+    restore_at_ms: u64,
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let resolved = rec.expiry.resolve_at_restore(rec.captured_at_ms, restore_at_ms)?
+    let ttl_opt: Option<u64> = match resolved {
+        .OmitAlreadyExpired => return false
+        .RestorePersistent => .None
+        .RestoreWithRemainingMs { remaining_ms } => .Some(remaining_ms)
+    }
+
+    let full_key = prefixed_key(dest_prefix, rec.key_bytes.view_of())
+    match rec.value {
+        .String { value } => {
+            if ttl_opt is .Some(ms) {
+                redis_set_bytes_px(mut client, full_key.view_of(), value.view_of(), ms)?
+            } else {
+                redis_set_bytes(mut client, full_key.view_of(), value.view_of())?
+            }
+            return true
+        }
+        .Hash { entries } => {
+            let idx: u64 = 0
+            while idx < entries.len() {
+                let end = std.num.min<u64>(idx + WRITE_CHUNK_PAIRS, entries.len())
+                let args: Vec<redis.Arg> = Vec.with_capacity(2 + (end - idx) * 2)
+                args.push(.Str("HSET"))
+                args.push(.Bytes(full_key.clone()))
+                for i in idx..end {
+                    args.push(.Bytes(entries[i].field.clone()))
+                    args.push(.Bytes(entries[i].value.clone()))
+                }
+                let _ = redis_cmd(mut client, "HSET", args.view_of())?
+                idx = end
+            }
+        }
+        .List { items } => {
+            let idx: u64 = 0
+            while idx < items.len() {
+                let end = std.num.min<u64>(idx + WRITE_CHUNK_ITEMS, items.len())
+                let args: Vec<redis.Arg> = Vec.with_capacity(2 + (end - idx))
+                args.push(.Str("RPUSH"))
+                args.push(.Bytes(full_key.clone()))
+                for i in idx..end {
+                    args.push(.Bytes(items[i].clone()))
+                }
+                let _ = redis_cmd(mut client, "RPUSH", args.view_of())?
+                idx = end
+            }
+        }
+        .Set { members } => {
+            let idx: u64 = 0
+            while idx < members.len() {
+                let end = std.num.min<u64>(idx + WRITE_CHUNK_ITEMS, members.len())
+                let args: Vec<redis.Arg> = Vec.with_capacity(2 + (end - idx))
+                args.push(.Str("SADD"))
+                args.push(.Bytes(full_key.clone()))
+                for i in idx..end {
+                    args.push(.Bytes(members[i].clone()))
+                }
+                let _ = redis_cmd(mut client, "SADD", args.view_of())?
+                idx = end
+            }
+        }
+        .ZSet { entries } => {
+            let idx: u64 = 0
+            while idx < entries.len() {
+                let end = std.num.min<u64>(idx + WRITE_CHUNK_PAIRS, entries.len())
+                let args: Vec<redis.Arg> = Vec.with_capacity(2 + (end - idx) * 2)
+                args.push(.Str("ZADD"))
+                args.push(.Bytes(full_key.clone()))
+                for i in idx..end {
+                    args.push(.Str(entries[i].score_str.clone()))
+                    args.push(.Bytes(entries[i].member.clone()))
+                }
+                let _ = redis_cmd(mut client, "ZADD", args.view_of())?
+                idx = end
+            }
+        }
+        .Stream { stream } => {
+            restore_stream_value(mut client, full_key.view_of(), stream)?
+        }
+    }
+
+    if ttl_opt is .Some(ms) {
+        redis_pexpire(mut client, full_key.view_of(), ms)?
+    }
+    true
+}
+
+/// Reads and decodes the live `<ns>:__btm_owner__` JSON marker from Redis.
+/// Returns `.None` when missing, `.Some(.Ok(marker))` when valid, or `.Some(.Err(reason))` when corrupt.
+pub fn read_live_ownership_marker(
+    mut client: redis.Client,
+    ns_prefix: [u8],
+) -> Option<Result<btm.core.OwnershipMarker, str>>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let marker_key = prefixed_str_key(ns_prefix, OWNERSHIP_MARKER_KEY_SUFFIX)
+    let .Some(raw) = redis_get_bytes(mut client, marker_key.view_of())? else {
+        return .None
+    }
+    let text_res = try std.bytes.to_str(raw.view_of())
+    let .Ok(text) = text_res else {
+        return .Some(.Err("ownership marker key contains invalid UTF-8"))
+    }
+    let dec_res = try std.json.decode<btm.core.OwnershipMarker>(text)
+    let .Ok(marker) = dec_res else {
+        return .Some(.Err("ownership marker key contains malformed OwnershipMarker JSON"))
+    }
+    if (try marker.validate()).is_err() {
+        return .Some(.Err("ownership marker failed validation (non-disposable or invalid fields)"))
+    }
+    .Some(.Ok(marker))
+}
+
+/// Writes the canonical `<dest_ns>:__btm_owner__` key encoding `OwnershipMarker` JSON.
+pub fn write_live_ownership_marker(
+    mut client: redis.Client,
+    ns_prefix: [u8],
+    marker: btm.core.OwnershipMarker,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    marker.validate()?
+    let marker_key = prefixed_str_key(ns_prefix, OWNERSHIP_MARKER_KEY_SUFFIX)
+    let encoded = std.bytes.of_str(std.json.encode(marker))
+    redis_set_bytes(mut client, marker_key.view_of(), encoded.view_of())?
+}
+
+/// Returns true iff `<ns>:__btm_ownership_lost__` is set in Redis.
+pub fn has_live_ownership_lost_marker(
+    mut client: redis.Client,
+    ns_prefix: [u8],
+) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let lost_key = prefixed_str_key(ns_prefix, OWNERSHIP_LOST_KEY_SUFFIX)
+    redis_exists(mut client, lost_key.view_of())?
+}
+
+/// Deletes ONLY keys strictly under `ns_prefix`, removing user keys first and `__btm_owner__`
+/// last so an interrupted cleanup retains the ownership marker for safe retry.
+/// NEVER calls `FLUSHDB` or `FLUSHALL`.
+pub fn unlink_owned_namespace_keys(
+    mut client: redis.Client,
+    ns_prefix: [u8],
+    keep_owner_marker: bool,
+) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let all_keys = redis_scan_prefix(mut client, ns_prefix)?
+    let owner_key = prefixed_str_key(ns_prefix, OWNERSHIP_MARKER_KEY_SUFFIX)
+    let user_keys: Vec<Vec<u8>> = []
+    let saw_owner = false
+    for k in all_keys {
+        if bytes_eq(k.view_of(), owner_key.view_of()) {
+            saw_owner = true
+        } else {
+            user_keys.push(k.clone())
+        }
+    }
+    let deleted = redis_unlink_keys(mut client, user_keys)?
+    if !keep_owner_marker && saw_owner {
+        deleted += redis_unlink_keys(mut client, [owner_key])?
+    }
+    deleted
+}

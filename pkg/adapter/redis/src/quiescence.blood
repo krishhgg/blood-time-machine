@@ -1,0 +1,427 @@
+namespace btm.adapter.redis
+
+/// Computes the isolated Redis metadata key storing `PersistedParticipantRecoveryState`
+/// completely outside any application source namespace prefix.
+pub fn quiescence_meta_key(target_identity: str, participant_id: str) -> Vec<u8> {
+    let t_hash = btm.core.sha256_str_digest(target_identity)
+    let p_hash = btm.core.sha256_str_digest(participant_id)
+    let t_part = t_hash[7..31]
+    let p_part = p_hash[7..23]
+    std.bytes.of_str("${QUIESCE_META_PREFIX}${t_part}:${p_part}")
+}
+
+/// Mutable state for a Redis `QuiescenceParticipant` (`BarrierParticipantKind.ServiceStore`),
+/// persisted in Redis outside application namespaces for crash/restart reconciliation.
+pub struct QuiescenceState {
+    pub participant_id: str
+    pub target_identity: str
+    pub connection: ConnectionConfig
+    pub current_generation: u64
+    pub frozen: bool
+    pub active_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub last_resumed_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub ownership_lost: bool
+    pub next_token_seq: u64
+}
+
+pub fn QuiescenceState.new(
+    participant_id: str,
+    target_identity: str,
+    connection: ConnectionConfig,
+    generation: u64,
+) -> QuiescenceState fails { btm.core.AdapterError } {
+    if !bdev.contract.is_valid_opaque_id(participant_id) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_quiescence.participant_id"
+            reason: "participant_id must be a valid opaque identifier"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(target_identity) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_quiescence.target_identity"
+            reason: "target_identity must be a valid target identity"
+        }
+    }
+    if generation == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_quiescence.generation"
+            reason: "generation must be >= 1"
+        }
+    }
+    QuiescenceState {
+        participant_id: participant_id.clone()
+        target_identity: target_identity.clone()
+        connection: connection.clone()
+        current_generation: generation
+        frozen: false
+        active_token: .None
+        last_resumed_token: .None
+        ownership_lost: false
+        next_token_seq: 1
+    }
+}
+
+pub fn QuiescenceState.to_persisted_record(
+    st: QuiescenceState,
+) -> btm.core.PersistedParticipantRecoveryState {
+    btm.core.PersistedParticipantRecoveryState {
+        participant_id: st.participant_id.clone()
+        participant_kind: .ServiceStore
+        target_identity: st.target_identity.clone()
+        persisted_generation: st.current_generation
+        next_token_seq: st.next_token_seq
+        frozen: st.frozen
+        active_token: st.active_token.clone()
+        last_resumed_token: st.last_resumed_token.clone()
+        ownership_lost: st.ownership_lost
+    }
+}
+
+pub fn QuiescenceState.to_persisted_json(st: QuiescenceState) -> str {
+    std.json.encode(st.to_persisted_record())
+}
+
+/// Reconstructs a brand-new post-restart `QuiescenceState` SOLELY from persisted recovery
+/// JSON with a strictly higher post-restart generation.
+pub fn QuiescenceState.from_persisted_json(
+    connection: ConnectionConfig,
+    raw_json: str,
+    new_generation: u64,
+) -> QuiescenceState fails { btm.core.AdapterError } {
+    let snap = try {
+        std.json.decode<btm.core.PersistedParticipantRecoveryState>(raw_json)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_quiescence_recovery_state"
+            reason: "failed to decode persisted Redis quiescence state: $err"
+        }
+    }
+    snap.validate()?
+    if !(snap.participant_kind is .ServiceStore) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: snap.participant_id.clone()
+            reason: "persisted Redis quiescence state must have participant_kind ServiceStore"
+        }
+    }
+    if new_generation <= snap.persisted_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: snap.target_identity.clone()
+            expected: snap.persisted_generation + 1
+            actual: new_generation
+        }
+    }
+    QuiescenceState {
+        participant_id: snap.participant_id
+        target_identity: snap.target_identity
+        connection: connection.clone()
+        current_generation: new_generation
+        frozen: snap.frozen
+        active_token: snap.active_token
+        last_resumed_token: snap.last_resumed_token
+        ownership_lost: snap.ownership_lost
+        next_token_seq: snap.next_token_seq
+    }
+}
+
+/// Loads persisted `PersistedParticipantRecoveryState` directly from Redis after a process restart
+/// and opens a new `QuiescenceState` at strictly higher `new_generation`.
+pub fn QuiescenceState.load_from_redis(
+    connection: ConnectionConfig,
+    participant_id: str,
+    target_identity: str,
+    new_generation: u64,
+) -> QuiescenceState
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { btm.core.AdapterError }
+{
+    let client = connect_redis(connection)?
+    defer client.close()
+    let mkey = quiescence_meta_key(target_identity, participant_id)
+    let .Some(raw) = redis_get_bytes(mut client, mkey.view_of())? else {
+        fail btm.core.AdapterError.NotFound {
+            resource: "redis_quiescence:$participant_id"
+        }
+    }
+    let text = try { std.bytes.to_str(raw.view_of())? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: participant_id.clone()
+            reason: "persisted Redis quiescence state is not valid UTF-8"
+        }
+    }
+    let loaded = QuiescenceState.from_persisted_json(connection, text, new_generation)?
+    if loaded.participant_id != participant_id || loaded.target_identity != target_identity {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: participant_id.clone()
+            reason: "persisted Redis quiescence state identity mismatch"
+        }
+    }
+    loaded
+}
+
+/// Removes the isolated Redis quiescence metadata key for `(target_identity, participant_id)`.
+pub fn delete_quiescence_meta_key(
+    connection: ConnectionConfig,
+    participant_id: str,
+    target_identity: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+  fails { btm.core.AdapterError }
+{
+    let client = connect_redis(connection)?
+    defer client.close()
+    let mkey = quiescence_meta_key(target_identity, participant_id)
+    let _ = redis_unlink_keys(mut client, [mkey])?
+}
+
+priv fn persist_quiescence_record(
+    mut client: redis.Client,
+    rec: btm.core.PersistedParticipantRecoveryState,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    rec.validate()?
+    let mkey = quiescence_meta_key(rec.target_identity, rec.participant_id)
+    let encoded = std.bytes.of_str(std.json.encode(rec))
+    redis_set_bytes(mut client, mkey.view_of(), encoded.view_of())?
+}
+
+priv fn wall_clock_ms_fallback(seq: u64) -> u64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    if ts.ns > 0 {
+        let ms = (ts.ns / 1_000_000).to_u64()
+        if ms > 0 {
+            return ms
+        }
+    }
+    1_735_200_003_000u64 + seq
+}
+
+priv fn release_quiescence_mutex(move s: std.sync.Shared<std.sync.Mutex<QuiescenceState>>) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Real Redis 7 implementation of `btm.core.QuiescenceParticipant`
+/// (`BarrierParticipantKind.ServiceStore`).
+pub layer RedisQuiescenceParticipant(
+    move state: std.sync.Shared<std.sync.Mutex<QuiescenceState>>,
+): btm.core.QuiescenceParticipant
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+{
+    defer release_quiescence_mutex(move state)
+
+    fn participant_id() -> str fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st => st.participant_id.clone() }
+    }
+
+    fn participant_kind() -> btm.core.BarrierParticipantKind fails { btm.core.AdapterError } {
+        .ServiceStore
+    }
+
+    fn freeze(req: btm.core.QuiescenceRequest) -> btm.core.QuiescenceOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            req.fencing.verify_against(st.target_identity, st.current_generation)?
+            if req.participant_id != st.participant_id
+                || !(req.persisted_intent.participant_kind is .ServiceStore)
+            {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "quiescence request participant mismatch for '${st.participant_id}'"
+                }
+            }
+
+            let conn_res = try connect_redis(st.connection)
+            let .Ok(client) = conn_res else {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "Redis server unreachable during quiescence freeze"
+                }
+            }
+            defer client.close()
+            if (try redis_ping(mut client)).is_err() {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "Redis server failed PING during quiescence freeze"
+                }
+            }
+
+            if st.frozen {
+                let active_id = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
+                return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+                    active_token_id: active_id
+                    reason: "Redis quiescence participant '${st.participant_id}' is already frozen"
+                }
+            }
+
+            let seq = st.next_token_seq
+            let pid_digest = btm.core.sha256_str_digest(st.participant_id)
+            let pid_short = pid_digest[7..23]
+            let tok_id = "qtok_${pid_short}_g${st.current_generation}_s$seq"
+            let tok = btm.core.QuiescenceRecoveryToken {
+                token_id: tok_id
+                barrier_id: req.barrier_id.clone()
+                participant_id: st.participant_id.clone()
+                participant_kind: .ServiceStore
+                target_identity: st.target_identity.clone()
+                persisted_intent_id: req.persisted_intent.intent_id.clone()
+                persisted_intent_digest: req.persisted_intent.intent_digest.clone()
+                fencing: req.fencing.clone()
+                frozen_at_ms: wall_clock_ms_fallback(seq)
+            }
+            tok.validate()?
+
+            let next_rec = btm.core.PersistedParticipantRecoveryState {
+                participant_id: st.participant_id.clone()
+                participant_kind: .ServiceStore
+                target_identity: st.target_identity.clone()
+                persisted_generation: st.current_generation
+                next_token_seq: seq + 1
+                frozen: true
+                active_token: .Some(tok.clone())
+                last_resumed_token: st.last_resumed_token.clone()
+                ownership_lost: st.ownership_lost
+            }
+            persist_quiescence_record(mut client, next_rec)?
+
+            st.next_token_seq = seq + 1
+            st.frozen = true
+            st.active_token = .Some(tok.clone())
+            btm.core.QuiescenceOutcome.Frozen { recovery_token: tok }
+        }
+    }
+
+    fn resume(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            fencing.verify_against(st.target_identity, st.current_generation)?
+            if st.ownership_lost {
+                return btm.core.ResumeOutcome.OwnershipLost {
+                    participant_id: st.participant_id.clone()
+                    reason: "Redis quiescence participant ownership lost before resume"
+                }
+            }
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "frozen participant missing active token record"
+                    }
+                }
+                if !token.matches_binding(active) || active.fencing.holder_id != fencing.holder_id {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "presented recovery token does not match active freeze token '${active.token_id}'"
+                    }
+                }
+                let conn_res = try connect_redis(st.connection)
+                let .Ok(client) = conn_res else {
+                    return btm.core.ResumeOutcome.Failed {
+                        reason: "Redis unreachable while persisting quiescence resume; retain recovery_token"
+                        recovery_token: token.clone()
+                    }
+                }
+                defer client.close()
+                let next_rec = btm.core.PersistedParticipantRecoveryState {
+                    participant_id: st.participant_id.clone()
+                    participant_kind: .ServiceStore
+                    target_identity: st.target_identity.clone()
+                    persisted_generation: st.current_generation
+                    next_token_seq: st.next_token_seq
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .Some(active.clone())
+                    ownership_lost: st.ownership_lost
+                }
+                if (try persist_quiescence_record(mut client, next_rec)).is_err() {
+                    return btm.core.ResumeOutcome.Failed {
+                        reason: "failed to persist resumed quiescence state to Redis; retain recovery_token"
+                        recovery_token: token.clone()
+                    }
+                }
+                let resumed_tok = active.clone()
+                st.frozen = false
+                st.last_resumed_token = .Some(resumed_tok.clone())
+                st.active_token = .None
+                return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+            }
+            btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                participant_id: st.participant_id.clone()
+                reason: "token does not match active or last-resumed freeze token"
+            }
+        }
+    }
+
+    fn reconcile_after_restart(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            fencing.verify_against(st.target_identity, st.current_generation)?
+            if fencing.generation <= token.fencing.generation {
+                fail btm.core.AdapterError.StaleGeneration {
+                    target_identity: st.target_identity.clone()
+                    expected: token.fencing.generation + 1
+                    actual: fencing.generation
+                }
+            }
+            if st.ownership_lost {
+                return btm.core.ResumeOutcome.OwnershipLost {
+                    participant_id: st.participant_id.clone()
+                    reason: "Redis quiescence participant ownership lost across restart"
+                }
+            }
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "deserialized frozen state missing active token"
+                    }
+                }
+                if !token.matches_binding(active) {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "restart token does not match persisted active freeze token"
+                    }
+                }
+                let conn_res = try connect_redis(st.connection)
+                let .Ok(client) = conn_res else {
+                    return btm.core.ResumeOutcome.Failed {
+                        reason: "Redis unreachable during restart quiescence reconciliation"
+                        recovery_token: token.clone()
+                    }
+                }
+                defer client.close()
+                let next_rec = btm.core.PersistedParticipantRecoveryState {
+                    participant_id: st.participant_id.clone()
+                    participant_kind: .ServiceStore
+                    target_identity: st.target_identity.clone()
+                    persisted_generation: st.current_generation
+                    next_token_seq: st.next_token_seq
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .Some(active.clone())
+                    ownership_lost: st.ownership_lost
+                }
+                if (try persist_quiescence_record(mut client, next_rec)).is_err() {
+                    return btm.core.ResumeOutcome.Failed {
+                        reason: "failed to persist reconciled quiescence state to Redis"
+                        recovery_token: token.clone()
+                    }
+                }
+                let resumed_tok = active.clone()
+                st.frozen = false
+                st.last_resumed_token = .Some(resumed_tok.clone())
+                st.active_token = .None
+                return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+            }
+            btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                participant_id: st.participant_id.clone()
+                reason: "restart token does not match persisted active or already-reconciled token"
+            }
+        }
+    }
+}

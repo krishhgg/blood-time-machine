@@ -1,0 +1,1345 @@
+namespace btm.adapter.redis
+
+// ============================================================================
+// Real Redis 7 Test Harness (Fails Loudly When Unreachable — NEVER Skips!)
+// Reads BTM_TEST_REDIS_HOST (default 127.0.0.1), BTM_TEST_REDIS_PORT (default
+// 6379), and optional BTM_TEST_REDIS_PASSWORD / BTM_TEST_REDIS_DB.
+// ============================================================================
+
+priv fn test_redis_config(proto: redis.Protocol) -> ConnectionConfig needs { std.sys.Env } fails { btm.core.AdapterError } {
+    let host = std.sys.Env.var_non_empty("BTM_TEST_REDIS_HOST") ?? "127.0.0.1"
+    let port_str = std.sys.Env.var_non_empty("BTM_TEST_REDIS_PORT") ?? "6379"
+    let port_u64 = try { std.num.parse_u64(port_str)? } catch {
+        _ => fail btm.core.AdapterError.InvalidInput {
+            field: "BTM_TEST_REDIS_PORT"
+            reason: "invalid BTM_TEST_REDIS_PORT '$port_str'"
+        }
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "BTM_TEST_REDIS_PORT"
+            reason: "BTM_TEST_REDIS_PORT out of range (1..65535): $port_u64"
+        }
+    }
+    let password = std.sys.Env.var_non_empty("BTM_TEST_REDIS_PASSWORD") ?? ""
+    let db: u32 = if std.sys.Env.var_non_empty("BTM_TEST_REDIS_DB") is .Some(db_s) {
+        let d64 = try { std.num.parse_u64(db_s)? } catch {
+            _ => fail btm.core.AdapterError.InvalidInput {
+                field: "BTM_TEST_REDIS_DB"
+                reason: "invalid BTM_TEST_REDIS_DB '$db_s'"
+            }
+        }
+        d64.to_u32()
+    } else {
+        0u32
+    }
+    ConnectionConfig {
+        host
+        port: port_u64.to_u16()
+        password
+        db
+        protocol: proto
+        connect_timeout_ms: 5_000
+        read_timeout_ms: 10_000
+        write_timeout_ms: 10_000
+    }
+}
+
+/// Connects to real Redis 7 and verifies `PING == PONG`; fails loudly if unreachable!
+priv fn require_real_redis(
+    cfg: ConnectionConfig,
+) -> redis.Client
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { btm.core.AdapterError }
+{
+    let client = connect_redis(cfg)?
+    let ping_res = try redis_ping(mut client)
+    if ping_res is .Err(err) {
+        client.close()
+        fail err
+    }
+    client
+}
+
+/// Prefix-scoped cleanup strictly for test teardown (NEVER calls FLUSHDB/FLUSHALL).
+priv fn cleanup_test_prefix(
+    cfg: ConnectionConfig,
+    ns: str,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    match try connect_redis(cfg) {
+        .Ok(client) => {
+            defer client.close()
+            let prefix = namespace_key_prefix(ns)
+            let _ = try unlink_owned_namespace_keys(mut client, prefix.view_of(), false)
+        }
+        .Err(_) => ()
+    }
+}
+
+priv fn test_nonce() -> u64 needs { std.sys.Clock } {
+    let mono = std.sys.Clock.now()
+    if mono > 0 { mono } else { std.perf.now_ns() }
+}
+
+priv fn mk_owner(owner_id: str, run_id: str, fork_id: Option<str>) -> btm.core.ResourceOwner {
+    let fid: Option<bdev.contract.ForkId> = if fork_id is .Some(raw) {
+        .Some(bdev.contract.ForkId { value: raw.clone() })
+    } else {
+        .None
+    }
+    btm.core.ResourceOwner {
+        owner_id: owner_id.clone()
+        run_id: bdev.contract.RunId { value: run_id.clone() }
+        fork_id: fid
+    }
+}
+
+priv fn mk_fence(target: str, generation: u64, holder: str) -> btm.core.FencingToken {
+    btm.core.FencingToken {
+        target_identity: target.clone()
+        generation
+        lease_id: "rd_test_fence_01"
+        holder_id: holder.clone()
+    }
+}
+
+priv fn mk_dest(
+    kind: btm.core.DisposableResourceKind,
+    dest_id: str,
+    source_id: str,
+    owner: btm.core.ResourceOwner,
+    generation: u64,
+) -> btm.core.DisposableDestination {
+    btm.core.DisposableDestination {
+        resource_kind: kind
+        destination_identity: dest_id.clone()
+        source_identity: source_id.clone()
+        disposable: true
+        isolated_from_source: true
+        ownership: btm.core.OwnershipMarker {
+            disposable: true
+            owner: owner.clone()
+            resource_kind: kind
+            resource_identity: dest_id.clone()
+            generation
+        }
+    }
+}
+
+priv fn materialize_staged(
+    staging_base_dir: str,
+    cp_id: bdev.contract.CheckpointId,
+    art: btm.core.ArtifactEntry,
+    lease_id: str,
+    store_gen: u64,
+) -> btm.core.MaterializedArtifact needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let bytes = read_staged_artifact_bytes(staging_base_dir, art)?
+    btm.core.MaterializedArtifact {
+        checkpoint_id: cp_id.clone()
+        artifact: art.clone()
+        source: .PublishedBytes { bytes }
+        lease_id: lease_id.clone()
+        store_generation: store_gen
+    }
+}
+
+// ============================================================================
+// 1. Official btm.core.run_service_adapter_conformance Against REAL Redis 7
+// ============================================================================
+
+test "redis7: run_service_adapter_conformance passes against real Redis 7" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:conf:$nonce:src"
+        let fork_ns = "redis:btmtest:conf:$nonce:fork"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-conf-")?
+        defer tmp.close_quiet()
+
+        // Seed real source keys in Redis 7.
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "session:persist").view_of(), "persist_v1")?
+            redis_set_bytes_px(mut client, prefixed_str_key(sp.view_of(), "rate:window").view_of(), "window_v1", 60_000)?
+        }
+
+        let owner_a = mk_owner("owner_rd_a", "run_conf_01", .Some("fk_rd_conf_01"))
+        let owner_b = mk_owner("owner_rd_b", "run_conf_02", .Some("fk_rd_conf_02"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_conf_001")?
+        let captured_at: u64 = 1_735_200_600_000
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-cache"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 4
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        // Pre-capture real artifact from Redis 7 and materialize verified PublishedBytes.
+        let seed_l = std.sync.Shared.share(adapter_h)
+        let (pub_mat, env) = provide { RedisServiceAdapter(move seed_l) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-cache"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:rd:confseed:$nonce", src_ns, owner_a, 4)
+                fencing: mk_fence(src_ns, 4, "holder_rd")
+                captured_at_ms: captured_at
+                required: true
+            })? else { std.test.fail_msg("expected Captured during conformance seed"); return }
+            let raw = read_staged_artifact_bytes(tmp.path(), artifact)?
+            let decoded = LogicalSnapshot.decode_bytes(raw.view_of())?
+            let mat = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact
+                source: .PublishedBytes { bytes: raw }
+                lease_id: "lease_conf_rd"
+                store_generation: 4
+            }
+            (mat, decoded.envelope)
+        }
+
+        let conf_l = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move conf_l) } {
+            btm.core.run_service_adapter_conformance(btm.core.ServiceConformanceConfig {
+                service_name: "redis-cache"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                current_generation: 4
+                holder_id: "holder_rd"
+                owner_a: owner_a.clone()
+                owner_b: owner_b.clone()
+                checkpoint_id: cp_id
+                staging_destination: mk_dest(.StagingDir, "stage:rd:confrun:$nonce", src_ns, owner_a, 4)
+                fork_destination: mk_dest(.RedisNamespace, fork_ns, src_ns, owner_a, 4)
+                snapshot_envelope: env
+                published_artifact: pub_mat
+                restore_at_ms: captured_at + 3_000
+            })?
+        }
+
+        // Confirm conformance cleaned fork_ns completely while leaving src_ns intact!
+        let verify_c = require_real_redis(cfg)?
+        defer verify_c.close()
+        assert redis_scan_prefix(mut verify_c, namespace_key_prefix(fork_ns).view_of())?.is_empty()
+        assert redis_scan_prefix(mut verify_c, namespace_key_prefix(src_ns).view_of())?.len() == 2
+    }
+}
+
+// ============================================================================
+// 2. Real Redis 7 QuiescenceParticipant Conformance & Crash-Restart Recovery
+// ============================================================================
+
+test "redis7: run_quiescence_participant_conformance and real post-restart reconcile_after_restart" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let target_ns = "redis:btmtest:quiesce:$nonce:src"
+        let pid = "part_redis_q_$nonce"
+        defer {
+            let _ = try delete_quiescence_meta_key(cfg, pid, target_ns)
+            cleanup_test_prefix(cfg, target_ns)
+        }
+
+        // Verify live Redis 7 is reachable first (fail loudly if not).
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            redis_set_bytes(mut c, prefixed_str_key(namespace_key_prefix(target_ns).view_of(), "app:k").view_of(), "v")?
+        }
+
+        // Run official btm.core.run_quiescence_participant_conformance directly against real Redis!
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(pid, target_ns, cfg, 4)?)
+        defer std.sync.Shared.release_mutex(move q_h)
+        let q_l = std.sync.Shared.share(q_h)
+        provide { RedisQuiescenceParticipant(move q_l) } {
+            assert btm.core.QuiescenceParticipant.participant_kind()? == .ServiceStore
+            btm.core.run_quiescence_participant_conformance(btm.core.QuiescenceConformanceConfig {
+                barrier_id_a: "bar_rd_a"
+                barrier_id_b: "bar_rd_b"
+                target_identity: target_ns.clone()
+                current_generation: 4
+                holder_id: "holder_q_rd"
+            })?
+        }
+
+        // Now freeze barrier C, simulate hard process restart by loading a BRAND-NEW participant
+        // SOLELY from persisted state in Redis at generation 5, and reconcile_after_restart!
+        let fence_4 = mk_fence(target_ns, 4, "holder_q_rd")
+        let intent_c = btm.core.QuiescenceIntentRecord {
+            intent_id: "intent_rd_crash_c"
+            barrier_id: "bar_rd_crash"
+            participant_id: pid.clone()
+            participant_kind: .ServiceStore
+            target_identity: target_ns.clone()
+            fencing_generation: 4
+            holder_id: "holder_q_rd"
+            created_at_ms: 1_735_200_700_000
+            intent_digest: ""
+        }.with_computed_digest()
+
+        let q_l2 = std.sync.Shared.share(q_h)
+        let tok_c = provide { RedisQuiescenceParticipant(move q_l2) } {
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_rd_crash"
+                participant_id: pid.clone()
+                fencing: fence_4.clone()
+                persisted_intent: intent_c
+                timeout_ms: 3000
+            })? else { std.test.fail_msg("expected Frozen before simulated crash"); return }
+            recovery_token
+        }
+
+        // Source namespace key count stays 1 (quiescence metadata lives strictly outside source prefix!).
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(target_ns).view_of())?.len() == 1
+        }
+
+        // Brand-new post-restart participant loaded strictly from Redis at generation 5.
+        let restarted_st = QuiescenceState.load_from_redis(cfg, pid, target_ns, 5)?
+        assert restarted_st.frozen
+        let post_h = std.sync.Shared.new_mutex(restarted_st)
+        defer std.sync.Shared.release_mutex(move post_h)
+        let post_l = std.sync.Shared.share(post_h)
+        let fence_5 = mk_fence(target_ns, 5, "holder_recovery")
+        provide { RedisQuiescenceParticipant(move post_l) } {
+            // Reconcile at generation 5 succeeds and returns exact tok_c.
+            let r1 = btm.core.QuiescenceParticipant.reconcile_after_restart(tok_c, fence_5)?
+            assert r1 == .Resumed { token: tok_c.clone() }
+            // Idempotent repeat returns AlreadyResumed bound to exact tok_c.
+            let r2 = btm.core.QuiescenceParticipant.reconcile_after_restart(tok_c, fence_5)?
+            assert r2 == .AlreadyResumed { token: tok_c }
+        }
+    }
+}
+
+// ============================================================================
+// 3. Real ALL-6-TYPES + Binary Payloads (\x00\xff\xfe, empty) + Stream Groups & PEL
+// ============================================================================
+
+test "redis7: all 6 types + binary NUL/0xff/empty payloads + stream groups & PEL full round-trip after staging deletion" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:all6:$nonce:src"
+        let fork_ns = "redis:btmtest:all6:$nonce:fork"
+        let fork_resp2_ns = "redis:btmtest:all6:$nonce:fork2"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+        defer cleanup_test_prefix(cfg, fork_resp2_ns)
+
+        let sp = namespace_key_prefix(src_ns)
+        let bin_key_suffix: Vec<u8> = [0x62, 0x69, 0x6e, 0x00, 0xff, 0xfe, 0x01]
+        let bin_val: Vec<u8> = [0x00, 0xff, 0xfe, 0x01, 0x00, 0x42]
+        let empty_val: Vec<u8> = []
+        let hash_f1: Vec<u8> = [0x66, 0x00, 0xff]
+        let hash_v1: Vec<u8> = [0xfe, 0x00, 0x01]
+        let hash_f2: Vec<u8> = [0x66, 0x01]
+        let list_e1: Vec<u8> = [0x00, 0xaa, 0xff]
+        let list_e2: Vec<u8> = []
+        let list_e3: Vec<u8> = [0xfe, 0x00]
+        let set_m1: Vec<u8> = [0xff, 0x00, 0x01]
+        let set_m2: Vec<u8> = [0x00, 0xfe]
+        let set_m3: Vec<u8> = []
+        let zset_m1: Vec<u8> = [0x7a, 0x00, 0xff]
+        let zset_m2: Vec<u8> = [0x7a, 0xfe, 0x00]
+        let zset_m3: Vec<u8> = [0x7a, 0x01]
+        let stream_key_suffix: Vec<u8> = [0x73, 0x74, 0x72, 0x00, 0xff]
+        let group_a: Vec<u8> = [0x67, 0x72, 0x70, 0x00, 0xfe]
+        let consumer_1: Vec<u8> = [0x77, 0x31, 0x00, 0xff]
+        let consumer_2: Vec<u8> = [0x77, 0x32, 0xfe, 0x01]
+        let consumer_idle: Vec<u8> = std.bytes.of_str("idle-worker")
+        let s_field_bin: Vec<u8> = [0x70, 0x00, 0xff]
+        let s_val_bin: Vec<u8> = [0xff, 0xfe, 0x00, 0x01]
+
+        // Populate ALL SIX Redis data structures with raw binary keys & values in real Redis 7.
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+
+            // 1. String (binary key + binary value, plus empty string value)
+            redis_set_bytes(mut client, prefixed_key(sp.view_of(), bin_key_suffix.view_of()).view_of(), bin_val.view_of())?
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "str:empty").view_of(), empty_val.view_of())?
+
+            // 2. Hash (binary fields & values + empty value)
+            let hkey = prefixed_str_key(sp.view_of(), "hash:main")
+            let _ = redis_cmd(mut client, "HSET", [
+                .Str("HSET"), .Bytes(hkey),
+                .Bytes(hash_f1.clone()), .Bytes(hash_v1.clone()),
+                .Bytes(hash_f2.clone()), .Bytes(empty_val.clone()),
+            ])?
+
+            // 3. List (exact sequence with binary & empty elements)
+            let lkey = prefixed_str_key(sp.view_of(), "list:seq")
+            let _ = redis_cmd(mut client, "RPUSH", [
+                .Str("RPUSH"), .Bytes(lkey),
+                .Bytes(list_e1.clone()), .Bytes(list_e2.clone()), .Bytes(list_e3.clone()),
+            ])?
+
+            // 4. Set (binary & empty members)
+            let skey = prefixed_str_key(sp.view_of(), "set:bag")
+            let _ = redis_cmd(mut client, "SADD", [
+                .Str("SADD"), .Bytes(skey),
+                .Bytes(set_m1.clone()), .Bytes(set_m2.clone()), .Bytes(set_m3.clone()),
+            ])?
+
+            // 5. ZSet (binary members + negative/fractional/positive scores)
+            let zkey = prefixed_str_key(sp.view_of(), "zset:rank")
+            let _ = redis_cmd(mut client, "ZADD", [
+                .Str("ZADD"), .Bytes(zkey),
+                .Str("-12.5"), .Bytes(zset_m1.clone()),
+                .Str("0.25"), .Bytes(zset_m2.clone()),
+                .Str("999.75"), .Bytes(zset_m3.clone()),
+            ])?
+
+            // 6. Stream with 4 entries, binary fields/values, consumer group, ACKed entry,
+            //    2 pending entries on distinct binary consumers with specific RETRYCOUNT & IDLE,
+            //    1 undelivered tail entry (so last-delivered-id != last-generated-id!),
+            //    and 1 idle consumer with 0 pending entries!
+            let stkey = prefixed_key(sp.view_of(), stream_key_suffix.view_of())
+            let _ = redis_cmd(mut client, "XADD 1", [
+                .Str("XADD"), .Bytes(stkey.clone()), .Str("1700000001000-0"),
+                .Bytes(s_field_bin.clone()), .Bytes(s_val_bin.clone()),
+            ])?
+            let _ = redis_cmd(mut client, "XADD 2", [
+                .Str("XADD"), .Bytes(stkey.clone()), .Str("1700000001000-1"),
+                .Str("step"), .Str("acked-entry"),
+            ])?
+            let _ = redis_cmd(mut client, "XADD 3", [
+                .Str("XADD"), .Bytes(stkey.clone()), .Str("1700000001000-2"),
+                .Str("empty_v"), .Bytes([]),
+            ])?
+            let _ = redis_cmd(mut client, "XADD 4", [
+                .Str("XADD"), .Bytes(stkey.clone()), .Str("1700000001000-3"),
+                .Str("tail"), .Str("not-yet-delivered"),
+            ])?
+
+            let _ = redis_cmd(mut client, "XGROUP CREATE", [
+                .Str("XGROUP"), .Str("CREATE"), .Bytes(stkey.clone()),
+                .Bytes(group_a.clone()), .Str("0-0"), .Str("MKSTREAM"),
+            ])?
+            let _ = redis_cmd(mut client, "XGROUP CREATECONSUMER", [
+                .Str("XGROUP"), .Str("CREATECONSUMER"), .Bytes(stkey.clone()),
+                .Bytes(group_a.clone()), .Bytes(consumer_idle.clone()),
+            ])?
+            // Deliver first 3 entries to consumer_1 (leaving entry 4 undelivered!).
+            let _ = redis_cmd(mut client, "XREADGROUP", [
+                .Str("XREADGROUP"), .Str("GROUP"), .Bytes(group_a.clone()),
+                .Bytes(consumer_1.clone()), .Str("COUNT"), .Uint(3),
+                .Str("STREAMS"), .Bytes(stkey.clone()), .Str(">"),
+            ])?
+            // ACK entry 2 (1700000001000-1) so it is NOT pending.
+            let _ = redis_cmd(mut client, "XACK", [
+                .Str("XACK"), .Bytes(stkey.clone()), .Bytes(group_a.clone()), .Str("1700000001000-1"),
+            ])?
+            // Claim entry 1 on consumer_1 with RETRYCOUNT=4 and IDLE=5500ms.
+            let _ = redis_cmd(mut client, "XCLAIM 1", [
+                .Str("XCLAIM"), .Bytes(stkey.clone()), .Bytes(group_a.clone()),
+                .Bytes(consumer_1.clone()), .Uint(0), .Str("1700000001000-0"),
+                .Str("IDLE"), .Uint(5500), .Str("RETRYCOUNT"), .Uint(4), .Str("JUSTID"),
+            ])?
+            // Claim entry 3 on consumer_2 with RETRYCOUNT=2 and IDLE=2500ms.
+            let _ = redis_cmd(mut client, "XCLAIM 3", [
+                .Str("XCLAIM"), .Bytes(stkey.clone()), .Bytes(group_a.clone()),
+                .Bytes(consumer_2.clone()), .Uint(0), .Str("1700000001000-2"),
+                .Str("IDLE"), .Uint(2500), .Str("RETRYCOUNT"), .Uint(2), .Str("JUSTID"),
+            ])?
+
+            // 6b. Empty stream with a consumer group (0 entries, 1 group)
+            let empty_st = prefixed_str_key(sp.view_of(), "stream:empty_with_grp")
+            let _ = redis_cmd(mut client, "XGROUP CREATE empty", [
+                .Str("XGROUP"), .Str("CREATE"), .Bytes(empty_st),
+                .Str("empty_grp"), .Str("0-0"), .Str("MKSTREAM"),
+            ])?
+        }
+
+        // Capture into temporary staging directory, read published bytes, then DESTROY staging dir
+        // to prove restore reads SOLELY from verified PublishedBytes!
+        let owner = mk_owner("owner_all6", "run_all6_01", .Some("fk_all6_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_all6_001")?
+        let captured_at: u64 = 1_735_200_800_000
+        let pub_mat: btm.core.MaterializedArtifact = {
+            let stage_tmp = std.r#test.TempDir.with_prefix("btm-redis-all6-stage-")?
+            defer stage_tmp.close_quiet()
+
+            let cap_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+                service_name: "redis-all6"
+                source_namespace: src_ns.clone()
+                staging_base_dir: stage_tmp.path()
+                connection: cfg.clone()
+                initial_generation: 2
+            })?)
+            defer std.sync.Shared.release_mutex(move cap_h)
+            let cap_l = std.sync.Shared.share(cap_h)
+            provide { RedisServiceAdapter(move cap_l) } {
+                let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    service_name: "redis-all6"
+                    kind: .Redis
+                    source_namespace: src_ns.clone()
+                    staging_destination: mk_dest(.StagingDir, "stage:all6:$nonce", src_ns, owner, 2)
+                    fencing: mk_fence(src_ns, 2, "holder_all6")
+                    captured_at_ms: captured_at
+                    required: true
+                })? else { std.test.fail_msg("expected Captured for all-6-types"); return }
+                assert btm.core.ServiceAdapter.validate_fixture(artifact)?.valid
+                materialize_staged(stage_tmp.path(), cp_id, artifact, "lease_all6", 2)?
+            }
+        }
+
+        // Brand-new adapter with an EMPTY fresh staging dir restores solely from pub_mat!
+        let post_tmp = std.r#test.TempDir.with_prefix("btm-redis-all6-post-")?
+        defer post_tmp.close_quiet()
+        let res_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-all6"
+            source_namespace: src_ns.clone()
+            staging_base_dir: post_tmp.path()
+            connection: cfg.clone()
+            initial_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move res_h)
+        let res_l = std.sync.Shared.share(res_h)
+        provide { RedisServiceAdapter(move res_l) } {
+            let out = btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-all6"
+                kind: .Redis
+                materialized: pub_mat.clone()
+                destination: mk_dest(.RedisNamespace, fork_ns, src_ns, owner, 3)
+                fencing: mk_fence(src_ns, 3, "holder_all6")
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 500
+            })?
+            assert out is .Restored { .. }
+        }
+
+        // Verify EVERY SINGLE KEY, BINARY BYTE, SCORE, GROUP, CONSUMER, AND PEL ENTRY directly in Redis 7!
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+            let fp = namespace_key_prefix(fork_ns)
+
+            // 1. Binary string & empty string
+            assert redis_get_bytes(mut client, prefixed_key(fp.view_of(), bin_key_suffix.view_of()).view_of())? == .Some(bin_val.clone())
+            assert redis_get_bytes(mut client, prefixed_str_key(fp.view_of(), "str:empty").view_of())? == .Some(empty_val.clone())
+
+            // 2. Hash
+            let h_rec = capture_single_key(mut client, prefixed_str_key(fp.view_of(), "hash:main").view_of(), std.bytes.of_str("hash:main"), captured_at, [])?
+            let .Captured { record: hr } = h_rec else { std.test.fail_msg("expected hash captured"); return }
+            let .Hash { entries: h_entries } = hr.value else { std.test.fail_msg("expected Hash"); return }
+            assert h_entries.len() == 2
+            assert h_entries[0] == BinaryFieldValue { field: hash_f1, value: hash_v1 }
+            assert h_entries[1] == BinaryFieldValue { field: hash_f2, value: empty_val }
+
+            // 3. List (exact order!)
+            let l_rec = capture_single_key(mut client, prefixed_str_key(fp.view_of(), "list:seq").view_of(), std.bytes.of_str("list:seq"), captured_at, [])?
+            let .Captured { record: lr } = l_rec else { std.test.fail_msg("expected list captured"); return }
+            let .List { items: l_items } = lr.value else { std.test.fail_msg("expected List"); return }
+            assert l_items == [list_e1, list_e2, list_e3]
+
+            // 4. Set
+            let s_rec = capture_single_key(mut client, prefixed_str_key(fp.view_of(), "set:bag").view_of(), std.bytes.of_str("set:bag"), captured_at, [])?
+            let .Captured { record: sr } = s_rec else { std.test.fail_msg("expected set captured"); return }
+            let .Set { members: s_members } = sr.value else { std.test.fail_msg("expected Set"); return }
+            assert s_members.len() == 3
+            assert s_members[0] == set_m3
+            assert s_members[1] == set_m2
+            assert s_members[2] == set_m1
+
+            // 5. ZSet (exact scores & binary members!)
+            let z_rec = capture_single_key(mut client, prefixed_str_key(fp.view_of(), "zset:rank").view_of(), std.bytes.of_str("zset:rank"), captured_at, [])?
+            let .Captured { record: zr } = z_rec else { std.test.fail_msg("expected zset captured"); return }
+            let .ZSet { entries: z_entries } = zr.value else { std.test.fail_msg("expected ZSet"); return }
+            assert z_entries.len() == 3
+            assert z_entries[0] == ZSetMemberScore { member: zset_m1, score_str: "-12.5" }
+            assert z_entries[1] == ZSetMemberScore { member: zset_m2, score_str: "0.25" }
+            assert z_entries[2] == ZSetMemberScore { member: zset_m3, score_str: "999.75" }
+
+            // 6. Stream: verify entries, consumer group, last-delivered-id, entries-read,
+            //    consumers (no temporary seed consumer!), AND XPENDING owner/delivery_count/idle!
+            let f_stkey = prefixed_key(fp.view_of(), stream_key_suffix.view_of())
+            let st_rec = capture_single_key(mut client, f_stkey.view_of(), stream_key_suffix.view_of(), captured_at, [])?
+            let .Captured { record: str_r } = st_rec else { std.test.fail_msg("expected stream captured"); return }
+            let .Stream { stream: sd } = str_r.value else { std.test.fail_msg("expected Stream"); return }
+            assert sd.entries.len() == 4
+            assert sd.entries[0].id == "1700000001000-0"
+            assert sd.entries[0].fields == [BinaryFieldValue { field: s_field_bin, value: s_val_bin }]
+            assert sd.entries[2].id == "1700000001000-2"
+            assert sd.entries[2].fields == [BinaryFieldValue { field: std.bytes.of_str("empty_v"), value: [] }]
+            assert sd.entries[3].id == "1700000001000-3"
+            assert sd.last_generated_id == "1700000001000-3"
+
+            assert sd.groups.len() == 1
+            let g = sd.groups[0]
+            assert g.name == group_a
+            assert g.last_delivered_id == "1700000001000-2"
+            assert g.entries_read == .Some(3)
+            // Verify NO temporary __btm_pel_seed__ consumer leaked into XINFO CONSUMERS!
+            assert g.consumers.len() == 3
+            for c_name in g.consumers {
+                assert !bytes_eq(c_name.view_of(), "__btm_pel_seed__")
+            }
+            // Verify exact XPENDING entries (entry 2 was ACKed so only entries 1 & 3 are pending!).
+            assert g.pending.len() == 2
+            assert g.pending[0].entry_id == "1700000001000-0"
+            assert g.pending[0].consumer == consumer_1
+            assert g.pending[0].delivery_count == 4
+            assert g.pending[0].idle_ms >= 5000
+            assert g.pending[1].entry_id == "1700000001000-2"
+            assert g.pending[1].consumer == consumer_2
+            assert g.pending[1].delivery_count == 2
+            assert g.pending[1].idle_ms >= 2000
+
+            // 6b. Verify empty stream with group restored cleanly!
+            let f_est = prefixed_str_key(fp.view_of(), "stream:empty_with_grp")
+            let est_rec = capture_single_key(mut client, f_est.view_of(), std.bytes.of_str("stream:empty_with_grp"), captured_at, [])?
+            let .Captured { record: estr } = est_rec else { std.test.fail_msg("expected empty stream captured"); return }
+            let .Stream { stream: esd } = estr.value else { std.test.fail_msg("expected empty Stream"); return }
+            assert esd.entries.is_empty()
+            assert esd.groups.len() == 1
+            assert esd.groups[0].name == std.bytes.of_str("empty_grp")
+        }
+
+        // Also verify RESP2 wire protocol compatibility for both capture & restore on real Redis 7!
+        let cfg_resp2 = test_redis_config(.Resp2)?
+        let r2_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-all6-resp2"
+            source_namespace: src_ns.clone()
+            staging_base_dir: post_tmp.path()
+            connection: cfg_resp2.clone()
+            initial_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move r2_h)
+        let r2_l = std.sync.Shared.share(r2_h)
+        provide { RedisServiceAdapter(move r2_l) } {
+            let .Captured { artifact: r2_art, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-all6-resp2"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:all6:resp2:$nonce", src_ns, owner, 3)
+                fencing: mk_fence(src_ns, 3, "holder_r2")
+                captured_at_ms: captured_at
+                required: true
+            })? else { std.test.fail_msg("expected Captured over RESP2"); return }
+            let r2_mat = materialize_staged(post_tmp.path(), cp_id, r2_art, "lease_r2", 3)?
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id
+                service_name: "redis-all6-resp2"
+                kind: .Redis
+                materialized: r2_mat
+                destination: mk_dest(.RedisNamespace, fork_resp2_ns, src_ns, owner, 3)
+                fencing: mk_fence(src_ns, 3, "holder_r2")
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 100
+            })? is .Restored { .. }
+        }
+    }
+}
+
+// ============================================================================
+// 4. Real TTL, Expiration-During-Capture (-2 / ExpiredAtCapture) & Elapsed-Time Restore
+// ============================================================================
+
+test "redis7: TTL persistence, expiration-during-capture (-2), elapsed-time omission, remaining PTTL, and clock underflow" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:ttl:$nonce:src"
+        let fork_mid = "redis:btmtest:ttl:$nonce:fmid"
+        let fork_late = "redis:btmtest:ttl:$nonce:flate"
+        let fork_underflow = "redis:btmtest:ttl:$nonce:funder"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_mid)
+        defer cleanup_test_prefix(cfg, fork_late)
+        defer cleanup_test_prefix(cfg, fork_underflow)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-ttl-")?
+        defer tmp.close_quiet()
+
+        let sp = namespace_key_prefix(src_ns)
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+
+            // Key 1: Persistent (PTTL == -1)
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "k:persist").view_of(), "stays_forever")?
+            // Key 2: Short TTL (6000ms) -> will expire when restore_at_ms advances by 10_000ms,
+            //        and stay alive with bounded positive PTTL when restore_at_ms advances by 2_000ms!
+            redis_set_bytes_px(mut client, prefixed_str_key(sp.view_of(), "k:short").view_of(), "ephemeral_6s", 6_000)?
+            // Key 3: Longer TTL (40_000ms) -> still alive at +10_000ms with remaining <= 30_000ms!
+            redis_set_bytes_px(mut client, prefixed_str_key(sp.view_of(), "k:long").view_of(), "ephemeral_40s", 40_000)?
+            // Key 4: Key that expires between discovery and capture (using PEXPIREAT in the past
+            //        so Redis expires it immediately and deterministically with PTTL == -2!).
+            let dying_key = prefixed_str_key(sp.view_of(), "k:dying_between_scan_and_capture")
+            redis_set_bytes_px(mut client, dying_key.view_of(), "gone_soon", 5_000)?
+            let _ = redis_cmd(mut client, "PEXPIREAT", [.Str("PEXPIREAT"), .Bytes(dying_key.clone()), .Uint(1)])?
+            assert redis_pttl(mut client, dying_key.view_of())? == -2
+            // Prove capture_single_key classifies a key that expired between discovery and capture
+            // as ExpiredAtCapture (never coercing to persistent 0 or failing capture)!
+            let dying_res = capture_single_key(
+                mut client,
+                dying_key.view_of(),
+                std.bytes.of_str("k:dying_between_scan_and_capture"),
+                1_735_200_900_000,
+                [],
+            )?
+            assert dying_res == .ExpiredAtCapture
+        }
+
+        let owner = mk_owner("owner_ttl", "run_ttl_01", .Some("fk_ttl_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_ttl_0001")?
+        let captured_at: u64 = 1_735_200_900_000
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-ttl"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+        let adapter_l = std.sync.Shared.share(adapter_h)
+        let fence = mk_fence(src_ns, 2, "holder_ttl")
+
+        provide { RedisServiceAdapter(move adapter_l) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-ttl"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:ttl:$nonce", src_ns, owner, 2)
+                fencing: fence.clone()
+                captured_at_ms: captured_at
+                required: true
+            })? else { std.test.fail_msg("expected Captured for TTL test"); return }
+
+            let mat = materialize_staged(tmp.path(), cp_id, artifact, "lease_ttl", 2)?
+
+            // A. Clock underflow (`restore_at_ms < captured_at_ms`) MUST fail closed without writing any keys!
+            let under_res = try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-ttl"
+                kind: .Redis
+                materialized: mat.clone()
+                destination: mk_dest(.RedisNamespace, fork_underflow, src_ns, owner, 2)
+                fencing: fence.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at - 1
+            })
+            assert under_res is .Err(.InvalidInput { .. })
+
+            // B. Restore at +2_000ms: k:persist persistent (-1), k:short alive with 0 < PTTL <= 4_000ms,
+            //    k:long alive with 0 < PTTL <= 38_000ms!
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-ttl"
+                kind: .Redis
+                materialized: mat.clone()
+                destination: mk_dest(.RedisNamespace, fork_mid, src_ns, owner, 2)
+                fencing: fence.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 2_000
+            })? is .Restored { .. }
+
+            // C. Restore at +10_000ms: k:short expired (elapsed >= 6000ms -> OMITTED cleanly, NOT persistent!),
+            //    k:persist stays persistent (-1), k:long alive with 0 < PTTL <= 30_000ms!
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id
+                service_name: "redis-ttl"
+                kind: .Redis
+                materialized: mat
+                destination: mk_dest(.RedisNamespace, fork_late, src_ns, owner, 2)
+                fencing: fence
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 10_000
+            })? is .Restored { .. }
+        }
+
+        // Verify live Redis 7 state for all three restore targets!
+        let client = require_real_redis(cfg)?
+        defer client.close()
+
+        // Underflow target received ZERO keys.
+        assert redis_scan_prefix(mut client, namespace_key_prefix(fork_underflow).view_of())?.is_empty()
+
+        // +2_000ms fork checks:
+        let fm = namespace_key_prefix(fork_mid)
+        assert redis_pttl(mut client, prefixed_str_key(fm.view_of(), "k:persist").view_of())? == -1
+        let mid_short_pttl = redis_pttl(mut client, prefixed_str_key(fm.view_of(), "k:short").view_of())?
+        assert mid_short_pttl > 0 && mid_short_pttl <= 4_000
+        let mid_long_pttl = redis_pttl(mut client, prefixed_str_key(fm.view_of(), "k:long").view_of())?
+        assert mid_long_pttl > 0 && mid_long_pttl <= 38_000
+        assert !redis_exists(mut client, prefixed_str_key(fm.view_of(), "k:dying_between_scan_and_capture").view_of())?
+
+        // +10_000ms fork checks: k:short MUST BE OMITTED (never restored as persistent!).
+        let fl = namespace_key_prefix(fork_late)
+        assert redis_pttl(mut client, prefixed_str_key(fl.view_of(), "k:persist").view_of())? == -1
+        assert !redis_exists(mut client, prefixed_str_key(fl.view_of(), "k:short").view_of())?
+        let late_long_pttl = redis_pttl(mut client, prefixed_str_key(fl.view_of(), "k:long").view_of())?
+        assert late_long_pttl > 0 && late_long_pttl <= 30_000
+    }
+}
+
+// ============================================================================
+// 5. Real Unsupported Required State Refusal (Never Silently Drop!)
+// ============================================================================
+
+test "redis7: unsupported required state in live Redis refuses capture cleanly instead of silently dropping" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:unsup:$nonce:src"
+        defer cleanup_test_prefix(cfg, src_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-unsup-")?
+        defer tmp.close_quiet()
+
+        // Seed a supported string key AND a key whose Redis type is marked unsupported by policy.
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "ok:key").view_of(), "ok")?
+            let _ = redis_cmd(mut client, "ZADD", [
+                .Str("ZADD"),
+                .Bytes(prefixed_str_key(sp.view_of(), "unsupported:key")),
+                .Str("1.0"),
+                .Str("m1"),
+            ])?
+        }
+
+        let owner = mk_owner("owner_unsup", "run_unsup_01", .None)
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_unsup_01")?
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-unsup"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+            unsupported_types: ["zset"]
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+        let adapter_l = std.sync.Shared.share(adapter_h)
+
+        provide { RedisServiceAdapter(move adapter_l) } {
+            let cap = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id
+                service_name: "redis-unsup"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:unsup:$nonce", src_ns, owner, 2)
+                fencing: mk_fence(src_ns, 2, "holder_unsup")
+                captured_at_ms: 1_735_200_950_000
+                required: true
+            })?
+            assert cap is .RefusedUnsupportedState { required: true, .. }
+        }
+        // Staging dir must remain completely empty (zero partial artifact written!).
+        assert std.sys.Fs.list(tmp.path())?.is_empty()
+    }
+}
+
+// ============================================================================
+// 6. Real Multi-Fork Isolation, Ownership Handoff, Drift, Ownership-Lost & Owned-Only Cleanup
+// ============================================================================
+
+test "redis7: multi-fork isolation, handoff, ownership-lost, foreign refusal, drift refusal, and owned-only cleanup" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:iso:$nonce:src"
+        let fork1_ns = "redis:btmtest:iso:$nonce:fork1"
+        let fork2_ns = "redis:btmtest:iso:$nonce:fork2"
+        let foreign_ns = "redis:btmtest:iso:$nonce:foreign"
+        let drift_ns = "redis:btmtest:iso:$nonce:drift"
+        let lost_ns = "redis:btmtest:iso:$nonce:lost"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork1_ns)
+        defer cleanup_test_prefix(cfg, fork2_ns)
+        defer cleanup_test_prefix(cfg, foreign_ns)
+        defer cleanup_test_prefix(cfg, drift_ns)
+        defer cleanup_test_prefix(cfg, lost_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-iso-")?
+        defer tmp.close_quiet()
+
+        // Seed source namespace AND foreign namespace (no __btm_owner__ key!).
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "item:1").view_of(), "source_original")?
+            let _ = redis_cmd(mut client, "HSET", [
+                .Str("HSET"), .Bytes(prefixed_str_key(sp.view_of(), "cart:1")),
+                .Str("qty"), .Str("2"),
+            ])?
+            let fp = namespace_key_prefix(foreign_ns)
+            redis_set_bytes(mut client, prefixed_str_key(fp.view_of(), "prod:secret").view_of(), "do_not_delete")?
+        }
+
+        let owner_a = mk_owner("owner_iso_a", "run_iso_01", .Some("fk_iso_0001"))
+        let owner_b = mk_owner("owner_iso_b", "run_iso_02", .Some("fk_iso_0002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_iso_0001")?
+        let captured_at: u64 = 1_735_201_000_000
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-iso"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 3
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+        let adapter_l = std.sync.Shared.share(adapter_h)
+        let fence_3 = mk_fence(src_ns, 3, "holder_iso")
+
+        provide { RedisServiceAdapter(move adapter_l) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-iso"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:iso:$nonce", src_ns, owner_a, 3)
+                fencing: fence_3.clone()
+                captured_at_ms: captured_at
+                required: true
+            })? else { std.test.fail_msg("expected Captured for iso test"); return }
+            let mat = materialize_staged(tmp.path(), cp_id, artifact, "lease_iso", 3)?
+
+            // A. Restore independently into fork1 and fork2 with sentinels.
+            let s1 = btm.core.IsolationSentinel {
+                sentinel_key: "btm:sentinel"
+                expected_value: "fork1_ok"
+                source_identity: src_ns.clone()
+                fork_identity: fork1_ns.clone()
+            }
+            let s2 = btm.core.IsolationSentinel {
+                sentinel_key: "btm:sentinel"
+                expected_value: "fork2_ok"
+                source_identity: src_ns.clone()
+                fork_identity: fork2_ns.clone()
+            }
+            let dest_f1 = mk_dest(.RedisNamespace, fork1_ns, src_ns, owner_a, 3)
+            let dest_f2 = mk_dest(.RedisNamespace, fork2_ns, src_ns, owner_b, 3)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: dest_f1.clone(), fencing: fence_3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100,
+                sentinel: .Some(s1.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: dest_f2.clone(), fencing: fence_3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100,
+                sentinel: .Some(s2.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+
+            // Mutate fork1 and fork2 independently in live Redis!
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let p1 = namespace_key_prefix(fork1_ns)
+                let p2 = namespace_key_prefix(fork2_ns)
+                redis_set_bytes(mut c, prefixed_str_key(p1.view_of(), "item:1").view_of(), "fork1_mutated")?
+                redis_set_bytes(mut c, prefixed_str_key(p2.view_of(), "item:1").view_of(), "fork2_mutated")?
+                redis_set_bytes(mut c, prefixed_str_key(p1.view_of(), "only:in:fork1").view_of(), "x")?
+                // Verify source is 100% untouched & forks don't bleed into each other!
+                let sp = namespace_key_prefix(src_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(sp.view_of(), "item:1").view_of())? == .Some(std.bytes.of_str("source_original"))
+                assert !redis_exists(mut c, prefixed_str_key(sp.view_of(), "only:in:fork1").view_of())?
+                assert !redis_exists(mut c, prefixed_str_key(p2.view_of(), "only:in:fork1").view_of())?
+            }
+            assert btm.core.ServiceAdapter.verify_isolation(s1, fence_3)?.verified
+            assert btm.core.ServiceAdapter.verify_isolation(s2, fence_3)?.verified
+
+            // B. Foreign namespace (no __btm_owner__): restore refused AND cleanup refused with 0 keys deleted!
+            let foreign_dest = mk_dest(.RedisNamespace, foreign_ns, src_ns, owner_a, 3)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: foreign_dest.clone(), fencing: fence_3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .RefusedDestinationOccupied { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: foreign_dest.ownership
+                fencing: fence_3.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let fp = namespace_key_prefix(foreign_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(fp.view_of(), "prod:secret").view_of())? == .Some(std.bytes.of_str("do_not_delete"))
+            }
+
+            // C. Ownership-drifted namespace: restore drift_ns, tamper live __btm_owner__ in Redis,
+            //    verify cleanup_owned refuses WITHOUT deleting a single key!
+            let dest_drift = mk_dest(.RedisNamespace, drift_ns, src_ns, owner_a, 3)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: dest_drift.clone(), fencing: fence_3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .Restored { .. }
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let dp = namespace_key_prefix(drift_ns)
+                let drifted_marker = btm.core.OwnershipMarker {
+                    owner: owner_b.clone()
+                    ..dest_drift.ownership.clone()
+                }
+                write_live_ownership_marker(mut c, dp.view_of(), drifted_marker)?
+            }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: dest_drift.ownership
+                fencing: fence_3.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let dp = namespace_key_prefix(drift_ns)
+                assert redis_exists(mut c, prefixed_str_key(dp.view_of(), "item:1").view_of())?
+            }
+
+            // D. Ownership-lost refusal: restore lost_ns, mark ownership_lost=true ->
+            //    strictly-higher-gen handoff MUST return RefusedOwnershipLost (preserving gen=3!)
+            //    and cleanup_owned MUST return CleanupOutcome.OwnershipLost without deleting keys!
+            let dest_lost_3 = mk_dest(.RedisNamespace, lost_ns, src_ns, owner_a, 3)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: dest_lost_3.clone(), fencing: fence_3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .Restored { .. }
+            std.sync.Shared.with_mutex(adapter_h) { mut st =>
+                st.mark_ownership_lost(lost_ns)
+            }
+            let dest_lost_4 = mk_dest(.RedisNamespace, lost_ns, src_ns, owner_b, 4)
+            let fence_4 = mk_fence(src_ns, 4, "holder_iso")
+            let lost_handoff = btm.core.OwnershipHandoff {
+                previous_ownership: dest_lost_3.ownership.clone()
+                new_ownership: dest_lost_4.ownership.clone()
+                handoff_reason: "attempt handoff over ownership-lost namespace"
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-iso", kind: .Redis,
+                materialized: mat.clone(), destination: dest_lost_4, fencing: fence_4.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100,
+                ownership_handoff: .Some(lost_handoff)
+            })? is .RefusedOwnershipLost { .. }
+            // Generation stayed 3 (was NOT bumped by refused handoff!).
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: dest_lost_3.ownership
+                fencing: fence_3.clone()
+            })? is .OwnershipLost { .. }
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let lp = namespace_key_prefix(lost_ns)
+                assert redis_exists(mut c, prefixed_str_key(lp.view_of(), "item:1").view_of())?
+            }
+
+            // E. Verified strictly-higher-gen OwnershipHandoff on healthy fork1 succeeds,
+            //    replaces fork1's mutated state back to snapshot, and advances generation to 4!
+            let dest_f1_gen4 = mk_dest(.RedisNamespace, fork1_ns, src_ns, owner_b, 4)
+            let ok_handoff = btm.core.OwnershipHandoff {
+                previous_ownership: dest_f1.ownership.clone()
+                new_ownership: dest_f1_gen4.ownership.clone()
+                handoff_reason: "verified gen+1 ownership handoff to owner_b"
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id, service_name: "redis-iso", kind: .Redis,
+                materialized: mat, destination: dest_f1_gen4.clone(), fencing: fence_4.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 200,
+                ownership_handoff: .Some(ok_handoff)
+            })? is .Restored { .. }
+            // Old gen=3 fence is now stale!
+            assert (try btm.core.ServiceAdapter.verify_isolation(s1, fence_3)) is .Err(.StaleGeneration { .. })
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let p1 = namespace_key_prefix(fork1_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(p1.view_of(), "item:1").view_of())? == .Some(std.bytes.of_str("source_original"))
+                assert !redis_exists(mut c, prefixed_str_key(p1.view_of(), "only:in:fork1").view_of())?
+            }
+
+            // F. Owned-only cleanup of fork1 removes ONLY fork1:* keys (leaving source & fork2 intact!).
+            let clean_f1 = btm.core.CleanupRequest { ownership: dest_f1_gen4.ownership, fencing: fence_4 }
+            assert btm.core.ServiceAdapter.cleanup_owned(clean_f1)? is .Cleaned { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(clean_f1)? is .AlreadyCleaned { .. }
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                assert redis_scan_prefix(mut c, namespace_key_prefix(fork1_ns).view_of())?.is_empty()
+                assert redis_get_bytes(mut c, prefixed_str_key(namespace_key_prefix(src_ns).view_of(), "item:1").view_of())? == .Some(std.bytes.of_str("source_original"))
+                assert redis_get_bytes(mut c, prefixed_str_key(namespace_key_prefix(fork2_ns).view_of(), "item:1").view_of())? == .Some(std.bytes.of_str("fork2_mutated"))
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 7. Real Corrupted / Tampered Artifact Bytes Refusal (IntegrityFailed)
+// ============================================================================
+
+test "redis7: tampered, empty, corrupt JSON, and tampered staged artifact bytes fail closed with IntegrityFailed" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:corrupt:$nonce:src"
+        let fork_ns = "redis:btmtest:corrupt:$nonce:fork"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-corrupt-")?
+        defer tmp.close_quiet()
+
+        {
+            let client = require_real_redis(cfg)?
+            defer client.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut client, prefixed_str_key(sp.view_of(), "k:good").view_of(), "authentic_val")?
+        }
+
+        let owner = mk_owner("owner_corr", "run_corr_01", .Some("fk_corr_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_corr_001")?
+        let captured_at: u64 = 1_735_201_100_000
+        let fence = mk_fence(src_ns, 2, "holder_corr")
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-corr"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+        let adapter_l = std.sync.Shared.share(adapter_h)
+
+        provide { RedisServiceAdapter(move adapter_l) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-corr"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:corr:$nonce", src_ns, owner, 2)
+                fencing: fence.clone()
+                captured_at_ms: captured_at
+                required: true
+            })? else { std.test.fail_msg("expected Captured"); return }
+
+            let authentic_bytes = read_staged_artifact_bytes(tmp.path(), artifact)?
+            let dest = mk_dest(.RedisNamespace, fork_ns, src_ns, owner, 2)
+
+            // 1. Single-byte tampered payload (SHA-256 mismatch) -> IntegrityFailed!
+            let tampered_bytes = authentic_bytes.clone()
+            let last_i = tampered_bytes.len() - 1
+            tampered_bytes[last_i] = if tampered_bytes[last_i] == ' ' { '}' } else { ' ' }
+            let tampered_mat = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact: artifact.clone()
+                source: .PublishedBytes { bytes: tampered_bytes }
+                lease_id: "lease_corr_1"
+                store_generation: 2
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-corr", kind: .Redis,
+                materialized: tampered_mat, destination: dest.clone(), fencing: fence.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .IntegrityFailed { .. }
+
+            // 2. Empty bytes -> IntegrityFailed!
+            let empty_mat = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact: artifact.clone()
+                source: .PublishedBytes { bytes: [] }
+                lease_id: "lease_corr_2"
+                store_generation: 2
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-corr", kind: .Redis,
+                materialized: empty_mat, destination: dest.clone(), fencing: fence.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .IntegrityFailed { .. }
+
+            // 3. Valid SHA-256 over corrupt non-JSON bytes -> IntegrityFailed!
+            let bad_json = std.bytes.of_str("{corrupt_not_a_snapshot}")
+            let bad_d = btm.core.sha256_hex_digest(bad_json.view_of())
+            let bad_sz = bad_json.len()
+            let bad_art = btm.core.ArtifactEntry {
+                relative_path: "services/bad.json"
+                digest: bad_d.clone()
+                size_bytes: bad_sz
+                locator: .StagedBlob {
+                    staging_root_id: "stage:corr:bad"
+                    relative_path: "services/bad.json"
+                    content_digest: bad_d
+                    size_bytes: bad_sz
+                }
+                ..artifact.clone()
+            }
+            let bad_json_mat = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact: bad_art
+                source: .PublishedBytes { bytes: bad_json }
+                lease_id: "lease_corr_3"
+                store_generation: 2
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-corr", kind: .Redis,
+                materialized: bad_json_mat, destination: dest.clone(), fencing: fence.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .IntegrityFailed { .. }
+
+            // 4. Valid outer artifact SHA-256 over snapshot whose inner value was altered without
+            //    matching per-key payload_digest -> IntegrityFailed!
+            let inner_tampered_str = authentic_bytes.to_str()?.replace(
+                encode_b64("authentic_val"),
+                encode_b64("swapped_value"),
+            )
+            let inner_bytes = std.bytes.of_str(inner_tampered_str)
+            let inner_d = btm.core.sha256_hex_digest(inner_bytes.view_of())
+            let inner_sz = inner_bytes.len()
+            let inner_art = btm.core.ArtifactEntry {
+                relative_path: "services/inner_bad.json"
+                digest: inner_d.clone()
+                size_bytes: inner_sz
+                locator: .StagedBlob {
+                    staging_root_id: "stage:corr:inner"
+                    relative_path: "services/inner_bad.json"
+                    content_digest: inner_d
+                    size_bytes: inner_sz
+                }
+                ..artifact.clone()
+            }
+            let inner_mat = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact: inner_art
+                source: .PublishedBytes { bytes: inner_bytes }
+                lease_id: "lease_corr_4"
+                store_generation: 2
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id, service_name: "redis-corr", kind: .Redis,
+                materialized: inner_mat, destination: dest, fencing: fence,
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })? is .IntegrityFailed { .. }
+
+            // 5. Tampering staged file on disk causes validate_fixture to report valid: false!
+            let .StagedBlob { staging_root_id, relative_path, .. } = artifact.locator else {
+                std.test.fail_msg("expected StagedBlob"); return
+            }
+            let staged_path = staged_artifact_path(tmp.path(), staging_root_id, relative_path)?
+            std.sys.Fs.write(staged_path, std.bytes.of_str("corrupted-on-disk"))?
+            assert !btm.core.ServiceAdapter.validate_fixture(artifact)?.valid
+        }
+
+        // Confirm zero keys were ever written into fork_ns across all IntegrityFailed attempts!
+        let verify_c = require_real_redis(cfg)?
+        defer verify_c.close()
+        assert redis_scan_prefix(mut verify_c, namespace_key_prefix(fork_ns).view_of())?.is_empty()
+    }
+}
+
+// ============================================================================
+// 8. Loud Unreachable Failure Check (NEVER Silently Skips!)
+// ============================================================================
+
+test "redis7: unreachable Redis endpoint fails loudly with AdapterError.Unavailable" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let unreachable_cfg = ConnectionConfig {
+            host: "127.0.0.1"
+            port: 1
+            connect_timeout_ms: 1_000
+            read_timeout_ms: 1_000
+            write_timeout_ms: 1_000
+        }
+        match try connect_redis(unreachable_cfg) {
+            .Ok(client) => {
+                client.close()
+                std.test.fail_msg("expected Unavailable on closed port")
+            }
+            .Err(err) => assert err is .Unavailable { provider: "redis", .. }
+        }
+    }
+}

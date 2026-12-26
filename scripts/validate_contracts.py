@@ -147,6 +147,14 @@ def validate_against_schema(
                     f"number {instance} < minimum {schema['minimum']}",
                 )
             )
+        if "maximum" in schema and instance > schema["maximum"]:
+            errors.append(
+                SchemaError(
+                    path,
+                    "maximum",
+                    f"number {instance} > maximum {schema['maximum']}",
+                )
+            )
 
     if isinstance(instance, list):
         if "minItems" in schema and len(instance) < schema["minItems"]:
@@ -169,6 +177,20 @@ def validate_against_schema(
             for idx, item in enumerate(instance):
                 errors.extend(
                     validate_against_schema(item, schema["items"], root_schema, f"{path}[{idx}]")
+                )
+        if "contains" in schema:
+            sub = schema["contains"]
+            matched = any(
+                len(validate_against_schema(item, sub, root_schema, f"{path}[{idx}]")) == 0
+                for idx, item in enumerate(instance)
+            )
+            if not matched:
+                errors.append(
+                    SchemaError(
+                        path,
+                        "contains",
+                        "array does not contain any matching item",
+                    )
                 )
 
     if isinstance(instance, dict):
@@ -205,6 +227,17 @@ def validate_against_schema(
                         validate_against_schema(value, ap, root_schema, f"{path}.{key}")
                     )
 
+    if "not" in schema:
+        sub_errors = validate_against_schema(instance, schema["not"], root_schema, path)
+        if not sub_errors:
+            errors.append(
+                SchemaError(
+                    path,
+                    "not",
+                    "value matched forbidden `not` subschema",
+                )
+            )
+
     if "allOf" in schema:
         for sub in schema["allOf"]:
             errors.extend(validate_against_schema(instance, sub, root_schema, path))
@@ -228,6 +261,12 @@ def classify_error(err: SchemaError) -> str:
         return "invalid_contract"
     if err.path == "$.product" and err.keyword == "const":
         return "invalid_product"
+    if err.path == "$.command" and err.keyword == "const" and err.detail == "verify":
+        return "unexpected_verdict"
+    if err.path == "$.status" and err.keyword == "const" and err.detail == "ok":
+        return "pass_requires_ok_status"
+    if err.path == "$.missing_evidence" and err.keyword == "not":
+        return "pass_with_blocking_evidence"
     if err.path == "$.ok" and err.keyword == "const":
         return "status_ok_mismatch"
     if err.path == "$.verdict" and err.keyword == "required":
@@ -240,7 +279,7 @@ def classify_error(err: SchemaError) -> str:
         return "missing_required_field"
     if err.keyword == "additionalProperties":
         return "unknown_field"
-    if err.keyword in {"minimum", "minLength", "pattern", "type", "enum"}:
+    if err.keyword in {"minimum", "maximum", "minLength", "pattern", "type", "enum"}:
         return "invalid_field"
     return err.keyword
 

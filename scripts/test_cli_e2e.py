@@ -2,7 +2,8 @@
 """End-to-end subprocess integration tests for the compiled bdev-tm binary.
 
 Verifies real stdout, stderr, exit codes, JSON schema conformance, malformed
-flags, explicit non-mutating refusals, and absence of filesystem mutations.
+flags (including control characters and ANSI escapes), explicit non-mutating
+refusals, and absence of filesystem mutations.
 """
 
 from __future__ import annotations
@@ -201,6 +202,40 @@ def main() -> int:
             assert env["ok"] is False
             assert len(env["errors"]) == 1
             assert env["errors"][0]["code"] == "INVALID_ARGUMENT"
+            checks += 1
+
+        # 5. Malformed args containing control chars (\n, \t, \r) and ANSI escapes (\x1b[31m)
+        control_inputs = [
+            "--bad\nflag",
+            "--bad\tflag",
+            "--bad\rflag",
+            "\x1b[31m--ansi-flag\x1b[0m",
+            "bad\ncmd",
+            "--format=bad\nval",
+        ]
+        for bad_arg in control_inputs:
+            proc_txt = run_bdev(binary, [bad_arg], workdir)
+            assert proc_txt.returncode == 2, f"{bad_arg!r}: expected exit 2, got {proc_txt.returncode}"
+            assert proc_txt.stdout == "", f"{bad_arg!r}: expected empty stdout"
+            assert "INVALID_ARGUMENT" in proc_txt.stderr
+            assert "\x1b" not in proc_txt.stderr, f"{bad_arg!r}: raw ANSI ESC leaked into stderr"
+            checks += 1
+
+            proc_json = run_bdev(binary, ["--json", bad_arg], workdir)
+            assert proc_json.returncode == 2, (
+                f"--json {bad_arg!r}: expected exit 2, got {proc_json.returncode}, stderr={proc_json.stderr!r}"
+            )
+            assert proc_json.stderr == "", (
+                f"--json {bad_arg!r}: expected empty stderr, got {proc_json.stderr!r}"
+            )
+            env = assert_valid_json_envelope(proc_json.stdout, root_schema, f"control={bad_arg!r}")
+            assert env["status"] == "error"
+            assert env["ok"] is False
+            assert env["errors"][0]["code"] == "INVALID_ARGUMENT"
+            msg = env["errors"][0]["message"]
+            assert "\n" not in msg and "\r" not in msg and "\t" not in msg and "\x1b" not in msg, (
+                f"raw control character leaked into JSON message: {msg!r}"
+            )
             checks += 1
 
         assert sentinel.read_text(encoding="utf-8") == "unchanged\n"

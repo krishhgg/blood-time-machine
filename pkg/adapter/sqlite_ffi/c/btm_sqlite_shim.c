@@ -24,9 +24,12 @@
 
 /* Forward declarations for fork-isolated raw file/companion inspection helpers
  * (SQLite How To Corrupt §2.2: never close a raw fd for a live DB/companion in-process). */
-static int check_unrecovered_companions(
+static int check_no_untrusted_symlinks_raw(const char *cpath, size_t path_len);
+static int validate_sqlite_file_family(
     const char *cpath,
     size_t path_len,
+    int require_main_exists,
+    int check_unrecovered,
     const char **reason_out
 );
 
@@ -337,20 +340,29 @@ BtmSqliteOpenResult btm_sqlite_open(
             return res;
     }
 
-    if (mode == BTM_SQLITE_OPEN_READONLY_WAL_SAFE) {
-        /* Refuse BEFORE opening SQLite if a hot rollback journal or unrecovered non-empty -wal
-         * without -shm is present, because even SQLITE_OPEN_READONLY can create -shm and run
-         * mutating WAL-index recovery when -shm is absent. */
+    /* Strictly validate main DB path, ancestor symlinks, and ALL companion files (-wal, -shm,
+     * -journal) via lstat BEFORE calling sqlite3_open_v2 (rejecting symlinks, non-regular files,
+     * cross-family inode aliases, hard-linked companions with st_nlink > 1, and in WAL-safe RO
+     * mode any hot journal or unrecovered non-empty -wal without -shm). */
+    {
         const char *comp_reason = NULL;
-        int comp_rc = check_unrecovered_companions(cpath, path_len, &comp_reason);
+        int require_main = (mode != BTM_SQLITE_OPEN_READWRITE_CREATE);
+        int check_unrec = (mode == BTM_SQLITE_OPEN_READONLY_WAL_SAFE);
+        int comp_rc = validate_sqlite_file_family(cpath, path_len, require_main, check_unrec, &comp_reason);
         if (comp_rc != 0) {
             free(cpath);
-            res.rc = comp_rc > 0 ? SQLITE_BUSY : SQLITE_IOERR;
+            if (comp_rc == -2) {
+                res.rc = SQLITE_CANTOPEN;
+            } else if (comp_rc > 0) {
+                res.rc = SQLITE_BUSY;
+            } else {
+                res.rc = SQLITE_IOERR;
+            }
             res.extended_rc = res.rc;
             res.err_buf = buf_from_cstr(
                 comp_reason != NULL
                     ? comp_reason
-                    : "unrecovered SQLite companion present; refusing mutating recovery on read-only open"
+                    : "SQLite file family preflight failed; refusing open"
             );
             return res;
         }
@@ -380,9 +392,23 @@ BtmSqliteOpenResult btm_sqlite_open(
             sqlite3_finalize(stmt);
         }
         if ((prep_rc & 0xFF) == SQLITE_CANTOPEN || ext_rc == SQLITE_READONLY_RECOVERY) {
-            /* WAL-mode database with no live -shm on disk (empty/absent WAL): reopen RW + NO_CKPT_ON_CLOSE + query_only=ON. */
+            /* WAL-mode database with no live -shm on disk (empty/absent WAL): re-validate family
+             * then reopen RW + NO_CKPT_ON_CLOSE + query_only=ON. */
             close_db_safely(db);
             db = NULL;
+            const char *re_reason = NULL;
+            int re_rc = validate_sqlite_file_family(cpath, path_len, 1, 1, &re_reason);
+            if (re_rc != 0) {
+                free(cpath);
+                res.rc = (re_rc == -2) ? SQLITE_CANTOPEN : (re_rc > 0 ? SQLITE_BUSY : SQLITE_IOERR);
+                res.extended_rc = res.rc;
+                res.err_buf = buf_from_cstr(
+                    re_reason != NULL
+                        ? re_reason
+                        : "SQLite file family preflight failed before WAL-safe reopen"
+                );
+                return res;
+            }
             rc = sqlite3_open_v2(cpath, &db, SQLITE_OPEN_READWRITE, NULL);
             if (rc != SQLITE_OK) {
                 res.rc = rc;
@@ -635,21 +661,101 @@ static uint64_t buf_from_sha256_digest(const uint8_t digest[32]) {
 }
 
 /* ============================================================================
- * Active-Writer & Exclusive-Access Probes (SEPARATE connection, zero recovery writes)
+ * Symlink, Companion Safety, & Active-Writer / Exclusive-Access Probes
  * ============================================================================ */
 
-/* Fork-isolated check for hot rollback journal (<path>-journal starting with the 8-byte
- * SQLite rollback journal header magic) and unrecovered non-empty -wal without -shm.
+static int same_stat_inode(const struct stat *a, const struct stat *b) {
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+/* Async-signal-safe symlink walk over raw path components (zero malloc, safe in fork() child).
+ * Rejects any symlink at the final leaf AND any symlinked ancestor directory beyond depth-1 OS
+ * root aliases (such as macOS /var -> /private/var or /tmp -> /private/tmp).
+ * Walks raw prefixes left-to-right WITHOUT lexically collapsing `..` so `sym_dir/../db` is caught.
  * Returns:
- *   0  -> safe to probe (no hot journal, no unrecovered WAL-without-SHM)
+ *   0  -> clean (no untrusted symlink)
+ *   1  -> untrusted symlink or symlink loop detected
+ *  -1  -> path too long or unexpected lstat error (fail closed) */
+static int check_no_untrusted_symlinks_raw(const char *cpath, size_t path_len) {
+    char buf[4096];
+    if (cpath == NULL || path_len == 0 || path_len >= sizeof(buf)) {
+        return -1;
+    }
+
+    int is_abs = (cpath[0] == '/');
+    size_t pos = 0;
+    while (pos < path_len && cpath[pos] == '/') {
+        pos++;
+    }
+    if (pos == path_len) {
+        /* Path is just "/" (not a valid regular DB file). */
+        return -1;
+    }
+
+    size_t comp_idx = 0;
+    while (pos < path_len) {
+        size_t end = pos;
+        while (end < path_len && cpath[end] != '/') {
+            end++;
+        }
+        size_t next = end;
+        while (next < path_len && cpath[next] == '/') {
+            next++;
+        }
+        int is_final = (next == path_len);
+
+        if (!(is_abs && comp_idx == 0 && !is_final)) {
+            memcpy(buf, cpath, end);
+            buf[end] = '\0';
+            struct stat st;
+            errno = 0;
+            if (lstat(buf, &st) == 0) {
+                if (S_ISLNK(st.st_mode)) {
+                    return 1;
+                }
+            } else {
+                int err = errno;
+                if (err == ELOOP) {
+                    return 1;
+                }
+                if (err == ENOENT) {
+                    /* Missing component; deeper prefixes will also be ENOENT. */
+                    break;
+                }
+                return -1;
+            }
+        }
+
+        comp_idx++;
+        pos = next;
+    }
+    return 0;
+}
+
+/* Unified strict lstat preflight over main DB AND ALL THREE SQLite companions (-wal, -shm,
+ * -journal) BEFORE any SQLite open/attachment (regardless of whether -wal is absent, empty,
+ * or non-empty).
+ * Enforces:
+ *   1. No untrusted symlinks on main DB path or any ancestor directory.
+ *   2. Every existing member of {main, -wal, -shm, -journal} is a regular file (S_ISREG).
+ *   3. Zero pairwise (st_dev, st_ino) aliases among {main, -wal, -shm, -journal}.
+ *   4. Every existing companion (-wal, -shm, -journal) has st_nlink == 1 (never hard-linked to
+ *      an unrelated file or another member that SQLite could mmap-overwrite).
+ *   5. When `check_unrecovered` is non-zero, refuses hot rollback -journal (fork-isolated 8-byte
+ *      magic check) and unrecovered non-empty -wal without -shm.
+ * Returns:
+ *   0  -> safe to proceed
  *   1  -> hot rollback journal present (refuse without triggering mutating recovery)
  *   2  -> non-empty -wal without -shm present (refuse without creating -shm / mutating recovery)
- *  -1  -> I/O error, non-regular companion (symlink/dir), or hardlink alias to main DB (fail closed)
+ *  -2  -> main DB does not exist (ENOENT) when `require_main_exists` is non-zero
+ *  -1  -> symlink, non-regular file, cross-family inode alias, hard-linked companion, or I/O error
  *
  * Never opens/closes any raw fd for the main DB or companions in the parent process. */
-static int check_unrecovered_companions(
+static int validate_sqlite_file_family(
     const char *cpath,
     size_t path_len,
+    int require_main_exists,
+    int check_unrecovered,
     const char **reason_out
 ) {
     static const uint8_t JOURNAL_MAGIC[8] = {
@@ -658,15 +764,22 @@ static int check_unrecovered_companions(
     if (reason_out != NULL) {
         *reason_out = NULL;
     }
-    if (path_len > SIZE_MAX - 9u) {
+    if (path_len == 0 || path_len > SIZE_MAX - 9u) {
         if (reason_out != NULL) {
-            *reason_out = "SQLite path too long for companion inspection";
+            *reason_out = "SQLite path invalid or too long for file family inspection";
         }
         return -1;
     }
 
-    struct stat mst;
-    int has_mst = (stat(cpath, &mst) == 0);
+    int sym_rc = check_no_untrusted_symlinks_raw(cpath, path_len);
+    if (sym_rc != 0) {
+        if (reason_out != NULL) {
+            *reason_out = sym_rc > 0
+                ? "SQLite database path or ancestor directory is a symbolic link; refusing open"
+                : "failed validating SQLite database path components via lstat";
+        }
+        return -1;
+    }
 
     char *jpath = (char *)malloc(path_len + 9u);
     char *wpath = (char *)malloc(path_len + 5u);
@@ -676,7 +789,7 @@ static int check_unrecovered_companions(
         free(wpath);
         free(spath);
         if (reason_out != NULL) {
-            *reason_out = "out of memory inspecting SQLite companions";
+            *reason_out = "out of memory inspecting SQLite file family";
         }
         return -1;
     }
@@ -687,8 +800,81 @@ static int check_unrecovered_companions(
     memcpy(spath, cpath, path_len);
     memcpy(spath + path_len, "-shm", 5u);
 
-    /* 1. Inspect <path>-journal strictly via lstat + fork-isolated 8-byte read when present. */
+    /* Independently lstat main DB and ALL THREE companions (-wal, -shm, -journal). */
+    struct stat mst;
+    int has_m = 0;
+    errno = 0;
+    if (lstat(cpath, &mst) == 0) {
+        if (!S_ISREG(mst.st_mode)) {
+            free(jpath);
+            free(wpath);
+            free(spath);
+            if (reason_out != NULL) {
+                *reason_out = "SQLite main database path is not a regular file (refusing symlink, directory, or special file)";
+            }
+            return -1;
+        }
+        has_m = 1;
+    } else if (errno != ENOENT) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "failed stating SQLite main database path";
+        }
+        return -1;
+    }
+
+    struct stat wst;
+    int has_w = 0;
+    errno = 0;
+    if (lstat(wpath, &wst) == 0) {
+        if (!S_ISREG(wst.st_mode)) {
+            free(jpath);
+            free(wpath);
+            free(spath);
+            if (reason_out != NULL) {
+                *reason_out = "SQLite -wal companion is not a regular file";
+            }
+            return -1;
+        }
+        has_w = 1;
+    } else if (errno != ENOENT) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "failed stating SQLite -wal companion";
+        }
+        return -1;
+    }
+
+    struct stat sst;
+    int has_s = 0;
+    errno = 0;
+    if (lstat(spath, &sst) == 0) {
+        if (!S_ISREG(sst.st_mode)) {
+            free(jpath);
+            free(wpath);
+            free(spath);
+            if (reason_out != NULL) {
+                *reason_out = "SQLite -shm companion is not a regular file";
+            }
+            return -1;
+        }
+        has_s = 1;
+    } else if (errno != ENOENT) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "failed stating SQLite -shm companion";
+        }
+        return -1;
+    }
+
     struct stat jst;
+    int has_j = 0;
     errno = 0;
     if (lstat(jpath, &jst) == 0) {
         if (!S_ISREG(jst.st_mode)) {
@@ -700,16 +886,77 @@ static int check_unrecovered_companions(
             }
             return -1;
         }
-        if (has_mst && jst.st_dev == mst.st_dev && jst.st_ino == mst.st_ino) {
-            free(jpath);
-            free(wpath);
-            free(spath);
-            if (reason_out != NULL) {
-                *reason_out = "SQLite -journal companion aliases main database inode";
-            }
-            return -1;
+        has_j = 1;
+    } else if (errno != ENOENT) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "failed stating SQLite -journal companion";
         }
-        if (jst.st_size >= 8) {
+        return -1;
+    }
+
+    /* Check ALL 6 pairwise (st_dev, st_ino) aliases across {main, -wal, -shm, -journal}. */
+    if ((has_m && has_w && same_stat_inode(&mst, &wst))
+        || (has_m && has_s && same_stat_inode(&mst, &sst))
+        || (has_m && has_j && same_stat_inode(&mst, &jst))
+        || (has_w && has_s && same_stat_inode(&wst, &sst))
+        || (has_w && has_j && same_stat_inode(&wst, &jst))
+        || (has_s && has_j && same_stat_inode(&sst, &jst)))
+    {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite file family contains cross-family hard-link inode alias among main/-wal/-shm/-journal; refusing to open or corrupt database";
+        }
+        return -1;
+    }
+
+    /* Reject unsafe hard-linked companions (st_nlink > 1) so SQLite never mmap-overwrites
+     * or truncates an unrelated hard-linked file via -shm, -wal, or -journal attachment. */
+    if (has_w && wst.st_nlink > 1) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite -wal companion has multiple hard links (st_nlink > 1); refusing unsafe companion attachment";
+        }
+        return -1;
+    }
+    if (has_s && sst.st_nlink > 1) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite -shm companion has multiple hard links (st_nlink > 1); refusing unsafe companion attachment";
+        }
+        return -1;
+    }
+    if (has_j && jst.st_nlink > 1) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite -journal companion has multiple hard links (st_nlink > 1); refusing unsafe companion attachment";
+        }
+        return -1;
+    }
+
+    if (require_main_exists && !has_m) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite database file not found";
+        }
+        return -2;
+    }
+
+    if (check_unrecovered) {
+        /* 1. Fork-isolated 8-byte header inspection when <path>-journal is present. */
+        if (has_j && jst.st_size >= 8) {
             int pfd[2];
             if (pipe(pfd) != 0) {
                 free(jpath);
@@ -742,7 +989,7 @@ static int check_unrecovered_companions(
                     if (errno == ENOENT) {
                         status_byte = 0u;
                     }
-                } else if (S_ISREG(ljst.st_mode)) {
+                } else if (S_ISREG(ljst.st_mode) && ljst.st_nlink == 1) {
                     int fd = open(jpath, O_RDONLY | BTM_OPEN_NOFOLLOW);
                     if (fd < 0) {
                         if (errno == ENOENT) {
@@ -750,8 +997,8 @@ static int check_unrecovered_companions(
                         }
                     } else {
                         struct stat fjst;
-                        if (fstat(fd, &fjst) == 0 && S_ISREG(fjst.st_mode)
-                            && fjst.st_dev == ljst.st_dev && fjst.st_ino == ljst.st_ino)
+                        if (fstat(fd, &fjst) == 0 && S_ISREG(fjst.st_mode) && fjst.st_nlink == 1
+                            && same_stat_inode(&fjst, &ljst))
                         {
                             uint8_t magic[8];
                             int rr = read_exact_fd(fd, magic, sizeof(magic));
@@ -794,76 +1041,17 @@ static int check_unrecovered_companions(
                 return 1;
             }
         }
-    } else if (errno != ENOENT) {
-        free(jpath);
-        free(wpath);
-        free(spath);
-        if (reason_out != NULL) {
-            *reason_out = "failed stating SQLite -journal companion";
-        }
-        return -1;
-    }
 
-    /* 2. Inspect <path>-wal and <path>-shm strictly via lstat (zero open() calls):
-     *    refuse non-regular companions and unrecovered non-empty -wal without -shm. */
-    struct stat wst;
-    errno = 0;
-    if (lstat(wpath, &wst) == 0) {
-        if (!S_ISREG(wst.st_mode)) {
+        /* 2. Refuse unrecovered non-empty -wal without -shm (would create -shm and run recovery). */
+        if (has_w && wst.st_size > 0 && !has_s) {
             free(jpath);
             free(wpath);
             free(spath);
             if (reason_out != NULL) {
-                *reason_out = "SQLite -wal companion is not a regular file";
+                *reason_out = "unrecovered non-empty -wal without -shm present; refusing mutating WAL recovery during probe";
             }
-            return -1;
+            return 2;
         }
-        if (has_mst && wst.st_dev == mst.st_dev && wst.st_ino == mst.st_ino) {
-            free(jpath);
-            free(wpath);
-            free(spath);
-            if (reason_out != NULL) {
-                *reason_out = "SQLite -wal companion aliases main database inode";
-            }
-            return -1;
-        }
-        if (wst.st_size > 0) {
-            struct stat sst;
-            errno = 0;
-            if (lstat(spath, &sst) != 0) {
-                int serr = errno;
-                free(jpath);
-                free(wpath);
-                free(spath);
-                if (serr == ENOENT) {
-                    if (reason_out != NULL) {
-                        *reason_out = "unrecovered non-empty -wal without -shm present; refusing mutating WAL recovery during probe";
-                    }
-                    return 2;
-                }
-                if (reason_out != NULL) {
-                    *reason_out = "failed stating SQLite -shm companion";
-                }
-                return -1;
-            }
-            if (!S_ISREG(sst.st_mode)) {
-                free(jpath);
-                free(wpath);
-                free(spath);
-                if (reason_out != NULL) {
-                    *reason_out = "SQLite -shm companion is not a regular file";
-                }
-                return -1;
-            }
-        }
-    } else if (errno != ENOENT) {
-        free(jpath);
-        free(wpath);
-        free(spath);
-        if (reason_out != NULL) {
-            *reason_out = "failed stating SQLite -wal companion";
-        }
-        return -1;
     }
 
     free(jpath);
@@ -890,16 +1078,20 @@ static BtmSqliteProbeResult probe_lock_internal(
         return res;
     }
 
-    /* Detect hot rollback journal or unrecovered non-empty -wal without -shm strictly read-only
-     * BEFORE opening RW so probing never triggers mutating recovery on a live database. */
+    /* Validate main DB, ancestor symlinks, ALL companions (-wal/-shm/-journal), cross-family
+     * aliases, hard-linked companions, and hot/unrecovered journals strictly BEFORE opening RW. */
     const char *comp_reason = NULL;
-    int comp_rc = check_unrecovered_companions(cpath, path_len, &comp_reason);
+    int comp_rc = validate_sqlite_file_family(cpath, path_len, 1, 1, &comp_reason);
     if (comp_rc != 0) {
         free(cpath);
         if (comp_rc > 0) {
             res.status = BTM_SQLITE_PROBE_ACTIVE_WRITER;
             res.rc = SQLITE_BUSY;
             res.extended_rc = SQLITE_BUSY;
+        } else if (comp_rc == -2) {
+            res.status = BTM_SQLITE_PROBE_NOT_FOUND;
+            res.rc = SQLITE_CANTOPEN;
+            res.extended_rc = SQLITE_CANTOPEN;
         } else {
             res.status = BTM_SQLITE_PROBE_ERROR;
             res.rc = SQLITE_IOERR;
@@ -908,7 +1100,7 @@ static BtmSqliteProbeResult probe_lock_internal(
         res.err_buf = buf_from_cstr(
             comp_reason != NULL
                 ? comp_reason
-                : "unrecovered or invalid SQLite companion detected during probe"
+                : "unrecovered or invalid SQLite file family detected during probe"
         );
         return res;
     }
@@ -2350,7 +2542,11 @@ enum BtmWmErrCode {
     BTM_WM_ERR_WAL_HDR_INVALID = 10,
     BTM_WM_ERR_WAL_HDR_CKSUM = 11,
     BTM_WM_ERR_WAL_FRAME_READ = 12,
-    BTM_WM_ERR_WAL_TAIL_READ = 13
+    BTM_WM_ERR_WAL_TAIL_READ = 13,
+    BTM_WM_ERR_SYMLINK = 14,
+    BTM_WM_ERR_COMPANION_INVALID = 15,
+    BTM_WM_ERR_COMPANION_ALIAS = 16,
+    BTM_WM_ERR_COMPANION_NLINK = 17
 };
 
 typedef struct BtmWatermarkWire {
@@ -2395,20 +2591,48 @@ static const char *wm_err_message(int32_t code) {
         case BTM_WM_ERR_WAL_HDR_CKSUM:   return "SQLite -wal header failed checksum verification";
         case BTM_WM_ERR_WAL_FRAME_READ:  return "short or failed read while reading SQLite -wal frame";
         case BTM_WM_ERR_WAL_TAIL_READ:   return "short read or concurrent size change reading SQLite -wal bytes";
+        case BTM_WM_ERR_SYMLINK:         return "SQLite database path or ancestor directory is a symbolic link; refusing watermark read";
+        case BTM_WM_ERR_COMPANION_INVALID: return "SQLite companion (-wal/-shm/-journal) is not a readable regular file";
+        case BTM_WM_ERR_COMPANION_ALIAS: return "SQLite companion (-wal/-shm/-journal) aliases another member of the database file family";
+        case BTM_WM_ERR_COMPANION_NLINK: return "SQLite companion (-wal/-shm/-journal) has multiple hard links (st_nlink > 1)";
         default:                         return "failed reading SQLite write watermark";
     }
 }
 
 static void child_compute_watermark(
     const char *cpath,
+    size_t cpath_len,
     const char *wal_path,
+    const char *shm_path,
+    const char *jrn_path,
     BtmWatermarkWire *out
 ) {
     memset(out, 0, sizeof(*out));
 
-    /* 1. Inspect and SHA-256 hash the full main SQLite database file. */
+    /* 0. Reject symbolic links on main DB path or any untrusted ancestor directory. */
+    if (check_no_untrusted_symlinks_raw(cpath, cpath_len) != 0) {
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_SYMLINK;
+        return;
+    }
+
+    /* 1. Strictly lstat + O_NOFOLLOW open + fstat inode match for main SQLite database file. */
+    struct stat lmst;
     errno = 0;
-    int mfd = open(cpath, O_RDONLY);
+    if (lstat(cpath, &lmst) != 0) {
+        int err = errno;
+        out->rc = (err == ENOENT) ? SQLITE_CANTOPEN : SQLITE_IOERR;
+        out->err_code = (err == ENOENT) ? BTM_WM_ERR_MAIN_ENOENT : BTM_WM_ERR_MAIN_OPEN;
+        return;
+    }
+    if (!S_ISREG(lmst.st_mode)) {
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_MAIN_NOT_REG;
+        return;
+    }
+
+    errno = 0;
+    int mfd = open(cpath, O_RDONLY | BTM_OPEN_NOFOLLOW);
     if (mfd < 0) {
         int err = errno;
         out->rc = (err == ENOENT) ? SQLITE_CANTOPEN : SQLITE_IOERR;
@@ -2417,10 +2641,73 @@ static void child_compute_watermark(
     }
 
     struct stat mst;
-    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size < 0) {
+    if (fstat(mfd, &mst) != 0 || !S_ISREG(mst.st_mode) || mst.st_size < 0
+        || !same_stat_inode(&mst, &lmst))
+    {
         close(mfd);
         out->rc = SQLITE_IOERR;
         out->err_code = BTM_WM_ERR_MAIN_NOT_REG;
+        return;
+    }
+
+    /* Inspect -shm and -journal companions via lstat to catch cross-family aliases & hard links. */
+    struct stat lsst;
+    int has_shm = 0;
+    errno = 0;
+    if (lstat(shm_path, &lsst) == 0) {
+        if (!S_ISREG(lsst.st_mode)) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_INVALID;
+            return;
+        }
+        if (same_stat_inode(&lsst, &mst)) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_ALIAS;
+            return;
+        }
+        if (lsst.st_nlink > 1) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_NLINK;
+            return;
+        }
+        has_shm = 1;
+    } else if (errno != ENOENT) {
+        close(mfd);
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_COMPANION_INVALID;
+        return;
+    }
+
+    struct stat ljst;
+    int has_jrn = 0;
+    errno = 0;
+    if (lstat(jrn_path, &ljst) == 0) {
+        if (!S_ISREG(ljst.st_mode)) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_INVALID;
+            return;
+        }
+        if (same_stat_inode(&ljst, &mst) || (has_shm && same_stat_inode(&ljst, &lsst))) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_ALIAS;
+            return;
+        }
+        if (ljst.st_nlink > 1) {
+            close(mfd);
+            out->rc = SQLITE_IOERR;
+            out->err_code = BTM_WM_ERR_COMPANION_NLINK;
+            return;
+        }
+        has_jrn = 1;
+    } else if (errno != ENOENT) {
+        close(mfd);
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_COMPANION_INVALID;
         return;
     }
 
@@ -2495,6 +2782,19 @@ static void child_compute_watermark(
         out->err_code = BTM_WM_ERR_WAL_NOT_REG;
         return;
     }
+    if (same_stat_inode(&lwst, &mst)
+        || (has_shm && same_stat_inode(&lwst, &lsst))
+        || (has_jrn && same_stat_inode(&lwst, &ljst)))
+    {
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_COMPANION_ALIAS;
+        return;
+    }
+    if (lwst.st_nlink > 1) {
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_COMPANION_NLINK;
+        return;
+    }
 
     errno = 0;
     int wfd = open(wal_path, O_RDONLY | BTM_OPEN_NOFOLLOW);
@@ -2515,6 +2815,12 @@ static void child_compute_watermark(
         close(wfd);
         out->rc = SQLITE_IOERR;
         out->err_code = BTM_WM_ERR_WAL_NOT_REG;
+        return;
+    }
+    if (wst.st_nlink > 1) {
+        close(wfd);
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_COMPANION_NLINK;
         return;
     }
 
@@ -2676,24 +2982,50 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
         res.err_buf = buf_from_cstr("invalid or empty SQLite path for write watermark");
         return res;
     }
-    if (path_len > SIZE_MAX - 5u) {
+    if (path_len > SIZE_MAX - 9u) {
         free(cpath);
         res.rc = SQLITE_MISUSE;
         res.err_buf = buf_from_cstr("SQLite path too long for write watermark");
         return res;
     }
+
+    /* Pre-fork lstat-only family check (zero open/close in parent -> zero POSIX lock impact). */
+    {
+        const char *fam_reason = NULL;
+        int fam_rc = validate_sqlite_file_family(cpath, path_len, 1, 0, &fam_reason);
+        if (fam_rc != 0) {
+            free(cpath);
+            res.rc = (fam_rc == -2) ? SQLITE_CANTOPEN : SQLITE_IOERR;
+            res.err_buf = buf_from_cstr(
+                fam_reason != NULL ? fam_reason : "SQLite file family preflight failed for write watermark"
+            );
+            return res;
+        }
+    }
+
     char *wal_path = (char *)malloc(path_len + 5u);
-    if (wal_path == NULL) {
+    char *shm_path = (char *)malloc(path_len + 5u);
+    char *jrn_path = (char *)malloc(path_len + 9u);
+    if (wal_path == NULL || shm_path == NULL || jrn_path == NULL) {
+        free(wal_path);
+        free(shm_path);
+        free(jrn_path);
         free(cpath);
         res.rc = SQLITE_NOMEM;
-        res.err_buf = buf_from_cstr("out of memory building WAL path");
+        res.err_buf = buf_from_cstr("out of memory building SQLite companion paths");
         return res;
     }
     memcpy(wal_path, cpath, path_len);
     memcpy(wal_path + path_len, "-wal", 5u);
+    memcpy(shm_path, cpath, path_len);
+    memcpy(shm_path + path_len, "-shm", 5u);
+    memcpy(jrn_path, cpath, path_len);
+    memcpy(jrn_path + path_len, "-journal", 9u);
 
     int pipefd[2];
     if (pipe(pipefd) != 0) {
+        free(jrn_path);
+        free(shm_path);
         free(wal_path);
         free(cpath);
         res.rc = SQLITE_IOERR;
@@ -2707,6 +3039,8 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     if (pid < 0) {
         close(pipefd[0]);
         close(pipefd[1]);
+        free(jrn_path);
+        free(shm_path);
         free(wal_path);
         free(cpath);
         res.rc = SQLITE_IOERR;
@@ -2718,13 +3052,13 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
         /* Child process: async-signal-safe syscalls ONLY, zero heap alloc, exit via _exit(0). */
         close(pipefd[0]);
         BtmWatermarkWire wire;
-        child_compute_watermark(cpath, wal_path, &wire);
+        child_compute_watermark(cpath, path_len, wal_path, shm_path, jrn_path, &wire);
         (void)write_all_fd(pipefd[1], &wire, sizeof(wire));
         close(pipefd[1]);
         _exit(0);
     }
 
-    /* Parent process: never opens or closes cpath or wal_path! */
+    /* Parent process: never opens or closes cpath or any companion! */
     close(pipefd[1]);
     BtmWatermarkWire wire;
     memset(&wire, 0, sizeof(wire));
@@ -2734,6 +3068,8 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     int wstatus = 0;
     while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
     }
+    free(jrn_path);
+    free(shm_path);
     free(wal_path);
     free(cpath);
 
@@ -2776,5 +3112,630 @@ BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     res.wal_last_cksum2 = wire.wal_last_cksum2;
     res.main_sha256_buf = main_buf;
     res.wal_sha256_buf = wal_buf;
+    return res;
+}
+
+/* ============================================================================
+ * Fork-Isolated Artifact Read & In-Memory Backup Validation
+ * (Zero parent-process open/close on artifact or source -> preserves parent POSIX fcntl locks!)
+ * ============================================================================ */
+
+enum BtmIsoErrCode {
+    BTM_ISO_ERR_NONE = 0,
+    BTM_ISO_ERR_SYMLINK = 1,
+    BTM_ISO_ERR_NOT_FOUND = 2,
+    BTM_ISO_ERR_NOT_REG = 3,
+    BTM_ISO_ERR_OPEN = 4,
+    BTM_ISO_ERR_SOURCE_ALIAS = 5,
+    BTM_ISO_ERR_COMPANION_UNSAFE = 6,
+    BTM_ISO_ERR_TOO_BIG = 7,
+    BTM_ISO_ERR_IO = 8
+};
+
+typedef struct BtmIsoFileHeader {
+    int32_t rc;
+    int32_t err_code;
+    uint64_t file_size;
+} BtmIsoFileHeader;
+
+static const char *iso_err_message(int32_t code) {
+    switch (code) {
+        case BTM_ISO_ERR_SYMLINK:          return "artifact path or ancestor directory is a symbolic link";
+        case BTM_ISO_ERR_NOT_FOUND:        return "artifact file not found";
+        case BTM_ISO_ERR_NOT_REG:          return "artifact path is not a readable regular file";
+        case BTM_ISO_ERR_OPEN:             return "failed opening artifact file in isolated child";
+        case BTM_ISO_ERR_SOURCE_ALIAS:     return "artifact file inode aliases live source SQLite database family";
+        case BTM_ISO_ERR_COMPANION_UNSAFE: return "artifact companion (-wal/-shm/-journal) is unsafe or aliases source family";
+        case BTM_ISO_ERR_TOO_BIG:          return "artifact file exceeds isolated validation size limit";
+        case BTM_ISO_ERR_IO:               return "I/O error or concurrent size change reading artifact in isolated child";
+        default:                           return "failed reading artifact file in isolated child";
+    }
+}
+
+static void child_stream_isolated_file(
+    int out_fd,
+    const char *cpath,
+    size_t cpath_len,
+    const char *art_wal,
+    const char *art_shm,
+    const char *art_jrn,
+    const char *src_paths[4],
+    size_t src_count
+) {
+    const uint64_t MAX_ISOLATED_BYTES = 256u * 1024u * 1024u;
+    BtmIsoFileHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+
+    if (check_no_untrusted_symlinks_raw(cpath, cpath_len) != 0) {
+        hdr.rc = SQLITE_IOERR;
+        hdr.err_code = BTM_ISO_ERR_SYMLINK;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+
+    /* Collect (st_dev, st_ino) for every existing member of the forbidden source DB family. */
+    struct stat src_stats[4];
+    size_t src_stat_count = 0;
+    for (size_t i = 0; i < src_count && i < 4u; i++) {
+        if (src_paths[i] != NULL) {
+            struct stat st;
+            if (lstat(src_paths[i], &st) == 0) {
+                src_stats[src_stat_count++] = st;
+            }
+        }
+    }
+
+    struct stat lst;
+    errno = 0;
+    if (lstat(cpath, &lst) != 0) {
+        int err = errno;
+        hdr.rc = (err == ENOENT) ? SQLITE_CANTOPEN : SQLITE_IOERR;
+        hdr.err_code = (err == ENOENT) ? BTM_ISO_ERR_NOT_FOUND : BTM_ISO_ERR_OPEN;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    if (!S_ISREG(lst.st_mode)) {
+        hdr.rc = SQLITE_IOERR;
+        hdr.err_code = BTM_ISO_ERR_NOT_REG;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    for (size_t i = 0; i < src_stat_count; i++) {
+        if (same_stat_inode(&lst, &src_stats[i])) {
+            hdr.rc = SQLITE_PERM;
+            hdr.err_code = BTM_ISO_ERR_SOURCE_ALIAS;
+            (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+            return;
+        }
+    }
+
+    /* Inspect any companions beside the artifact path so none alias source or main. */
+    const char *art_comps[3] = { art_wal, art_shm, art_jrn };
+    for (size_t c = 0; c < 3u; c++) {
+        struct stat cst;
+        errno = 0;
+        if (lstat(art_comps[c], &cst) == 0) {
+            if (!S_ISREG(cst.st_mode) || cst.st_nlink > 1 || same_stat_inode(&cst, &lst)) {
+                hdr.rc = SQLITE_IOERR;
+                hdr.err_code = BTM_ISO_ERR_COMPANION_UNSAFE;
+                (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+                return;
+            }
+            for (size_t i = 0; i < src_stat_count; i++) {
+                if (same_stat_inode(&cst, &src_stats[i])) {
+                    hdr.rc = SQLITE_PERM;
+                    hdr.err_code = BTM_ISO_ERR_SOURCE_ALIAS;
+                    (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+                    return;
+                }
+            }
+        } else if (errno != ENOENT) {
+            hdr.rc = SQLITE_IOERR;
+            hdr.err_code = BTM_ISO_ERR_COMPANION_UNSAFE;
+            (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+            return;
+        }
+    }
+
+    errno = 0;
+    int fd = open(cpath, O_RDONLY | BTM_OPEN_NOFOLLOW);
+    if (fd < 0) {
+        int err = errno;
+        hdr.rc = (err == ENOENT) ? SQLITE_CANTOPEN : SQLITE_IOERR;
+        hdr.err_code = (err == ENOENT) ? BTM_ISO_ERR_NOT_FOUND : BTM_ISO_ERR_OPEN;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+
+    struct stat fst;
+    if (fstat(fd, &fst) != 0 || !S_ISREG(fst.st_mode) || fst.st_size < 0
+        || !same_stat_inode(&fst, &lst))
+    {
+        close(fd);
+        hdr.rc = SQLITE_IOERR;
+        hdr.err_code = BTM_ISO_ERR_NOT_REG;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+    for (size_t i = 0; i < src_stat_count; i++) {
+        if (same_stat_inode(&fst, &src_stats[i])) {
+            close(fd);
+            hdr.rc = SQLITE_PERM;
+            hdr.err_code = BTM_ISO_ERR_SOURCE_ALIAS;
+            (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+            return;
+        }
+    }
+
+    uint64_t fsz = (uint64_t)fst.st_size;
+    if (fsz > MAX_ISOLATED_BYTES) {
+        close(fd);
+        hdr.rc = SQLITE_TOOBIG;
+        hdr.err_code = BTM_ISO_ERR_TOO_BIG;
+        (void)write_all_fd(out_fd, &hdr, sizeof(hdr));
+        return;
+    }
+
+    hdr.rc = SQLITE_OK;
+    hdr.err_code = BTM_ISO_ERR_NONE;
+    hdr.file_size = fsz;
+    if (write_all_fd(out_fd, &hdr, sizeof(hdr)) != 0) {
+        close(fd);
+        return;
+    }
+
+    uint8_t chunk[8192];
+    uint64_t remaining = fsz;
+    int stream_ok = 1;
+    while (remaining > 0) {
+        size_t want = remaining < (uint64_t)sizeof(chunk) ? (size_t)remaining : sizeof(chunk);
+        ssize_t r = read(fd, chunk, want);
+        if (r < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            stream_ok = 0;
+            break;
+        }
+        if (r == 0) {
+            stream_ok = 0;
+            break;
+        }
+        if (write_all_fd(out_fd, chunk, (size_t)r) != 0) {
+            close(fd);
+            return;
+        }
+        remaining -= (uint64_t)r;
+    }
+
+    /* Confirm exact EOF (no concurrent append during stream). */
+    if (stream_ok) {
+        uint8_t extra = 0;
+        ssize_t er = read(fd, &extra, 1u);
+        while (er < 0 && errno == EINTR) {
+            er = read(fd, &extra, 1u);
+        }
+        if (er != 0) {
+            stream_ok = 0;
+        }
+    }
+    close(fd);
+
+    uint8_t trailer = stream_ok ? 0xA5u : 0x00u;
+    (void)write_all_fd(out_fd, &trailer, 1u);
+}
+
+/* Fork-isolated raw byte reader. Allocates buffer with `use_sqlite_alloc` (sqlite3_malloc64 when
+ * non-zero so caller can pass directly to sqlite3_deserialize; malloc otherwise).
+ * Parent NEVER opens or closes `path` or `forbidden_source_path`. */
+static int read_file_isolated_internal(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *forbidden_source_path,
+    size_t forbidden_source_path_len,
+    int use_sqlite_alloc,
+    uint8_t **bytes_out,
+    uint64_t *size_out,
+    int32_t *rc_out,
+    uint64_t *err_buf_out
+) {
+    *bytes_out = NULL;
+    *size_out = 0;
+    *rc_out = SQLITE_OK;
+    *err_buf_out = 0;
+
+    char *cpath = copy_validated_cstr(path, path_len, 0);
+    if (cpath == NULL || path_len > SIZE_MAX - 9u) {
+        free(cpath);
+        *rc_out = SQLITE_MISUSE;
+        *err_buf_out = buf_from_cstr("invalid or empty artifact path");
+        return -1;
+    }
+
+    char *art_wal = (char *)malloc(path_len + 5u);
+    char *art_shm = (char *)malloc(path_len + 5u);
+    char *art_jrn = (char *)malloc(path_len + 9u);
+    if (art_wal == NULL || art_shm == NULL || art_jrn == NULL) {
+        free(art_wal);
+        free(art_shm);
+        free(art_jrn);
+        free(cpath);
+        *rc_out = SQLITE_NOMEM;
+        *err_buf_out = buf_from_cstr("out of memory building artifact companion paths");
+        return -1;
+    }
+    memcpy(art_wal, cpath, path_len);
+    memcpy(art_wal + path_len, "-wal", 5u);
+    memcpy(art_shm, cpath, path_len);
+    memcpy(art_shm + path_len, "-shm", 5u);
+    memcpy(art_jrn, cpath, path_len);
+    memcpy(art_jrn + path_len, "-journal", 9u);
+
+    char *src_main = NULL;
+    char *src_wal = NULL;
+    char *src_shm = NULL;
+    char *src_jrn = NULL;
+    const char *src_paths[4] = { NULL, NULL, NULL, NULL };
+    size_t src_count = 0;
+
+    if (forbidden_source_path_len > 0) {
+        src_main = copy_validated_cstr(forbidden_source_path, forbidden_source_path_len, 0);
+        if (src_main == NULL || forbidden_source_path_len > SIZE_MAX - 9u) {
+            free(src_main);
+            free(art_jrn);
+            free(art_shm);
+            free(art_wal);
+            free(cpath);
+            *rc_out = SQLITE_MISUSE;
+            *err_buf_out = buf_from_cstr("invalid forbidden source path");
+            return -1;
+        }
+        src_wal = (char *)malloc(forbidden_source_path_len + 5u);
+        src_shm = (char *)malloc(forbidden_source_path_len + 5u);
+        src_jrn = (char *)malloc(forbidden_source_path_len + 9u);
+        if (src_wal == NULL || src_shm == NULL || src_jrn == NULL) {
+            free(src_jrn);
+            free(src_shm);
+            free(src_wal);
+            free(src_main);
+            free(art_jrn);
+            free(art_shm);
+            free(art_wal);
+            free(cpath);
+            *rc_out = SQLITE_NOMEM;
+            *err_buf_out = buf_from_cstr("out of memory building forbidden source paths");
+            return -1;
+        }
+        memcpy(src_wal, src_main, forbidden_source_path_len);
+        memcpy(src_wal + forbidden_source_path_len, "-wal", 5u);
+        memcpy(src_shm, src_main, forbidden_source_path_len);
+        memcpy(src_shm + forbidden_source_path_len, "-shm", 5u);
+        memcpy(src_jrn, src_main, forbidden_source_path_len);
+        memcpy(src_jrn + forbidden_source_path_len, "-journal", 9u);
+        src_paths[0] = src_main;
+        src_paths[1] = src_wal;
+        src_paths[2] = src_shm;
+        src_paths[3] = src_jrn;
+        src_count = 4u;
+    }
+
+    int pipefd[2];
+    if (pipe(pipefd) != 0) {
+        free(src_jrn);
+        free(src_shm);
+        free(src_wal);
+        free(src_main);
+        free(art_jrn);
+        free(art_shm);
+        free(art_wal);
+        free(cpath);
+        *rc_out = SQLITE_IOERR;
+        *err_buf_out = buf_from_cstr("failed creating pipe for isolated artifact read");
+        return -1;
+    }
+    set_fd_cloexec(pipefd[0]);
+    set_fd_cloexec(pipefd[1]);
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pipefd[0]);
+        close(pipefd[1]);
+        free(src_jrn);
+        free(src_shm);
+        free(src_wal);
+        free(src_main);
+        free(art_jrn);
+        free(art_shm);
+        free(art_wal);
+        free(cpath);
+        *rc_out = SQLITE_IOERR;
+        *err_buf_out = buf_from_cstr("fork failed for isolated artifact read");
+        return -1;
+    }
+
+    if (pid == 0) {
+        close(pipefd[0]);
+        child_stream_isolated_file(
+            pipefd[1],
+            cpath,
+            path_len,
+            art_wal,
+            art_shm,
+            art_jrn,
+            src_paths,
+            src_count
+        );
+        close(pipefd[1]);
+        _exit(0);
+    }
+
+    close(pipefd[1]);
+    BtmIsoFileHeader hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    int hr = read_exact_fd(pipefd[0], &hdr, sizeof(hdr));
+
+    uint8_t *buf = NULL;
+    uint8_t trailer = 0;
+    int read_ok = 0;
+    if (hr == 1 && hdr.rc == SQLITE_OK) {
+        size_t alloc_sz = hdr.file_size > 0 ? (size_t)hdr.file_size : 1u;
+        buf = use_sqlite_alloc
+            ? (uint8_t *)sqlite3_malloc64((sqlite3_uint64)alloc_sz)
+            : (uint8_t *)malloc(alloc_sz);
+        if (buf == NULL) {
+            close(pipefd[0]);
+            int wstatus = 0;
+            while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+            }
+            free(src_jrn);
+            free(src_shm);
+            free(src_wal);
+            free(src_main);
+            free(art_jrn);
+            free(art_shm);
+            free(art_wal);
+            free(cpath);
+            *rc_out = SQLITE_NOMEM;
+            *err_buf_out = buf_from_cstr("out of memory buffering isolated artifact bytes");
+            return -1;
+        }
+        int body_ok = (hdr.file_size == 0) ? 1 : read_exact_fd(pipefd[0], buf, (size_t)hdr.file_size);
+        int tr_ok = (body_ok == 1) ? read_exact_fd(pipefd[0], &trailer, 1u) : 0;
+        read_ok = (body_ok == 1 && tr_ok == 1 && trailer == 0xA5u);
+    }
+
+    close(pipefd[0]);
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {
+    }
+
+    free(src_jrn);
+    free(src_shm);
+    free(src_wal);
+    free(src_main);
+    free(art_jrn);
+    free(art_shm);
+    free(art_wal);
+    free(cpath);
+
+    if (hr != 1 || !WIFEXITED(wstatus) || WEXITSTATUS(wstatus) != 0) {
+        if (use_sqlite_alloc) {
+            sqlite3_free(buf);
+        } else {
+            free(buf);
+        }
+        *rc_out = SQLITE_IOERR;
+        *err_buf_out = buf_from_cstr("isolated artifact reader child exited abnormally");
+        return -1;
+    }
+
+    if (hdr.rc != SQLITE_OK) {
+        if (use_sqlite_alloc) {
+            sqlite3_free(buf);
+        } else {
+            free(buf);
+        }
+        *rc_out = hdr.rc;
+        *err_buf_out = buf_from_cstr(iso_err_message(hdr.err_code));
+        return -1;
+    }
+
+    if (!read_ok) {
+        if (use_sqlite_alloc) {
+            sqlite3_free(buf);
+        } else {
+            free(buf);
+        }
+        *rc_out = SQLITE_IOERR;
+        *err_buf_out = buf_from_cstr("isolated artifact stream truncated or file modified mid-read");
+        return -1;
+    }
+
+    *bytes_out = buf;
+    *size_out = hdr.file_size;
+    *rc_out = SQLITE_OK;
+    return 0;
+}
+
+BtmSqliteTextResult btm_sqlite_read_file_isolated(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *forbidden_source_path,
+    size_t forbidden_source_path_len
+) {
+    BtmSqliteTextResult res;
+    memset(&res, 0, sizeof(res));
+
+    uint8_t *buf = NULL;
+    uint64_t fsz = 0;
+    int32_t rc = SQLITE_OK;
+    uint64_t err_buf = 0;
+    if (read_file_isolated_internal(
+            path,
+            path_len,
+            forbidden_source_path,
+            forbidden_source_path_len,
+            0,
+            &buf,
+            &fsz,
+            &rc,
+            &err_buf) != 0)
+    {
+        res.rc = rc;
+        res.extended_rc = rc;
+        res.err_buf = err_buf;
+        return res;
+    }
+
+    BtmOwnedBuf *ob = (BtmOwnedBuf *)malloc(sizeof(BtmOwnedBuf));
+    if (ob == NULL) {
+        free(buf);
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory wrapping isolated artifact buffer");
+        return res;
+    }
+    ob->data = buf;
+    ob->len = (size_t)fsz;
+    res.rc = SQLITE_OK;
+    res.extended_rc = SQLITE_OK;
+    res.out_buf = (uint64_t)(uintptr_t)ob;
+    return res;
+}
+
+BtmSqliteValidateResult btm_sqlite_validate_backup_isolated(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *forbidden_source_path,
+    size_t forbidden_source_path_len
+) {
+    BtmSqliteValidateResult res;
+    memset(&res, 0, sizeof(res));
+
+    uint8_t *buf = NULL;
+    uint64_t fsz = 0;
+    int32_t rc = SQLITE_OK;
+    uint64_t err_buf = 0;
+    if (read_file_isolated_internal(
+            path,
+            path_len,
+            forbidden_source_path,
+            forbidden_source_path_len,
+            1,
+            &buf,
+            &fsz,
+            &rc,
+            &err_buf) != 0)
+    {
+        res.rc = rc;
+        res.extended_rc = rc;
+        res.err_buf = err_buf;
+        return res;
+    }
+
+    /* Compute FIPS 180-4 SHA-256 over the exact streamed bytes in memory (zero parent fds!). */
+    BtmSha256Ctx sha;
+    btm_sha256_init(&sha);
+    if (fsz > 0) {
+        btm_sha256_update(&sha, buf, (size_t)fsz);
+    }
+    uint8_t digest[32];
+    btm_sha256_final(&sha, digest);
+    res.file_size = fsz;
+    res.sha256_buf = buf_from_sha256_digest(digest);
+    if (res.sha256_buf == 0) {
+        sqlite3_free(buf);
+        res.rc = SQLITE_NOMEM;
+        res.extended_rc = SQLITE_NOMEM;
+        res.err_buf = buf_from_cstr("out of memory formatting backup SHA-256 digest");
+        return res;
+    }
+
+    if (fsz < 100u || memcmp(buf, "SQLite format 3\0", 16u) != 0) {
+        sqlite3_free(buf);
+        res.rc = SQLITE_NOTADB;
+        res.extended_rc = SQLITE_NOTADB;
+        res.err_buf = buf_from_cstr("SQLite backup file is truncated or missing SQLite 3 header magic");
+        return res;
+    }
+
+    if (buf[18] == 2u || buf[19] == 2u) {
+        sqlite3_free(buf);
+        res.rc = SQLITE_CORRUPT;
+        res.extended_rc = SQLITE_CORRUPT;
+        res.err_buf = buf_from_cstr("SQLite backup artifact has WAL journal header bytes instead of self-contained DELETE mode");
+        return res;
+    }
+
+    /* Deserialize strictly read-only into an in-memory SQLite connection (zero disk fds!),
+     * then run PRAGMA integrity_check and canonical sqlite_master schema extraction. */
+    sqlite3 *db = NULL;
+    int open_rc = sqlite3_open_v2(":memory:", &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_MEMORY, NULL);
+    if (open_rc != SQLITE_OK || db == NULL) {
+        res.rc = open_rc != SQLITE_OK ? open_rc : SQLITE_NOMEM;
+        res.extended_rc = db != NULL ? sqlite3_extended_errcode(db) : res.rc;
+        res.err_buf = buf_from_cstr(db != NULL ? sqlite3_errmsg(db) : "failed opening :memory: SQLite connection");
+        if (db != NULL) {
+            sqlite3_close_v2(db);
+        }
+        sqlite3_free(buf);
+        return res;
+    }
+
+    int deser_rc = sqlite3_deserialize(
+        db,
+        "main",
+        buf,
+        (sqlite3_int64)fsz,
+        (sqlite3_int64)fsz,
+        SQLITE_DESERIALIZE_READONLY
+    );
+    if (deser_rc != SQLITE_OK) {
+        res.rc = deser_rc;
+        res.extended_rc = sqlite3_extended_errcode(db);
+        res.err_buf = buf_from_cstr(sqlite3_errmsg(db));
+        close_db_safely(db);
+        sqlite3_free(buf);
+        return res;
+    }
+
+    uint64_t handle = (uint64_t)(uintptr_t)db;
+    BtmSqliteTextResult ic = btm_sqlite_integrity_check(handle);
+    if (ic.rc != SQLITE_OK) {
+        btm_sqlite_buf_free(ic.out_buf);
+        res.rc = ic.rc;
+        res.extended_rc = ic.extended_rc;
+        res.err_buf = ic.err_buf;
+        close_db_safely(db);
+        sqlite3_free(buf);
+        return res;
+    }
+    btm_sqlite_buf_free(ic.err_buf);
+    res.integrity_buf = ic.out_buf;
+
+    /* Extract canonical schema only when integrity_check succeeded with exact "ok". */
+    BtmOwnedBuf *ic_ob = (BtmOwnedBuf *)(uintptr_t)res.integrity_buf;
+    int ic_is_ok = (ic_ob != NULL && ic_ob->len == 2u && memcmp(ic_ob->data, "ok", 2u) == 0);
+    if (ic_is_ok) {
+        BtmSqliteTextResult sc = btm_sqlite_extract_schema(handle);
+        if (sc.rc != SQLITE_OK) {
+            btm_sqlite_buf_free(sc.out_buf);
+            res.rc = sc.rc;
+            res.extended_rc = sc.extended_rc;
+            res.err_buf = sc.err_buf;
+            close_db_safely(db);
+            sqlite3_free(buf);
+            return res;
+        }
+        btm_sqlite_buf_free(sc.err_buf);
+        res.schema_buf = sc.out_buf;
+    } else {
+        res.schema_buf = buf_from_cstr("[]");
+    }
+
+    close_db_safely(db);
+    sqlite3_free(buf);
+    res.rc = SQLITE_OK;
+    res.extended_rc = SQLITE_OK;
     return res;
 }

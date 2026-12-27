@@ -177,7 +177,22 @@ pub fn AdapterState.new(
             reason: "quiescence_watermark_path cannot be empty when present"
         }
     }
+    if has_untrusted_symlink_component(config.source_db_path) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "sqlite_config.source_db_path"
+            reason: "source_db_path '${config.source_db_path}' or an ancestor directory is a symbolic link"
+        }
+    }
     let norm_src = std.path.normalize(config.source_db_path)
+    if is_symlink_path("${norm_src}-wal")
+        || is_symlink_path("${norm_src}-shm")
+        || is_symlink_path("${norm_src}-journal")
+    {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "sqlite_config.source_db_path"
+            reason: "source SQLite companion (-wal/-shm/-journal) for '$norm_src' is a symbolic link"
+        }
+    }
     let resolved_wm = config.resolved_watermark_path()
     if has_untrusted_symlink_component(resolved_wm)
         || path_family_aliases_source_family(resolved_wm, norm_src)
@@ -345,10 +360,55 @@ priv fn is_top_level_posix_segment(p: str) -> bool {
     slashes <= 1
 }
 
+priv fn has_untrusted_symlink_raw(path: str) -> bool needs { std.sys.Fs } {
+    let n = path.len()
+    if n == 0 {
+        return false
+    }
+    let is_abs = path.byte(0) == '/'
+    let pos: u64 = 0
+    while pos < n && path.byte(pos) == '/' {
+        pos += 1
+    }
+    if pos == n {
+        return false
+    }
+    let comp_idx: u64 = 0
+    while pos < n {
+        let end = pos
+        while end < n && path.byte(end) != '/' {
+            end += 1
+        }
+        let next = end
+        while next < n && path.byte(next) == '/' {
+            next += 1
+        }
+        let is_final = next == n
+        if !(is_abs && comp_idx == 0 && !is_final) {
+            let prefix = path[0..end]
+            match try std.sys.Fs.lstat(prefix) {
+                .Ok(st) => {
+                    if st.kind is .Symlink {
+                        return true
+                    }
+                }
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => break
+                .Err(_) => return true
+            }
+        }
+        comp_idx += 1
+        pos = next
+    }
+    false
+}
+
 /// Returns true if `path` itself OR any existing intermediate directory component (other than
 /// OS-level depth-1 root aliases such as macOS `/var` -> `/private/var` or `/tmp` -> `/private/tmp`)
-/// is a symbolic link.
+/// is a symbolic link. Walks raw path components BEFORE normalization so `sym_dir/../db` is caught.
 pub fn has_untrusted_symlink_component(path: str) -> bool needs { std.sys.Fs } {
+    if has_untrusted_symlink_raw(path) {
+        return true
+    }
     let cur = std.path.normalize(path)
     if is_symlink_path(cur) {
         return true
@@ -368,6 +428,51 @@ pub fn has_untrusted_symlink_component(path: str) -> bool needs { std.sys.Fs } {
             break false
         }
         continue(parent)
+    }
+}
+
+/// Strict preflight validation for a live SQLite database file and its `-wal`/`-shm`/`-journal`
+/// companions BEFORE probing, watermark reading, or opening SQLite. Rejects symlinked DB paths,
+/// symlinked ancestor directories, non-regular companions, and any cross-family `(dev, ino)` alias.
+pub fn validate_live_source_family(
+    db_path: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if has_untrusted_symlink_component(db_path) {
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "SQLite database path '$db_path' or an ancestor directory is a symbolic link; refusing access"
+        }
+    }
+    let norm = std.path.normalize(db_path)
+    let paths: [str; 4] = [norm.clone(), "${norm}-wal", "${norm}-shm", "${norm}-journal"]
+    let fids: Vec<std.sys.FileId> = []
+    for p in paths {
+        match try std.sys.Fs.lstat(p) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => fail btm.core.AdapterError.Unavailable {
+                provider: "sqlite"
+                reason: "strict metadata preflight (lstat) failed for SQLite family path '$p': $err"
+            }
+            .Ok(st) => {
+                if !(st.kind is .File) {
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "SQLite family path '$p' is not a regular file (refusing symlink, directory, or special file)"
+                    }
+                }
+                if st.file_id() is .Some(fid) {
+                    for prev in fids {
+                        if prev == fid {
+                            fail btm.core.AdapterError.Unavailable {
+                                provider: "sqlite"
+                                reason: "SQLite family path '$p' shares inode (dev, ino) with another member of the database file family; refusing unsafe access"
+                            }
+                        }
+                    }
+                    fids.push(fid)
+                }
+            }
+        }
     }
 }
 
@@ -1035,6 +1140,64 @@ pub fn remove_file_if_exists(
 /// Best-effort removal of a temporary file created exclusively by this adapter.
 pub fn try_remove_temp_file(path: str) -> bool needs { std.sys.Fs } {
     match try remove_file_if_exists(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Removes `path` ONLY if its live `lstat` `(dev, ino)` identity strictly matches `expected_fid`.
+/// Never unlinks a foreign replacement, symlink, or unreadable path.
+pub fn try_remove_if_file_id(
+    path: str,
+    expected_fid: BoundFileId,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(live_fid) = try stat_bound_file_id(path) else {
+        return false
+    }
+    if live_fid != expected_fid {
+        return false
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Removes `marker_path` ONLY if it still decodes as our own `pending_commit: true, file_id: .None`
+/// ownership marker matching `expected_ownership`. Never removes a foreign or finalized marker.
+pub fn try_remove_own_pending_marker(
+    marker_path: str,
+    expected_ownership: btm.core.OwnershipMarker,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(sc) = try read_ownership_sidecar(marker_path) else {
+        return false
+    }
+    if !sc.pending_commit || sc.file_id.is_some() || !sc.ownership.matches(expected_ownership) {
+        return false
+    }
+    match try std.sys.Fs.remove(marker_path) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Removes `marker_path` ONLY if it still decodes as our own finalized ownership marker bound to
+/// `expected_ownership` and `expected_fid`.
+pub fn try_remove_own_bound_marker(
+    marker_path: str,
+    expected_ownership: btm.core.OwnershipMarker,
+    expected_fid: BoundFileId,
+) -> bool needs { std.sys.Fs } {
+    let .Ok(sc) = try read_ownership_sidecar(marker_path) else {
+        return false
+    }
+    if sc.pending_commit
+        || sc.file_id != .Some(expected_fid)
+        || !sc.ownership.matches(expected_ownership)
+    {
+        return false
+    }
+    match try std.sys.Fs.remove(marker_path) {
         .Ok(_) => true
         .Err(_) => false
     }

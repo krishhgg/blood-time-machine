@@ -88,6 +88,16 @@ typedef struct BtmSqliteWatermarkResult {
     uint64_t err_buf;
 } BtmSqliteWatermarkResult;
 
+typedef struct BtmSqliteValidateResult {
+    int32_t rc;
+    int32_t extended_rc;
+    uint64_t file_size;
+    uint64_t sha256_buf;
+    uint64_t integrity_buf;
+    uint64_t schema_buf;
+    uint64_t err_buf;
+} BtmSqliteValidateResult;
+
 uint64_t btm_sqlite_buf_len(uint64_t handle);
 int32_t btm_sqlite_buf_copy(uint64_t handle, uint8_t *dst, size_t dst_len);
 void btm_sqlite_buf_free(uint64_t handle);
@@ -156,6 +166,20 @@ BtmSqliteTextResult btm_sqlite_exec(
 BtmSqliteWatermarkResult btm_sqlite_read_write_watermark(
     const uint8_t *path,
     size_t path_len
+);
+
+BtmSqliteTextResult btm_sqlite_read_file_isolated(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *forbidden_source_path,
+    size_t forbidden_source_path_len
+);
+
+BtmSqliteValidateResult btm_sqlite_validate_backup_isolated(
+    const uint8_t *path,
+    size_t path_len,
+    const uint8_t *forbidden_source_path,
+    size_t forbidden_source_path_len
 );
 
 #ifdef __cplusplus

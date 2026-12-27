@@ -364,22 +364,52 @@ pub struct LiveClusterReservation {
     pub source_database: str
 }
 
+/// Scope passed to `scan_cluster_recovery_reservations` so malformed BTM ownership/recovery
+/// metadata targeting this cluster and physical source database FAILS CLOSED while completely
+/// unrelated third-party PostgreSQL database comments are ignored.
+@derive(Eq, Show)
+pub struct ReservationScanScope {
+    pub cluster_identity: str
+    pub source_database: str
+    pub source_identity: str
+    pub target_database_name: Option<str> = .None
+}
+
+priv fn is_btm_recovery_db_name(datname: str) -> bool {
+    datname.starts_with("btm_ret_")
+        || datname.starts_with("btm_drp_")
+        || datname.starts_with("btm_stg_")
+        || datname.starts_with("btm_tmp_")
+}
+
+priv fn looks_like_btm_marker(raw: str) -> bool {
+    raw.contains("\"marker_version\"")
+        || raw.contains("\"recovery_reservation\"")
+        || raw.contains("\"verification_digest\"")
+        || raw.contains("\"resource_identity\"")
+        || raw.contains("\"cluster_identity\"")
+        || raw.contains("\"database_oid\"")
+        || raw.contains("\"ownership_generation\"")
+}
+
 /// Scans `pg_database` + `pg_shdescription` under the cluster advisory lock for ALL active
-/// cluster-visible recovery reservations matching `cluster_identity`:
+/// cluster-visible recovery reservations matching `scope.cluster_identity`:
 /// 1. Explicit `ClusterRecoveryReservation` stamped in `DatabaseOwnershipMarker.recovery_reservation`
 ///    BEFORE retiring/renaming a canonical or staged database; AND
 /// 2. Implicit displaced/retired databases whose live `datname` diverges from their canonical
 ///    `marker.database_name` (e.g., `btm_ret_*` or `btm_drp_*` carrying a canonical DB marker).
 ///
-/// Ensures callers using a DIFFERENT `state_dir` still observe active recovery reservations and
-/// never reclaim vacant canonical names or overwrite foreign recovery state!
+/// FAILS CLOSED (`CorruptArtifact`) on ANY malformed BTM ownership/recovery metadata or
+/// stripped comment on a BTM recovery database (`btm_ret_*`/`btm_drp_*`/`btm_stg_*`/`btm_tmp_*`)
+/// scoped to `scope.source_database`/`scope.target_database_name`, while continuing to ignore
+/// completely unrelated third-party PostgreSQL database comments!
 pub fn scan_cluster_recovery_reservations(
     mut conn: pg.Conn,
-    cluster_identity: str,
+    scope: ReservationScanScope,
 ) -> Vec<LiveClusterReservation> needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
     let res = try {
         conn.query(
-            "SELECT d.oid::bigint::text, d.datname::text, pg_catalog.shobj_description(d.oid, 'pg_database')::text FROM pg_catalog.pg_database d WHERE pg_catalog.shobj_description(d.oid, 'pg_database') IS NOT NULL ORDER BY d.datname",
+            "SELECT d.oid::bigint::text, d.datname::text, pg_catalog.shobj_description(d.oid, 'pg_database')::text FROM pg_catalog.pg_database d WHERE pg_catalog.shobj_description(d.oid, 'pg_database') IS NOT NULL OR pg_catalog.left(d.datname, 8) IN ('btm_ret_', 'btm_drp_', 'btm_stg_', 'btm_tmp_') ORDER BY d.datname",
             [],
             0u64,
             .None,
@@ -387,15 +417,47 @@ pub fn scan_cluster_recovery_reservations(
     } catch {
         err => fail map_pg_err("scan_cluster_recovery_reservations", err)
     }
+    let src_hash = btm.core.sha256_str_digest(scope.source_database)
+    let src_tag = "_${src_hash[7..15]}_"
     let out: Vec<LiveClusterReservation> = []
     for row in res.rows {
         let rv = row.view_of()
         let oid = cell_req_u64(rv, 0u64, "oid")?
         let datname = cell_req_str(rv, 1u64, "datname")?
         let maybe_comment = cell_opt_str(rv, 2u64, "comment")?
-        let .Some(raw) = maybe_comment else { continue }
-        let .Ok(marker) = (try DatabaseOwnershipMarker.decode_json(raw)) else { continue }
-        if marker.cluster_identity != cluster_identity {
+        let .Some(raw) = maybe_comment else {
+            if is_btm_recovery_db_name(datname) && datname.contains(src_tag) {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: datname.clone()
+                    reason: "BTM recovery database '$datname' (oid=$oid) has missing/NULL ownership metadata; refusing to ignore or permit canonical reclamation"
+                }
+            }
+            continue
+        }
+        let marker = match (try DatabaseOwnershipMarker.decode_json(raw)) {
+            .Ok(m) => m
+            .Err(decode_err) => {
+                let is_scoped_recovery_db = is_btm_recovery_db_name(datname) && datname.contains(src_tag)
+                let is_btm_like = looks_like_btm_marker(raw)
+                let mentions_target = if scope.target_database_name is .Some(tdb) {
+                    datname == tdb || raw.contains(tdb)
+                } else {
+                    false
+                }
+                let mentions_source = datname.contains(src_tag)
+                    || raw.contains(scope.source_database)
+                    || raw.contains(src_tag)
+                    || raw.contains(scope.source_identity)
+                if is_scoped_recovery_db || (is_btm_like && (mentions_target || mentions_source)) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: datname.clone()
+                        reason: "malformed BTM ownership/recovery metadata on database '$datname' (oid=$oid): $decode_err; refusing to ignore or permit canonical reclamation"
+                    }
+                }
+                continue
+            }
+        }
+        if marker.cluster_identity != scope.cluster_identity {
             continue
         }
         if marker.recovery_reservation is .Some(r) {
@@ -693,6 +755,30 @@ pub fn acquire_pg_advisory_lock(
     } catch {
         err => fail map_pg_err("pg_advisory_lock", err)
     }
+}
+
+/// Non-blocking probe for the cluster-scoped PostgreSQL session advisory lock (`pg_try_advisory_lock`).
+/// Returns `true` if acquired on `conn` (caller must release it), or `false` if another session holds it.
+pub fn try_acquire_pg_advisory_lock(
+    mut conn: pg.Conn,
+    cluster_identity: str,
+    source_database: str,
+) -> bool needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
+    let lock_key = "btm.pg.mgmt.v1:${cluster_identity}:${source_database}"
+    let res = try {
+        conn.query(
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+            [pg.Param.text(lock_key)],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("pg_try_advisory_lock", err)
+    }
+    if res.rows.is_empty() {
+        return false
+    }
+    cell_req_bool(res.rows[0].view_of(), 0u64, "pg_try_advisory_lock")?
 }
 
 /// Releases the cluster-scoped PostgreSQL session advisory lock (best-effort on cleanup/defer paths).

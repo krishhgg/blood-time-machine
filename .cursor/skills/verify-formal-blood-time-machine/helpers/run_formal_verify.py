@@ -31,9 +31,9 @@ FORMAL_TEST_FILES = [
 
 EXPECTED_TEST_COUNT = 7
 EXPECTED_MUTANTS = {
-    "checkpoint_sm": 12,
-    "fork_verify_sm": 18,
-    "workspace_mutation_sm": 30,
+    "checkpoint_sm": 13,
+    "fork_verify_sm": 20,
+    "workspace_mutation_sm": 33,
 }
 EXPECTED_EVENTS = {
     "checkpoint_sm": 28,
@@ -104,6 +104,23 @@ def _parse_kv(raw: str) -> dict[str, str]:
             k, v = token.split("=", 1)
             out[k] = v
     return out
+
+
+def _require_int(
+    metrics: dict[str, str],
+    model_name: str,
+    key: str,
+    errors: list[str],
+) -> int | None:
+    raw = metrics.get(key)
+    if raw is None or raw == "":
+        errors.append(f"model '{model_name}' missing required metric key '{key}'")
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        errors.append(f"model '{model_name}' metric key '{key}' is not an integer: {raw!r}")
+        return None
 
 
 def _resolve_blood_bin() -> str:
@@ -200,77 +217,105 @@ def validate_blood_output(returncode: int, combined: str) -> tuple[int, dict[str
                     errors.append(
                         f"model '{model_name}' field '{vfield}' must be 'Proved', got {got_v!r}"
                     )
-            exp_states = int(m.get("explore_states", "0"))
-            exp_edges = int(m.get("explore_edges", "0"))
-            ref_states = int(m.get("refine_states", "0"))
-            fair_viol = int(m.get("liveness_fair", "1"))
-            events_offered = int(m.get("events_offered", "0"))
-            checked_pairs = int(m.get("checked_state_events", "0"))
+            exp_states = _require_int(m, model_name, "explore_states", errors)
+            exp_edges = _require_int(m, model_name, "explore_edges", errors)
+            ref_states = _require_int(m, model_name, "refine_states", errors)
+            ref_edges = _require_int(m, model_name, "refine_edges", errors)
+            fair_viol = _require_int(m, model_name, "liveness_fair", errors)
+            events_offered = _require_int(m, model_name, "events_offered", errors)
+            checked_pairs = _require_int(m, model_name, "checked_state_events", errors)
 
             floors = MIN_FLOORS[model_name]
-            if exp_states < floors["explore_states"]:
+            if exp_states is not None and exp_states < floors["explore_states"]:
                 errors.append(
                     f"model '{model_name}' explore_states={exp_states} regressed below floor {floors['explore_states']}"
                 )
-            if exp_edges < floors["explore_edges"]:
+            if exp_edges is not None and exp_edges < floors["explore_edges"]:
                 errors.append(
                     f"model '{model_name}' explore_edges={exp_edges} regressed below floor {floors['explore_edges']}"
                 )
-            if ref_states < exp_states:
+            if ref_states is not None and exp_states is not None and ref_states < exp_states:
                 errors.append(
                     f"model '{model_name}' invalid refinement coverage: refine_states={ref_states} < explore_states={exp_states}"
                 )
-            if fair_viol != 0:
+            if ref_edges is not None:
+                if ref_edges <= 0:
+                    errors.append(
+                        f"model '{model_name}' invalid refinement edges: refine_edges={ref_edges} must be > 0"
+                    )
+                elif exp_edges is not None and ref_edges < exp_edges:
+                    errors.append(
+                        f"model '{model_name}' invalid refinement coverage: refine_edges={ref_edges} < explore_edges={exp_edges}"
+                    )
+            if fair_viol is not None and fair_viol != 0:
                 errors.append(
                     f"model '{model_name}' reported non-zero violating fair cycles: liveness_fair={fair_viol}"
                 )
 
             expected_events = EXPECTED_EVENTS[model_name]
-            if events_offered != expected_events:
+            if events_offered is not None and events_offered != expected_events:
                 errors.append(
                     f"model '{model_name}' events_offered={events_offered}, expected exact {expected_events}"
                 )
-            expected_pairs = exp_states * expected_events
-            if checked_pairs != expected_pairs:
-                errors.append(
-                    f"model '{model_name}' checked_state_events={checked_pairs} != explore_states({exp_states}) * expected_events({expected_events}) = {expected_pairs}"
-                )
+            if checked_pairs is not None and exp_states is not None:
+                expected_pairs = exp_states * expected_events
+                if checked_pairs <= 0 or checked_pairs != expected_pairs:
+                    errors.append(
+                        f"model '{model_name}' checked_state_events={checked_pairs} != explore_states({exp_states}) * expected_events({expected_events}) = {expected_pairs}"
+                    )
 
             if model_name == "fork_verify_sm":
-                b_states = int(m.get("binding_states", "0"))
-                b_edges = int(m.get("binding_edges", "0"))
-                b_events = int(m.get("binding_events_offered", "0"))
-                b_pairs = int(m.get("binding_checked_state_events", "0"))
-                if b_states < floors["binding_states"]:
+                b_states = _require_int(m, model_name, "binding_states", errors)
+                b_edges = _require_int(m, model_name, "binding_edges", errors)
+                b_ref_states = _require_int(m, model_name, "binding_refine_states", errors)
+                b_ref_edges = _require_int(m, model_name, "binding_refine_edges", errors)
+                b_events = _require_int(m, model_name, "binding_events_offered", errors)
+                b_pairs = _require_int(m, model_name, "binding_checked_state_events", errors)
+                if b_states is not None and b_states < floors["binding_states"]:
                     errors.append(
                         f"model '{model_name}' binding_states={b_states} regressed below floor {floors['binding_states']}"
                     )
-                if b_edges < floors["binding_edges"]:
+                if b_edges is not None and b_edges < floors["binding_edges"]:
                     errors.append(
                         f"model '{model_name}' binding_edges={b_edges} regressed below floor {floors['binding_edges']}"
                     )
-                if b_events != EXPECTED_BINDING_EVENTS:
+                if b_ref_states is not None and b_states is not None and b_ref_states < b_states:
+                    errors.append(
+                        f"model '{model_name}' invalid binding refinement coverage: binding_refine_states={b_ref_states} < binding_states={b_states}"
+                    )
+                if b_ref_edges is not None:
+                    if b_ref_edges <= 0:
+                        errors.append(
+                            f"model '{model_name}' invalid binding refinement edges: binding_refine_edges={b_ref_edges} must be > 0"
+                        )
+                    elif b_edges is not None and b_ref_edges < b_edges:
+                        errors.append(
+                            f"model '{model_name}' invalid binding refinement coverage: binding_refine_edges={b_ref_edges} < binding_edges={b_edges}"
+                        )
+                if b_events is not None and b_events != EXPECTED_BINDING_EVENTS:
                     errors.append(
                         f"model '{model_name}' binding_events_offered={b_events}, expected exact {EXPECTED_BINDING_EVENTS}"
                     )
-                if b_pairs != b_states * EXPECTED_BINDING_EVENTS:
+                if b_pairs is not None and b_states is not None and (
+                    b_pairs <= 0 or b_pairs != b_states * EXPECTED_BINDING_EVENTS
+                ):
                     errors.append(
                         f"model '{model_name}' binding_checked_state_events={b_pairs} != binding_states({b_states}) * {EXPECTED_BINDING_EVENTS}"
                     )
 
             if model_name == "workspace_mutation_sm":
-                u_states = int(m.get("untouched_states", "0"))
-                u_edges = int(m.get("untouched_edges", "0"))
-                u_fair = int(m.get("untouched_fair", "1"))
-                if u_states < floors["untouched_states"]:
+                u_states = _require_int(m, model_name, "untouched_states", errors)
+                u_edges = _require_int(m, model_name, "untouched_edges", errors)
+                u_fair = _require_int(m, model_name, "untouched_fair", errors)
+                if u_states is not None and u_states < floors["untouched_states"]:
                     errors.append(
                         f"model '{model_name}' untouched_states={u_states} regressed below floor {floors['untouched_states']}"
                     )
-                if u_edges < floors["untouched_edges"]:
+                if u_edges is not None and u_edges < floors["untouched_edges"]:
                     errors.append(
                         f"model '{model_name}' untouched_edges={u_edges} regressed below floor {floors['untouched_edges']}"
                     )
-                if u_fair != 0:
+                if u_fair is not None and u_fair != 0:
                     errors.append(
                         f"model '{model_name}' untouched_fair={u_fair}, expected 0"
                     )
@@ -335,12 +380,12 @@ def _valid_sample_transcript() -> str:
     return "\n".join(
         [
             "FORMAL_METRIC model=checkpoint_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved explore_states=5257 explore_edges=147196 explore_depth=16 liveness_sccs=447 liveness_fair=0 refine_states=5257 refine_edges=147196 refine_depth=15 events_offered=28 checked_state_events=147196 fairness=Weak(Reconcile),Weak(CleanupStaging)",
-            "FORMAL_MUTANTS model=checkpoint_sm caught=12",
-            "FORMAL_METRIC model=fork_verify_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved binding_explore_verdict=Proved binding_refine_verdict=Proved explore_states=7130 explore_edges=313720 explore_depth=22 liveness_sccs=300 liveness_fair=0 refine_states=7130 refine_edges=313720 refine_depth=21 binding_states=1824 binding_edges=21888 binding_depth=11 events_offered=44 checked_state_events=313720 binding_events_offered=12 binding_checked_state_events=21888 fairness=Weak(CleanupA),Weak(CleanupB),Weak(ReleaseHost),Strong(AdmitA)",
+            "FORMAL_MUTANTS model=checkpoint_sm caught=13",
+            "FORMAL_METRIC model=fork_verify_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved binding_explore_verdict=Proved binding_refine_verdict=Proved explore_states=7130 explore_edges=313720 explore_depth=22 liveness_sccs=300 liveness_fair=0 refine_states=7130 refine_edges=313720 refine_depth=21 binding_states=1824 binding_edges=21888 binding_depth=11 binding_refine_states=1824 binding_refine_edges=21888 events_offered=44 checked_state_events=313720 binding_events_offered=12 binding_checked_state_events=21888 fairness=Weak(CleanupA),Weak(CleanupB),Weak(ReleaseHost),Strong(AdmitA),Strong(AdmitB)",
             "FORMAL_TRUTH_TABLE model=fork_verify_sm combinations=8192 pass=1 regression=3 existing_failure=4 unstable=32 setup_failed=216 obsolete=7936",
-            "FORMAL_MUTANTS model=fork_verify_sm caught=18",
+            "FORMAL_MUTANTS model=fork_verify_sm caught=20",
             "FORMAL_METRIC model=workspace_mutation_sm explore_verdict=Proved liveness_verdict=Proved refine_verdict=Proved untouched_explore_verdict=Proved untouched_liveness_verdict=Proved explore_states=5936 explore_edges=178080 explore_depth=16 liveness_sccs=2072 liveness_fair=0 untouched_states=1856 untouched_edges=50112 untouched_depth=9 untouched_sccs=4 untouched_fair=0 refine_states=5936 refine_edges=178080 refine_depth=15 events_offered=30 checked_state_events=178080 fairness=Weak(Recover)",
-            "FORMAL_MUTANTS model=workspace_mutation_sm caught=30",
+            "FORMAL_MUTANTS model=workspace_mutation_sm caught=33",
             "ok listed=0 picked=7 executed=7 passed=7 failed=0 skipped=0 refused=0",
         ]
     )
@@ -406,6 +451,16 @@ def run_self_test() -> int:
             .replace("refine_states=5257 refine_edges=147196", "refine_states=3301 refine_edges=92428")
             .replace("checked_state_events=147196", "checked_state_events=92428"),
             "regressed below floor 5257",
+        ),
+        (
+            "reject_missing_refine_edges",
+            base.replace("refine_edges=147196 ", "", 1),
+            "missing required metric key 'refine_edges'",
+        ),
+        (
+            "reject_zero_refine_edges",
+            base.replace("refine_edges=147196", "refine_edges=0", 1),
+            "refine_edges=0 must be > 0",
         ),
     ]
 

@@ -1937,6 +1937,18 @@ priv fn capture_with_admin(
         }
     }
 
+    // Guard against overwriting or stranding durable recovery records (handoff journal or
+    // standalone cleanup retirements) binding this staging destination before creating a DB!
+    ensure_no_conflicting_recovery_records_for_target(
+        config,
+        mut admin,
+        TargetRecoveryGuard {
+            cluster_identity: cluster_id.clone()
+            database_name: tpl_db_name.clone()
+            resource_identity: dest_id.clone()
+        },
+    )?
+
     // Check live catalog for destination occupancy before creating.
     if query_database_info(mut admin, tpl_db_name)? is .Some(existing) {
         let occ_owner = if existing.comment is .Some(raw) {
@@ -2205,6 +2217,9 @@ pub enum HandoffExecutionHook {
     FailPostCommitOldForkDrop
     FailPostCommitCatalogRemove
     FailPostCommitJournalClear
+    FailPersistPromotingNewJournal
+    FailEarlyRefusalWorkDropAfterPrivateRename
+    FailPromoteRenameAndWorkDropAfterPrivateRename
 }
 
 /// Computes the expected pre-promotion `DatabaseOwnershipMarker` for `journal.work_db_name`
@@ -3378,6 +3393,202 @@ priv fn advance_persisted_quiescence_generation_durably(
     }
 }
 
+priv struct TargetRecoveryGuard {
+    cluster_identity: str
+    database_name: str
+    resource_identity: str
+}
+
+/// Guards database creation paths (`restore_with_admin` for BOTH `ownership_handoff: .None` and
+/// `.Some`, plus `capture_with_admin`) under `pg_mutation.lock` + PG advisory lock so a new
+/// database or provisional catalog entry can NEVER overwrite or strand an outstanding durable
+/// `HandoffJournalEntry` (`pg_handoff_journal.json`) or `PendingCleanupRetirement`
+/// (`pg_cleanup_retirements.json`) binding the same destination or canonical DB name!
+///
+/// - Committed handoff journals (`CommittedReadyToDisposeOld`) binding the target are reconciled
+///   cleanly first; if reconciliation fails (`NeedsManualInspection`), fails closed BEFORE creating.
+/// - Uncommitted/rollback handoff journals binding the target ALWAYS fail closed BEFORE creating
+///   so original rollback proof in `OwnedDatabaseCatalog` is never clobbered.
+/// - Standalone cleanup retirements binding the target are reconciled cleanly first; if disposal
+///   cannot complete (`ObjectInUse` / `OwnershipLost`), fails closed BEFORE creating.
+priv fn ensure_no_conflicting_recovery_records_for_target(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    target: TargetRecoveryGuard,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
+    if load_handoff_journal(config.state_dir)? is .Some(journal) {
+        let binds_target = journal.cluster_identity == target.cluster_identity
+            && journal.source_identity == config.source_identity
+            && (journal.final_fork_db_name == target.database_name
+                || journal.retire_db_name == target.database_name
+                || journal.work_db_name == target.database_name
+                || journal.pending_drop_db_name == .Some(target.database_name.clone())
+                || journal.new_ownership.resource_identity == target.resource_identity
+                || journal.old_ownership.resource_identity == target.resource_identity)
+        if binds_target {
+            if journal.phase is .CommittedReadyToDisposeOld {
+                match reconcile_handoff_journal_with_conn(
+                    config,
+                    mut admin,
+                    target.cluster_identity,
+                    .Normal,
+                )? {
+                    .Clean | .CompletedCommittedDisposal { .. } | .RolledBackToPreviousFork { .. } => ()
+                    .NeedsManualInspection { reason, .. } => fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "outstanding committed handoff journal '${journal.handoff_id}' binds destination '${target.resource_identity}' ('${target.database_name}') and failed reconciliation ($reason); refusing to create database or overwrite catalog proof"
+                    }
+                }
+            } else {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "unfinished handoff journal '${journal.handoff_id}' (phase ${journal.phase}) binds destination '${target.resource_identity}' ('${target.database_name}'); refusing to create database or overwrite rollback catalog proof — run reconcile_on_startup first"
+                }
+            }
+        }
+    }
+
+    let ret_ledger = load_cleanup_retirement_ledger(config.state_dir)?
+    for entry in ret_ledger.retirements {
+        let binds_target = entry.cluster_identity == target.cluster_identity
+            && entry.source_identity == config.source_identity
+            && (entry.original_database_name == target.database_name
+                || entry.private_drop_db_name == target.database_name
+                || entry.expected_ownership.resource_identity == target.resource_identity)
+        if !binds_target {
+            continue
+        }
+        match complete_pending_cleanup_retirement_with_conn(config, mut admin, entry)? {
+            .CompletedDisposal { .. }
+            | .AlreadyGoneCleared
+            | .UnstartedOrReplacedCleared => ()
+            .ObjectInUse { sqlstate, message } => fail btm.core.AdapterError.PreconditionFailed {
+                reason: "unfinished standalone cleanup retirement '${entry.retirement_id}' for '${target.database_name}' could not dispose '${entry.private_drop_db_name}' (SQLSTATE $sqlstate: $message); refusing to create database or overwrite catalog proof"
+            }
+            .OwnershipLost { reason } => fail btm.core.AdapterError.PreconditionFailed {
+                reason: "unfinished standalone cleanup retirement '${entry.retirement_id}' for '${target.database_name}' failed ownership verification ($reason); refusing to create database or overwrite catalog proof"
+            }
+        }
+    }
+}
+
+priv enum JournaledWorkDisposalOutcome {
+    DisposedAndJournalCleared
+    PendingCleanupRetained { detail: str }
+}
+
+/// Checked, journaled disposal of the staged handoff replacement (`journal.work_db_name`,
+/// `journal.work_oid`) on early handoff refusal/rollback while the previous owned fork is
+/// already verified intact at `journal.final_fork_db_name`.
+///
+/// Persists `phase = .RollingBackOldRestored` + `pending_drop_db_name = Some(btm_drp_*)` +
+/// `pending_drop_expected_oid = Some(work_oid)` BEFORE renaming `work_db_name -> btm_drp_*`,
+/// and clears catalog, `work_intent_key`, and `pg_handoff_journal.json` ONLY AFTER verified
+/// disposal succeeds!
+priv fn dispose_staged_work_db_journaled(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    journal: HandoffJournalEntry,
+    work_drop_spec: VerifiedDropSpec,
+    work_intent_key: IntentKey,
+    execution_hook: HandoffExecutionHook,
+) -> JournaledWorkDisposalOutcome needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} {
+    let target_pdb = match journal.pending_drop_db_name {
+        .Some(existing_pdb) => existing_pdb.clone()
+        .None => {
+            let tag = match (try random_short_hex()) {
+                .Ok(t) => t
+                .Err(err) => return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                    detail: "failed to allocate private drop tag ($err); handoff journal retained"
+                }
+            }
+            let fresh_pdb = derive_handoff_temp_db_name(
+                "btm_drp",
+                config.source_database,
+                journal.work_oid,
+                tag,
+            )
+            let j_drop = HandoffJournalEntry {
+                phase: .RollingBackOldRestored
+                pending_drop_db_name: .Some(fresh_pdb.clone())
+                pending_drop_expected_oid: .Some(journal.work_oid)
+                ..journal.clone()
+            }
+            if (try save_handoff_journal(config.state_dir, j_drop)) is .Err(err) {
+                return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                    detail: "failed to persist pending_drop_db_name '$fresh_pdb' ($err); handoff journal retained"
+                }
+            }
+            fresh_pdb
+        }
+    }
+
+    if execution_hook is .FailEarlyRefusalWorkDropAfterPrivateRename {
+        match (try retire_db_to_private_drop_name(
+            config,
+            mut admin,
+            work_drop_spec,
+            .Some(target_pdb.clone()),
+        )) {
+            .Ok(.Retired { private_name, .. }) => return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                detail: "simulated crash strictly after renaming '${journal.work_db_name}' to '$private_name'; handoff journal retained for startup recovery"
+            }
+            other => return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                detail: "early-refusal private rename probe returned $other; handoff journal retained"
+            }
+        }
+    }
+
+    match (try exec_verified_private_retire_and_drop_with_name(
+        config,
+        mut admin,
+        work_drop_spec,
+        .Some(target_pdb),
+    )) {
+        .Ok(.Dropped | .DoesNotExist) => {
+            if (try remove_owned_catalog_record(
+                config.state_dir,
+                OwnedCatalogKey {
+                    cluster_identity: journal.cluster_identity.clone()
+                    database_name: journal.work_db_name.clone()
+                },
+            )) is .Err(err) {
+                return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                    detail: "dropped '${journal.work_db_name}' but failed to remove its catalog record ($err); handoff journal retained"
+                }
+            }
+            if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
+                return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                    detail: "dropped '${journal.work_db_name}' but failed to clear work_intent ($err); handoff journal retained"
+                }
+            }
+            if (try clear_handoff_journal(config.state_dir)) is .Err(err) {
+                return JournaledWorkDisposalOutcome.PendingCleanupRetained {
+                    detail: "dropped '${journal.work_db_name}' but failed to clear handoff journal ($err); handoff journal retained"
+                }
+            }
+            JournaledWorkDisposalOutcome.DisposedAndJournalCleared
+        }
+        .Ok(.ObjectInUse { sqlstate, message }) => JournaledWorkDisposalOutcome.PendingCleanupRetained {
+            detail: "staged replacement '${journal.work_db_name}' in use (SQLSTATE $sqlstate: $message); handoff journal retained"
+        }
+        .Ok(.OwnershipLost { reason }) => JournaledWorkDisposalOutcome.PendingCleanupRetained {
+            detail: "staged replacement '${journal.work_db_name}' ownership verification failed ($reason); handoff journal retained"
+        }
+        .Err(err) => JournaledWorkDisposalOutcome.PendingCleanupRetained {
+            detail: "failed to dispose staged replacement '${journal.work_db_name}' ($err); handoff journal retained"
+        }
+    }
+}
+
 priv fn finalize_restored_fork(
     config: AdapterConfig,
     mut admin: pg.Conn,
@@ -3519,23 +3730,46 @@ priv fn finalize_restored_fork(
         save_handoff_journal(config.state_dir, journal_retiring)?
 
         // Phase 1: Rename old fork -> retire_db_name (refuses cleanly on 55006, zero eviction!).
+        // On early refusal, KEEP journal intact and execute checked, journaled disposal of
+        // `work_db_name` (persisting `pending_drop_db_name` + `work_oid` BEFORE rename), clearing
+        // the journal and reporting cleanup success ONLY when verified disposal actually succeeded!
         match exec_rename_database(mut admin, spec.final_fork_db_name, old_fork.retire_db_name)? {
             .Renamed => ()
             .ObjectInUse { sqlstate, message } => {
-                clear_handoff_journal(config.state_dir)?
-                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
+                let disp = dispose_staged_work_db_journaled(
+                    config,
+                    mut admin,
+                    journal_retiring,
+                    work_drop_spec,
+                    work_intent_key,
+                    spec.execution_hook,
+                )
+                let cleanup_note = match disp {
+                    .DisposedAndJournalCleared => "staged replacement cleaned up and existing fork preserved intact"
+                    .PendingCleanupRetained { detail } => "existing fork preserved intact; staged replacement cleanup pending recovery ($detail)"
+                }
                 return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                     destination_identity: dest_id.clone()
                     current_owner_id: old_fork.old_marker.owner_id.clone()
-                    reason: "existing fork database '${spec.final_fork_db_name}' has active connections (SQLSTATE $sqlstate: $message); staged replacement cleaned up and existing fork preserved intact"
+                    reason: "existing fork database '${spec.final_fork_db_name}' has active connections (SQLSTATE $sqlstate: $message); $cleanup_note"
                 }
             }
             .AlreadyExists { sqlstate, message } => {
-                clear_handoff_journal(config.state_dir)?
-                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
+                let disp = dispose_staged_work_db_journaled(
+                    config,
+                    mut admin,
+                    journal_retiring,
+                    work_drop_spec,
+                    work_intent_key,
+                    spec.execution_hook,
+                )
+                let cleanup_note = match disp {
+                    .DisposedAndJournalCleared => "; staged replacement cleaned up"
+                    .PendingCleanupRetained { detail } => "; staged replacement cleanup pending recovery ($detail)"
+                }
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "handoff_retire_rename"
-                    reason: "retirement database name collision '${old_fork.retire_db_name}' (SQLSTATE $sqlstate: $message)"
+                    reason: "retirement database name collision '${old_fork.retire_db_name}' (SQLSTATE $sqlstate: $message)$cleanup_note"
                 }
             }
         }
@@ -3545,9 +3779,23 @@ priv fn finalize_restored_fork(
             phase: .PromotingNew
             ..journal_retiring.clone()
         }
+        if spec.execution_hook is .FailPersistPromotingNewJournal {
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "persist_promoting_new_journal"
+                reason: "injected failure persisting PromotingNew handoff journal after retiring old fork"
+            }
+        }
         save_handoff_journal(config.state_dir, journal_promoting)?
 
-        let promote_res = try exec_rename_database(mut admin, spec.work_db_name, spec.final_fork_db_name)
+        let promote_res: Result<RenameDbResult, btm.core.AdapterError> =
+            if spec.execution_hook is .FailPromoteRenameAndWorkDropAfterPrivateRename {
+                .Ok(RenameDbResult.AlreadyExists {
+                    sqlstate: "42P04"
+                    message: "injected early promotion rename failure"
+                })
+            } else {
+                try exec_rename_database(mut admin, spec.work_db_name, spec.final_fork_db_name)
+            }
         let promoted = promote_res is .Ok(.Renamed)
         if !promoted {
             let promote_detail = format_rename_failure_detail(promote_res)
@@ -3557,20 +3805,29 @@ priv fn finalize_restored_fork(
                 spec.final_fork_db_name,
                 old_fork.old_oid,
             )
-            if rb_outcome is .RestoredVerified { .. } {
-                match (try clear_handoff_journal(config.state_dir)) {
-                    .Ok(_) | .Err(_) => ()
+            let disposal_note = if rb_outcome is .RestoredVerified { .. } {
+                let work_hook = if spec.execution_hook is .FailPromoteRenameAndWorkDropAfterPrivateRename {
+                    HandoffExecutionHook.FailEarlyRefusalWorkDropAfterPrivateRename
+                } else {
+                    spec.execution_hook
                 }
-                rollback_verified_owned_db_best_effort(config, mut admin, work_drop_spec, work_intent_key)
+                match dispose_staged_work_db_journaled(
+                    config,
+                    mut admin,
+                    journal_promoting,
+                    work_drop_spec,
+                    work_intent_key,
+                    work_hook,
+                ) {
+                    .DisposedAndJournalCleared => "; staged replacement cleaned up"
+                    .PendingCleanupRetained { detail } => "; staged replacement cleanup pending recovery ($detail)"
+                }
+            } else {
+                "; handoff journal retained for startup reconciliation"
             }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "handoff_promote_rename"
-                reason: format_handoff_promote_failure(
-                    spec.work_db_name,
-                    spec.final_fork_db_name,
-                    promote_detail,
-                    rb_outcome,
-                )
+                reason: "${format_handoff_promote_failure(spec.work_db_name, spec.final_fork_db_name, promote_detail, rb_outcome)}$disposal_note"
             }
         }
 
@@ -3866,7 +4123,20 @@ priv fn restore_with_admin(
     let fork_owner_role = config.effective_template_owner_role()
     let live_cluster_id = query_cluster_identity(mut admin)?
 
-    // Refuse new handoff if a prior unfinished handoff journal exists on disk!
+    // Guard BOTH ordinary restores (`ownership_handoff: .None`) AND handoffs against any
+    // outstanding durable recovery record (`pg_handoff_journal.json` or `pg_cleanup_retirements.json`)
+    // binding this destination/canonical DB name BEFORE creating any DB or touching catalog proof!
+    ensure_no_conflicting_recovery_records_for_target(
+        config,
+        mut admin,
+        TargetRecoveryGuard {
+            cluster_identity: live_cluster_id.clone()
+            database_name: fork_db_name.clone()
+            resource_identity: dest_id.clone()
+        },
+    )?
+
+    // Refuse new handoff if ANY prior unfinished handoff journal exists in this single-slot state_dir!
     if req.ownership_handoff.is_some() && load_handoff_journal(config.state_dir)?.is_some() {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "unfinished handoff journal exists in '${config.state_dir}'; run reconcile_on_startup before starting a new handoff"

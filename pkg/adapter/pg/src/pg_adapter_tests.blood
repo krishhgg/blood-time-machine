@@ -8108,3 +8108,484 @@ test "pg16: Round 4 P2 crash recovery after rollback replacement private btm_drp
         }
     }
 }
+
+// ============================================================================
+// Integration Test 35 (Round 5 P1): Ordinary Restore & Capture Guard Against
+// Outstanding Handoff Journals (`PromotingNew` Persist Failure) & Standalone
+// Cleanup Retirements Before Creating DBs or Overwriting Catalog Proof
+// ============================================================================
+
+test "pg16: Round 5 P1 ordinary restore and capture guard against interrupted handoff retirement and unfinished standalone cleanup retirement" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("r5p1grd", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner_a = mk_owner("owner_grd_a", "run_grd_01", .Some("fk_grd_00001"))
+        let owner_b = mk_owner("owner_grd_b", "run_grd_02", .Some("fk_grd_00002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_r5grd_0001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_grd")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_grd")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:grd_01", cfg.source_identity, owner_a, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else { return }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_grd_01", 4)
+
+            let fork_v1 = mk_dest(.PostgresClone, "pg:fork:grd_target", cfg.source_identity, owner_a, 4)
+            let fork_v2 = mk_dest(.PostgresClone, "pg:fork:grd_target", cfg.source_identity, owner_b, 5)
+            let fork_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fork_v1.destination_identity)
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_v1.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+            })? is .Restored { .. }
+
+            let seed_pid: u64 = 0u64
+            {
+                let app = connect_app_db(cfg, fork_db)?
+                defer app.close()
+                seed_pid = query_self_backend_pid(mut app)?
+                let _ = app.simple_query(
+                    "INSERT INTO public.orders (order_id, customer, amount_cents, status) VALUES ('ord_r5_v1', 'r5_must_survive', 444, 'v1')",
+                )?
+            }
+            let live_cluster = ""
+            let orig_oid: u64 = 0u64
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [seed_pid])
+                live_cluster = query_cluster_identity(mut admin)?
+                let .Some(fi) = query_database_info(mut admin, fork_db)? else { return }
+                orig_oid = fi.oid
+            }
+
+            // --- Part A: Exact Round 5 P1 Counterexample ---
+            // 1. Handoff renames `fork_db -> retire_db`, then persisting `PromotingNew` fails ->
+            //    canonical `fork_db` is VACANT in PG while `RetiringOld` journal & catalog proof remain!
+            let ho_req = btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_v2.clone()
+                fencing: f5
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fork_v1.ownership.clone()
+                    new_ownership: fork_v2.ownership
+                    handoff_reason: "r5 promoting_new persist failure test"
+                })
+            }
+            assert (try execute_restore_with_hook_on_state(
+                state_h,
+                ho_req,
+                .FailPersistPromotingNewJournal,
+            )) is .Err(.TransientFailure { operation: "persist_promoting_new_journal", .. })
+            let .Some(j_ret) = load_handoff_journal(cfg.state_dir)? else {
+                std.test.fail_msg("expected retained RetiringOld handoff journal")
+                return
+            }
+            assert j_ret.phase == .RetiringOld
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, fork_db)?.is_none()
+                assert query_database_info(mut admin, j_ret.retire_db_name)?.is_some()
+            }
+
+            // 2. Immediate ORDINARY restore (`ownership_handoff: .None`) to the SAME destination
+            //    MUST fail closed (`PreconditionFailed`) BEFORE creating `fork_db` or clobbering
+            //    `OwnedDatabaseCatalog[fork_db]`!
+            let ord_res = try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_v1.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                ownership_handoff: .None
+            })
+            assert ord_res is .Err(.PreconditionFailed { .. })
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, fork_db)?.is_none()
+            }
+            let .Some(cat_orig) = lookup_owned_catalog_record(cfg.state_dir, OwnedCatalogKey {
+                cluster_identity: live_cluster.clone()
+                database_name: fork_db.clone()
+            })? else {
+                std.test.fail_msg("original rollback catalog proof was clobbered!")
+                return
+            }
+            assert cat_orig.database_oid == orig_oid
+
+            // 3. Startup recovery rolls `retire_db -> fork_db` and disposes `work_db` cleanly!
+            let rep = reconcile_on_startup(cfg)?
+            assert rep.handoff_outcome == HandoffReconcileOutcome.RolledBackToPreviousFork {
+                handoff_id: j_ret.handoff_id
+                final_fork_db_name: fork_db.clone()
+                restored_oid: orig_oid
+                recovered_from_phase: .RetiringOld
+            }
+            let chk_pid: u64 = 0u64
+            {
+                let app = connect_app_db(cfg, fork_db)?
+                defer app.close()
+                chk_pid = query_self_backend_pid(mut app)?
+                let r = app.query("SELECT customer FROM public.orders WHERE order_id = 'ord_r5_v1'", [], 0u64, .None)?
+                assert cell_req_str(r.rows[0].view_of(), 0u64, "customer")? == "r5_must_survive"
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [chk_pid])
+            }
+
+            // --- Part B: Unfinished Standalone Cleanup Retirement Guard ---
+            // Simulate crash strictly after `fork_db -> btm_drp_*` rename!
+            let priv_drp = derive_handoff_temp_db_name("btm_drp", cfg.source_database, orig_oid, "a9b8")
+            let saved_comment = ""
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let .Some(fi) = query_database_info(mut admin, fork_db)? else { return }
+                saved_comment = fi.comment ?? ""
+                let fm = DatabaseOwnershipMarker.decode_json(saved_comment)?
+                record_pending_cleanup_retirement(cfg.state_dir, PendingCleanupRetirement {
+                    retirement_id: "pg_cln_${orig_oid}_r5p1guard0001"
+                    cluster_identity: live_cluster.clone()
+                    source_identity: cfg.source_identity.clone()
+                    original_database_name: fork_db.clone()
+                    private_drop_db_name: priv_drp.clone()
+                    expected_oid: orig_oid
+                    expected_owner_role: fi.owner_role
+                    expected_checkpoint_id: cp_id.value.clone()
+                    expected_ownership: fork_v1.ownership.clone()
+                    expected_verification_digest: fm.verification_digest
+                })?
+                exec_set_allow_connections(mut admin, fork_db, false)?
+                assert exec_rename_database(mut admin, fork_db, priv_drp)? == .Renamed
+                // Strip comment on `priv_drp` so auto-reconciliation CANNOT drop it!
+                let q_priv = sql_quote_ident(priv_drp)?
+                let _ = admin.simple_query("COMMENT ON DATABASE ${q_priv} IS NULL")?
+            }
+
+            // (b1) Unreconcilable standalone cleanup retirement -> ordinary restore FAILS CLOSED
+            //      preserving `priv_drp`, `OwnedDatabaseCatalog[fork_db]`, and retirement record!
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_v1.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                ownership_handoff: .None
+            })) is .Err(.PreconditionFailed { .. })
+            assert load_cleanup_retirement_ledger(cfg.state_dir)?.retirements.len() == 1
+            let .Some(cat_still) = lookup_owned_catalog_record(cfg.state_dir, OwnedCatalogKey {
+                cluster_identity: live_cluster.clone()
+                database_name: fork_db.clone()
+            })? else { return }
+            assert cat_still.database_oid == orig_oid
+
+            // (b2) Restore genuine comment on `priv_drp` -> ordinary restore reconciles and
+            //      cleanly disposes `priv_drp` FIRST, then creates the fresh fork safely!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, priv_drp, saved_comment)?
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat
+                destination: fork_v1.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                ownership_handoff: .None
+            })? is .Restored { .. }
+            assert load_cleanup_retirement_ledger(cfg.state_dir)?.retirements.is_empty()
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, priv_drp)?.is_none()
+                let .Some(new_fi) = query_database_info(mut admin, fork_db)? else { return }
+                assert new_fi.oid != orig_oid
+            }
+
+            // --- Part C: Template `capture` ALSO guards against unfinished cleanup retirement! ---
+            let tpl2_dest = mk_dest(.PostgresTemplate, "pg:tpl:grd_02", cfg.source_identity, owner_a, 4)
+            let tpl2_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl2_dest.destination_identity)
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl2_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? is .Captured { .. }
+            let tpl2_oid: u64 = 0u64
+            let tpl2_priv = ""
+            let tpl2_comment = ""
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let .Some(ti) = query_database_info(mut admin, tpl2_db)? else { return }
+                tpl2_oid = ti.oid
+                tpl2_comment = ti.comment ?? ""
+                let tm = DatabaseOwnershipMarker.decode_json(tpl2_comment)?
+                tpl2_priv = derive_handoff_temp_db_name("btm_drp", cfg.source_database, tpl2_oid, "c7d6")
+                record_pending_cleanup_retirement(cfg.state_dir, PendingCleanupRetirement {
+                    retirement_id: "pg_cln_${tpl2_oid}_r5p1tpl0001"
+                    cluster_identity: live_cluster
+                    source_identity: cfg.source_identity.clone()
+                    original_database_name: tpl2_db.clone()
+                    private_drop_db_name: tpl2_priv.clone()
+                    expected_oid: tpl2_oid
+                    expected_owner_role: ti.owner_role
+                    expected_checkpoint_id: cp_id.value.clone()
+                    expected_ownership: tpl2_dest.ownership.clone()
+                    expected_verification_digest: tm.verification_digest
+                })?
+                assert exec_rename_database(mut admin, tpl2_db, tpl2_priv)? == .Renamed
+                let q_tp = sql_quote_ident(tpl2_priv)?
+                let _ = admin.simple_query("COMMENT ON DATABASE ${q_tp} IS NULL")?
+            }
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl2_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })) is .Err(.PreconditionFailed { .. })
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, tpl2_priv, tpl2_comment)?
+            }
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl2_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? is .Captured { .. }
+            assert load_cleanup_retirement_ledger(cfg.state_dir)?.retirements.is_empty()
+
+            for own in [fork_v1.ownership, tpl_dest.ownership, tpl2_dest.ownership] {
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: own.clone()
+                    fencing: f4.clone()
+                })? is .Cleaned { .. }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Integration Test 36 (Round 5 P2): Early Handoff Refusal Branches (`55006` &
+// Early Promotion Failure) Route Replacement Disposal Through Journaled
+// `btm_drp_*` Persistence & Truthful Pending-Cleanup Diagnostics
+// ============================================================================
+
+test "pg16: Round 5 P2 early handoff refusal and early promotion failure journal replacement btm_drp rename and recover cleanly" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("r5p2ear", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner_a = mk_owner("owner_ear_a", "run_ear_01", .Some("fk_ear_00001"))
+        let owner_b = mk_owner("owner_ear_b", "run_ear_02", .Some("fk_ear_00002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_r5ear_0001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_ear")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_ear")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:ear_01", cfg.source_identity, owner_a, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else { return }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_ear_01", 4)
+
+            let fork_v1 = mk_dest(.PostgresClone, "pg:fork:ear_target", cfg.source_identity, owner_a, 4)
+            let fork_v2 = mk_dest(.PostgresClone, "pg:fork:ear_target", cfg.source_identity, owner_b, 5)
+            let fork_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fork_v1.destination_identity)
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_v1.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+            })? is .Restored { .. }
+
+            let live_cluster = ""
+            let orig_oid: u64 = 0u64
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                live_cluster = query_cluster_identity(mut admin)?
+                let .Some(fi) = query_database_info(mut admin, fork_db)? else { return }
+                orig_oid = fi.oid
+            }
+
+            let ho_req = btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: fork_v2.clone()
+                fencing: f5
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fork_v1.ownership.clone()
+                    new_ownership: fork_v2.ownership
+                    handoff_reason: "r5 early refusal journaled drop test"
+                })
+            }
+
+            // --- Case 1: Phase 1 SQLSTATE `55006` (active connection on existing fork) + simulated
+            //     crash strictly after renaming `work_db -> btm_drp_*`! ---
+            let blocker_pid: u64 = 0u64
+            let obs_pdb_1 = ""
+            {
+                let app_blocker = connect_app_db(cfg, fork_db)?
+                defer app_blocker.close()
+                blocker_pid = query_self_backend_pid(mut app_blocker)?
+
+                let out_55006 = execute_restore_with_hook_on_state(
+                    state_h,
+                    ho_req,
+                    .FailEarlyRefusalWorkDropAfterPrivateRename,
+                )?
+                let .RefusedDestinationOccupied { reason, .. } = out_55006 else {
+                    std.test.fail_msg("expected RefusedDestinationOccupied on 55006, got $out_55006")
+                    return
+                }
+                // Truthful diagnostic: MUST NOT claim "staged replacement cleaned up"!
+                assert !reason.contains("staged replacement cleaned up")
+                assert reason.contains("staged replacement cleanup pending recovery")
+                assert reason.contains("55006")
+
+                // Handoff journal MUST be retained with `.RollingBackOldRestored` + `pending_drop_db_name`!
+                let .Some(j1) = load_handoff_journal(cfg.state_dir)? else {
+                    std.test.fail_msg("expected retained journal after early-refusal private rename crash")
+                    return
+                }
+                assert j1.phase == .RollingBackOldRestored
+                let .Some(pdb1) = j1.pending_drop_db_name else {
+                    std.test.fail_msg("expected persisted pending_drop_db_name in journal")
+                    return
+                }
+                assert j1.pending_drop_expected_oid == .Some(j1.work_oid)
+                obs_pdb_1 = pdb1
+                // Blocker session on existing fork stayed alive and usable (zero eviction!).
+                let alive = app_blocker.query("SELECT 1::text", [], 0u64, .None)?
+                assert cell_req_str(alive.rows[0].view_of(), 0u64, "alive")? == "1"
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [blocker_pid])
+                assert query_database_info(mut admin, obs_pdb_1)?.is_some()
+            }
+
+            // Startup recovery verifies `obs_pdb_1` by OID + live comment + catalog, drops it,
+            // clears work catalog, work intent, and journal, leaving `fork_db` 100% intact!
+            let rep1 = reconcile_on_startup(cfg)?
+            assert rep1.handoff_outcome is .RolledBackToPreviousFork {
+                restored_oid: _,
+                recovered_from_phase: .RollingBackOldRestored,
+                ..
+            }
+            assert load_handoff_journal(cfg.state_dir)?.is_none()
+            assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, obs_pdb_1)?.is_none()
+                let .Some(fi) = query_database_info(mut admin, fork_db)? else { return }
+                assert fi.oid == orig_oid && fi.allow_connections
+            }
+
+            // --- Case 2: Phase 2 early promotion failure + simulated crash strictly after
+            //     restoring `retire_db -> fork_db` and renaming `work_db -> btm_drp_*`! ---
+            let prom_res = try execute_restore_with_hook_on_state(
+                state_h,
+                ho_req,
+                .FailPromoteRenameAndWorkDropAfterPrivateRename,
+            )
+            let .Err(.TransientFailure { operation: "handoff_promote_rename", reason: prom_reason }) = prom_res else {
+                std.test.fail_msg("expected TransientFailure on early promote rename failure, got $prom_res")
+                return
+            }
+            assert prom_reason.contains("restored previous owned fork")
+            assert prom_reason.contains("staged replacement cleanup pending recovery")
+            assert !prom_reason.contains("staged replacement cleaned up")
+
+            let .Some(j2) = load_handoff_journal(cfg.state_dir)? else {
+                std.test.fail_msg("expected retained journal after early-promote private rename crash")
+                return
+            }
+            assert j2.phase == .RollingBackOldRestored
+            let .Some(pdb2) = j2.pending_drop_db_name else { return }
+            assert j2.pending_drop_expected_oid == .Some(j2.work_oid)
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, pdb2)?.is_some()
+            }
+
+            let rep2 = reconcile_on_startup(cfg)?
+            assert rep2.handoff_outcome == HandoffReconcileOutcome.RolledBackToPreviousFork {
+                handoff_id: j2.handoff_id
+                final_fork_db_name: fork_db.clone()
+                restored_oid: orig_oid
+                recovered_from_phase: .RollingBackOldRestored
+            }
+            assert load_handoff_journal(cfg.state_dir)?.is_none()
+            assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+            assert lookup_owned_catalog_record(cfg.state_dir, OwnedCatalogKey {
+                cluster_identity: live_cluster
+                database_name: j2.work_db_name
+            })?.is_none()
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, pdb2)?.is_none()
+                let .Some(fi) = query_database_info(mut admin, fork_db)? else { return }
+                assert fi.oid == orig_oid && fi.allow_connections
+            }
+
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_v1.ownership
+                fencing: f4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f4
+            })? is .Cleaned { .. }
+        }
+    }
+}

@@ -1143,7 +1143,18 @@ def test_contract_parity_duplicate_key_and_explicit_null(_ctx: TestContext) -> N
         assert parsed is None and res["valid"] is False
         assert any("duplicate" in err.lower() for err in res["errors"]), res["errors"]
 
-    # 3. Explicit null on correlation IDs and verdict, retired tr_, and sibling prefixes rejected.
+    # 3. Non-finite JSON constants (NaN, Infinity, -Infinity) rejected in otherwise valid reciprocal verify envelopes.
+    reciprocal_base = json.loads((fixtures_dir / "valid/reciprocal_cross_project_linkage.json").read_text(encoding="utf-8"))
+    for non_finite in ("NaN", "Infinity", "-Infinity"):
+        raw_nf = (
+            json.dumps({**reciprocal_base, "data": {"metric": "__NON_FINITE__"}}, separators=(",", ":"))
+            .replace('"__NON_FINITE__"', non_finite)
+        )
+        parsed_nf, res_nf = verify_cli.validate_json_envelope(raw_nf, root_schema)
+        assert parsed_nf is None and res_nf["valid"] is False, f"{non_finite} unexpectedly passed validate_json_envelope"
+        assert any("non-finite" in err.lower() for err in res_nf["errors"]), res_nf["errors"]
+
+    # 4. Explicit null on correlation IDs and verdict, retired tr_, and sibling prefixes rejected.
     for rel in (
         "invalid/explicit_null_checkpoint_id.json",
         "invalid/explicit_null_verdict.json",

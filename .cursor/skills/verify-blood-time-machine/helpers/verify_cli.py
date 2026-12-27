@@ -1339,7 +1339,7 @@ def validate_json_envelope(raw_stdout: str, root_schema: dict[str, Any]) -> tupl
             "jsonschema_cross_checked": False,
             "errors": [f"duplicate JSON key: {exc}"],
         }
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, validate_contracts.NonFiniteJsonConstantError) as exc:
         return None, {
             "checked": True,
             "valid": False,

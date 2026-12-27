@@ -31,6 +31,18 @@ class DuplicateKeyError(ValueError):
         self.key = key
 
 
+class NonFiniteJsonConstantError(ValueError):
+    """Raised when JSON text uses non-standard NaN, Infinity, or -Infinity constants."""
+
+    def __init__(self, constant: str) -> None:
+        super().__init__(f"non-finite JSON constant {constant!r} is not valid RFC 8259 JSON")
+        self.constant = constant
+
+
+def _reject_non_finite_constant(constant: str) -> Any:
+    raise NonFiniteJsonConstantError(constant)
+
+
 def _reject_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
@@ -41,8 +53,12 @@ def _reject_duplicate_object_pairs(pairs: list[tuple[str, Any]]) -> dict[str, An
 
 
 def loads_strict_json(raw: str) -> Any:
-    """Parse JSON text while rejecting duplicate object keys at every nesting level."""
-    return json.loads(raw, object_pairs_hook=_reject_duplicate_object_pairs)
+    """Parse strict RFC 8259 JSON, rejecting duplicate object keys and non-finite constants."""
+    return json.loads(
+        raw,
+        object_pairs_hook=_reject_duplicate_object_pairs,
+        parse_constant=_reject_non_finite_constant,
+    )
 
 
 class SchemaError:
@@ -302,7 +318,10 @@ def classify_error(err: SchemaError) -> str:
         return "status_ok_mismatch"
     if err.path == "$.verdict" and err.keyword == "required":
         return "missing_verification_verdict"
-    if err.path.startswith("$.correlation_ids.") and err.keyword in {
+    if (
+        err.path.startswith("$.correlation_ids.")
+        or err.path in {"$.run_id", "$.process_run_id"}
+    ) and err.keyword in {
         "pattern",
         "not",
         "minLength",
@@ -425,7 +444,7 @@ def _evaluate_raw_json_case(
         data = loads_strict_json(raw_text)
     except DuplicateKeyError:
         return None, False, {"duplicate_key"}, False, disagreements
-    except json.JSONDecodeError:
+    except (json.JSONDecodeError, NonFiniteJsonConstantError):
         return None, False, {"json_decode"}, False, disagreements
 
     structural_errs = validate_structural_target(data, target, root_schema)
@@ -647,7 +666,7 @@ def validate_envelope_text(raw: str) -> int:
     except DuplicateKeyError as exc:
         print(f"FAIL: duplicate JSON key in envelope: {exc}", file=sys.stderr)
         return 1
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, NonFiniteJsonConstantError) as exc:
         print(f"FAIL: invalid JSON envelope: {exc}", file=sys.stderr)
         return 1
     errs = validate_target(data, "Envelope", root_schema)

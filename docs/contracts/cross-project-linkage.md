@@ -10,7 +10,7 @@ Sibling provider references remain explicitly provisional (`provisional: true`) 
 
 | Sibling provider | Upstream contract | Raw `provider_version` | Pinned commit | `provisional` | `fixture_provenance` |
 |---|---|---|---|---|---|
-| `blood-devtools` | `bdev.run-trace-linkage` | `1.0.0-rc1` | `049b936979eab33459af3f11a2e12b24efe734e0` | `true` | `blood-devtools:bdev.run-trace-linkage@049b936979eab33459af3f11a2e12b24efe734e0` |
+| `blood-devtools` | `bdev.run-trace-linkage` | `1.0.0-rc1` | `c41acd2224af84a28bf53719d65d971dbeaad7a2` | `true` | `blood-devtools:bdev.run-trace-linkage@c41acd2224af84a28bf53719d65d971dbeaad7a2` |
 | `blood-localhost` | `blood-localhost/v1` | `blood-localhost/v1` | `a1df0f934c74647e060dd116dafa54af3bf1663c` | `true` | `blood-localhost:blood-localhost/v1@a1df0f934c74647e060dd116dafa54af3bf1663c` |
 
 Setting `provisional: false` on a `SiblingProviderRef` fails validation (`non_provisional_sibling_provider`) in both Blood and JSON Schema until a negotiated GA contract freezes across repositories.
@@ -35,19 +35,28 @@ Both Blood and JSON Schema reject retired `tr_*` strings as `invalid_id` and nev
 
 Blood Time Machine owns the `sc_`, `cp_`, `fk_`, `vr_`, and `cand_` namespaces. Validators never weaken these patterns and never rewrite non-canonical sibling prefixes into canonical prefixes.
 
-At the pinned sibling commits above, two upstream sample fixtures still contain non-canonical Time Machine prefixes:
+At the pinned sibling commits above:
 
-- Blood DevTools `integrated-time-machine.json` (at `049b936979eab33459af3f11a2e12b24efe734e0`) uses `scen_`, `ckpt_` (upstream value `ckpt_pre_submit_01`), `fork_`, and `verif_`.
-- Blood Localhost `service-snapshot-ready.json` (at `a1df0f934c74647e060dd116dafa54af3bf1663c`) uses `chk_` (upstream value `chk_01j9x7m0a1b2c3d4e5f6`; test suites also include the synthetic example `chk_demo_01`).
+- Blood DevTools `integrated-time-machine.json` and `check-invariant-regression.json` (at `c41acd2224af84a28bf53719d65d971dbeaad7a2`) adopted canonical `sc_`, `cp_`, `fk_`, and `vr_` Time Machine prefixes. Blood Time Machine continues to reject legacy non-canonical prefixes (`scen_`, `ckpt_`, `fork_`, `verif_`) without rewriting.
+- Blood Localhost `service-snapshot-ready.json` (at `a1df0f934c74647e060dd116dafa54af3bf1663c`) still uses `chk_` (upstream value `chk_01j9x7m0a1b2c3d4e5f6`; test suites also include the synthetic example `chk_demo_01`).
 
-If any of those values is supplied as an authoritative Time Machine `scenario_id`, `checkpoint_id`, `fork_id`, or `verification_id` in a JSON envelope or on an `x-bdev-*` carrier header, Blood Time Machine rejects it with `invalid_id`. Sibling fixtures must adopt `sc_`, `cp_`, `fk_`, `vr_`, and `cand_` to validate as authoritative Time Machine records.
+If any non-canonical prefix is supplied as an authoritative Time Machine `scenario_id`, `checkpoint_id`, `fork_id`, or `verification_id` in a JSON envelope, in a `DevToolsEventLink`, or on an `x-bdev-*` carrier header, Blood Time Machine rejects it with `invalid_id`.
 
-### Strict JSON decoding parity (explicit `null` and duplicate keys)
+### Strict JSON decoding parity (explicit `null`, duplicate keys, and non-standard constants)
 
-Both Blood (`pkg/contract`) and Python (`scripts/validate_contracts.py`, `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py`, and `scripts/test_cli_e2e.py`) enforce identical JSON wire decoding rules:
+Both Blood (`pkg/contract`) and Python (`scripts/validate_contracts.py`, `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py`, and `scripts/test_cli_e2e.py`) enforce identical RFC 8259 JSON wire decoding rules:
 
-- **Explicit `null` rejection.** Omitting an optional field is valid, whereas supplying explicit `null` on any of the 11 `correlation_ids` fields, `verdict`, `sibling_providers`, `missing_evidence`, `errors`, `RunScope` (`run_id`, `process_run_id`), `MutationApproval`, `CarrierConflict`, or `CarrierTrustPolicy` fields fails with `invalid_field`. Only `Envelope.data`, `ErrorDetail.details`, and non-duplicate additive unknown fields accept `null`.
+- **Explicit `null` rejection.** Omitting an optional field is valid, whereas supplying explicit `null` on any of the 11 `correlation_ids` fields, `verdict`, `sibling_providers` (including `provisional`), `missing_evidence`, `errors`, `RunScope` (`run_id`, `process_run_id`), `MutationApproval`, `CarrierConflict`, `CarrierTrustPolicy` (including its boolean flags `correlation_only`, `forward_to_non_allowlisted_origins`, and `include_credentials`), `DevToolsEventLink`, or `DevToolsCheckInvariantPayload` fields fails with `invalid_field`. Only `Envelope.data`, `ErrorDetail.details`, and non-duplicate additive unknown fields accept `null`.
 - **Duplicate-key rejection.** Any JSON object containing duplicate keys at any nesting depth fails with `duplicate_key` regardless of key ordering (invalid-then-valid or valid-then-invalid). Blood inspects the raw `std.json.Value` tree before typed decoding, and Python parses with a duplicate-rejecting `object_pairs_hook` (`loads_strict_json`). Non-duplicate additive unknown fields remain accepted on additive structs (`Envelope`, `CorrelationIds`, `RunScope`, `CarrierConflict`).
+- **Non-standard JSON constant rejection.** `NaN`, `Infinity`, and `-Infinity` are rejected everywhere with `json_decode`, including inside unrestricted `Envelope.data` and additive unknown fields. Blood enforces RFC 8259 decoding in `std.json.Value.parse`, and Python `loads_strict_json` passes a strict `parse_constant` hook rejecting all non-standard constants.
+
+### Provisional Blood DevTools `1.0.0-rc1` (`c41acd2`) interop records
+
+`pkg/contract/src/devtools_interop.blood` and `contracts/v1/bdev-contract.schema.json` mirror three provisional interop surfaces from Blood DevTools `c41acd2224af84a28bf53719d65d971dbeaad7a2` (kept `provisional: true` until `1.0.0` freezes):
+
+- **`DevToolsEventLink` (`links[]`).** Accepts optional `verification_id` (`vr_*`) and `scenario_id` (`sc_*`) targets alongside `trace_id`, `span_id`, `run_id`, `request_id`, `event_id`, `job_id`, `checkpoint_id`, and `fork_id`, requiring at least one target and rejecting unknown fields and non-canonical Time Machine prefixes. `label` enforces a 1..=128 Unicode character limit matching JSON Schema `maxLength`.
+- **`DevToolsCheckInvariantPayload` (`check.invariant`).** Encodes `check_kind` (`row_unchanged`, `row_changed`, `generic`), all 8 `outcome` values (`passed`, `failed`, `inconclusive`, `regression`, `existing_failure`, `unstable`, `setup_failed`, `obsolete`), full 64-hex `^sha256:[0-9a-f]{64}$` validation on `before_digest` and `after_digest`, Unicode character limits matching JSON Schema (`check_name` 1..=128, `target_key` 1..=256, `reason` 0..=512 characters), and semantic `row_unchanged` passed checks requiring `before_observed: true`, `after_observed: true`, and non-differing digests.
+- **Bidirectional verdict mapping.** `VerificationVerdict` maps 1-to-1 with 6 DevTools outcomes (`pass` <-> `passed`, `regression`, `existing_failure`, `unstable`, `setup_failed`, `obsolete`). Generic DevTools outcomes `failed` and `inconclusive` map to `None` (unmapped non-green) and never coerce to `pass`.
 
 ## Canonical HTTP carrier headers and W3C trace context
 

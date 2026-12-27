@@ -289,6 +289,19 @@ def validate_against_schema(
         for sub in schema["allOf"]:
             errors.extend(validate_against_schema(instance, sub, root_schema, path))
 
+    if "anyOf" in schema:
+        if not any(
+            len(validate_against_schema(instance, sub, root_schema, path)) == 0
+            for sub in schema["anyOf"]
+        ):
+            errors.append(
+                SchemaError(
+                    path,
+                    "anyOf",
+                    "value did not match any `anyOf` subschema",
+                )
+            )
+
     if "if" in schema:
         cond_errors = validate_against_schema(instance, schema["if"], root_schema, path)
         if not cond_errors:
@@ -328,6 +341,19 @@ def classify_error(err: SchemaError) -> str:
         "maxLength",
     }:
         return "invalid_id"
+    if err.path in {
+        "$.trace_id",
+        "$.span_id",
+        "$.run_id",
+        "$.request_id",
+        "$.event_id",
+        "$.job_id",
+        "$.checkpoint_id",
+        "$.fork_id",
+        "$.verification_id",
+        "$.scenario_id",
+    } and err.keyword in {"pattern", "not", "minLength", "maxLength"}:
+        return "invalid_id"
     if err.path.endswith(".provisional") and err.keyword == "const":
         return "non_provisional_sibling_provider"
     if err.path in {
@@ -343,7 +369,7 @@ def classify_error(err: SchemaError) -> str:
         "maxLength",
     }:
         return "trust_policy_violation"
-    if err.keyword == "distinct_values":
+    if err.keyword in {"distinct_values", "incomplete_row_invariant", "contradictory_row_invariant"}:
         return "invalid_field"
     if err.keyword == "required":
         return "missing_required_field"
@@ -358,6 +384,7 @@ def classify_error(err: SchemaError) -> str:
         "type",
         "enum",
         "not",
+        "anyOf",
     }:
         return "invalid_field"
     return err.keyword
@@ -368,6 +395,43 @@ def load_schema() -> dict[str, Any]:
         return loads_strict_json(fh.read())
 
 
+DEVTOOLS_RC1_PINNED_COMMIT = "c41acd2224af84a28bf53719d65d971dbeaad7a2"
+LOCALHOST_V1_PINNED_COMMIT = "a1df0f934c74647e060dd116dafa54af3bf1663c"
+
+DEVTOOLS_OUTCOME_TO_VERDICT: dict[str, str | None] = {
+    "passed": "pass",
+    "failed": None,
+    "inconclusive": None,
+    "regression": "regression",
+    "existing_failure": "existing_failure",
+    "unstable": "unstable",
+    "setup_failed": "setup_failed",
+    "obsolete": "obsolete",
+}
+
+VERDICT_TO_DEVTOOLS_OUTCOME: dict[str, str] = {
+    "pass": "passed",
+    "regression": "regression",
+    "existing_failure": "existing_failure",
+    "unstable": "unstable",
+    "setup_failed": "setup_failed",
+    "obsolete": "obsolete",
+}
+
+EXPECTED_BOUNDARY_CATEGORY_FLOORS: dict[str, int] = {
+    "canonical_tm": 33,
+    "carrier_conflict": 2,
+    "devtools_interop": 34,
+    "duplicate_key": 14,
+    "explicit_null": 27,
+    "non_finite_json": 3,
+    "non_standard_json": 6,
+    "opaque_id": 122,
+    "origin": 33,
+    "standalone": 2,
+    "trace_id": 14,
+}
+
 ALLOWED_SCHEMA_TARGETS = frozenset(
     {
         "Envelope",
@@ -375,6 +439,8 @@ ALLOWED_SCHEMA_TARGETS = frozenset(
         "RunScope",
         "CarrierConflict",
         "CarrierTrustPolicy",
+        "DevToolsEventLink",
+        "DevToolsCheckInvariantPayload",
     }
 )
 
@@ -404,6 +470,28 @@ def validate_semantic_target(instance: Any, target: str) -> list[SchemaError]:
                         "$.observed",
                         "distinct_values",
                         "carrier conflict requires at least two distinct observed values",
+                    )
+                ]
+    if target == "DevToolsCheckInvariantPayload" and isinstance(instance, dict):
+        if instance.get("check_kind") == "row_unchanged" and instance.get("outcome") == "passed":
+            before_obs = instance.get("before_observed")
+            after_obs = instance.get("after_observed")
+            if before_obs is not True or after_obs is not True:
+                return [
+                    SchemaError(
+                        "$.before_observed",
+                        "incomplete_row_invariant",
+                        "row_unchanged passed check requires before_observed and after_observed to both be true",
+                    )
+                ]
+            bd = instance.get("before_digest")
+            ad = instance.get("after_digest")
+            if isinstance(bd, str) and isinstance(ad, str) and bd != ad:
+                return [
+                    SchemaError(
+                        "$.after_digest",
+                        "contradictory_row_invariant",
+                        "row_unchanged passed check cannot have differing before_digest and after_digest",
                     )
                 ]
     return []
@@ -479,6 +567,7 @@ def check_shared_boundary_corpus(root_schema: dict[str, Any]) -> tuple[int, int,
     jsonschema_checked = 0
     failures = 0
     seen_ids: set[str] = set()
+    category_counts: dict[str, int] = {}
 
     for entry in cases:
         case_id = entry["id"]
@@ -486,6 +575,8 @@ def check_shared_boundary_corpus(root_schema: dict[str, Any]) -> tuple[int, int,
             print(f"FAIL: duplicate boundary case id {case_id!r}", file=sys.stderr)
             failures += 1
         seen_ids.add(case_id)
+        cat = entry["category"]
+        category_counts[cat] = category_counts.get(cat, 0) + 1
 
         target = entry["target"]
         expect_valid = entry["expect_valid"]
@@ -520,7 +611,60 @@ def check_shared_boundary_corpus(root_schema: dict[str, Any]) -> tuple[int, int,
                 failures += 1
         checked += 1
 
+    min_total = sum(EXPECTED_BOUNDARY_CATEGORY_FLOORS.values())
+    if checked < min_total:
+        print(
+            f"FAIL: shared boundary corpus has {checked} cases, expected >= {min_total}",
+            file=sys.stderr,
+        )
+        failures += 1
+    for cat, floor in EXPECTED_BOUNDARY_CATEGORY_FLOORS.items():
+        actual = category_counts.get(cat, 0)
+        if actual < floor:
+            print(
+                f"FAIL: shared boundary category {cat!r} has {actual} cases, expected >= {floor}",
+                file=sys.stderr,
+            )
+            failures += 1
+    unknown_cats = sorted(set(category_counts) - set(EXPECTED_BOUNDARY_CATEGORY_FLOORS))
+    if unknown_cats:
+        print(f"FAIL: unexpected boundary categories {unknown_cats}", file=sys.stderr)
+        failures += 1
+
     return checked, jsonschema_checked, failures
+
+
+def verify_devtools_verdict_mapping(root_schema: dict[str, Any]) -> list[str]:
+    """Verify DevTools 1.0.0-rc1 CheckOutcome <-> VerificationVerdict mapping invariants."""
+    errors: list[str] = []
+    schema_outcomes = root_schema["$defs"]["DevToolsCheckOutcome"]["enum"]
+    schema_verdicts = root_schema["$defs"]["VerificationVerdict"]["enum"]
+
+    if set(schema_outcomes) != set(DEVTOOLS_OUTCOME_TO_VERDICT):
+        errors.append(
+            f"DevToolsCheckOutcome enum mismatch: schema={sorted(schema_outcomes)} vs map={sorted(DEVTOOLS_OUTCOME_TO_VERDICT)}"
+        )
+    if set(schema_verdicts) != set(VERDICT_TO_DEVTOOLS_OUTCOME):
+        errors.append(
+            f"VerificationVerdict enum mismatch: schema={sorted(schema_verdicts)} vs map={sorted(VERDICT_TO_DEVTOOLS_OUTCOME)}"
+        )
+    if DEVTOOLS_OUTCOME_TO_VERDICT.get("passed") != "pass" or VERDICT_TO_DEVTOOLS_OUTCOME.get("pass") != "passed":
+        errors.append("verdict mapping failed: 'passed' <-> 'pass' required")
+    for non_green_generic in ("failed", "inconclusive"):
+        mapped = DEVTOOLS_OUTCOME_TO_VERDICT.get(non_green_generic)
+        if mapped is not None or mapped == "pass":
+            errors.append(
+                f"verdict mapping violation: {non_green_generic!r} must map to None and never coerce to 'pass' (got {mapped!r})"
+            )
+    for verdict in schema_verdicts:
+        dt_outcome = VERDICT_TO_DEVTOOLS_OUTCOME[verdict]
+        back = DEVTOOLS_OUTCOME_TO_VERDICT[dt_outcome]
+        if back != verdict:
+            errors.append(f"verdict round-trip mismatch: {verdict!r} -> {dt_outcome!r} -> {back!r}")
+    for outcome, mapped in DEVTOOLS_OUTCOME_TO_VERDICT.items():
+        if outcome != "passed" and mapped == "pass":
+            errors.append(f"non-passing DevTools outcome {outcome!r} coerced to 'pass'")
+    return errors
 
 
 def check_all_fixtures() -> int:
@@ -601,12 +745,12 @@ def check_all_fixtures() -> int:
                             or ids.get("request_id") != "req_001"
                             or providers.get("blood-devtools", {}).get("provider_version") != "1.0.0-rc1"
                             or providers.get("blood-devtools", {}).get("provisional") is not True
-                            or "049b936979eab33459af3f11a2e12b24efe734e0"
+                            or DEVTOOLS_RC1_PINNED_COMMIT
                             not in providers.get("blood-devtools", {}).get("fixture_provenance", "")
                             or providers.get("blood-localhost", {}).get("provider_version")
                             != "blood-localhost/v1"
                             or providers.get("blood-localhost", {}).get("provisional") is not True
-                            or "a1df0f934c74647e060dd116dafa54af3bf1663c"
+                            or LOCALHOST_V1_PINNED_COMMIT
                             not in providers.get("blood-localhost", {}).get("fixture_provenance", "")
                         ):
                             print(
@@ -643,6 +787,11 @@ def check_all_fixtures() -> int:
 
     boundary_checked, boundary_js_checked, boundary_failures = check_shared_boundary_corpus(root_schema)
     failures += boundary_failures
+
+    verdict_map_errors = verify_devtools_verdict_mapping(root_schema)
+    for err_msg in verdict_map_errors:
+        print(f"FAIL: {err_msg}", file=sys.stderr)
+        failures += 1
 
     if failures:
         print(f"FAIL: contract validation encountered {failures} error(s)", file=sys.stderr)

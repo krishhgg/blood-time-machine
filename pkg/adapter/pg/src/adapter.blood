@@ -810,10 +810,28 @@ pub fn reconstruct_catalog_entry_verified(
 
 /// Runs full startup reconciliation under cross-process `pg_quiescence.lock` ->
 /// `pg_mutation.lock` + PG advisory lock, recovering any in-flight `HandoffJournalEntry` first
-/// (including generation coherence and verified private-drop recovery) and then reconciling
-/// pending pre-create intents (never dropping unmarked databases!).
+/// (including generation coherence, restart-idempotent rollback subphases, and verified
+/// private-drop recovery) and then reconciling pending pre-create intents (never dropping
+/// unmarked databases!).
 pub fn reconcile_on_startup(
     config: AdapterConfig,
+) -> StartupReconcileReport needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    reconcile_on_startup_with_hook(config, .Normal)?
+}
+
+/// Testable entry point for `reconcile_on_startup` with a selectable `HandoffExecutionHook`
+/// so double-fault rollback restoration failures can be verified deterministically on live PG 16.
+pub fn reconcile_on_startup_with_hook(
+    config: AdapterConfig,
+    rollback_hook: HandoffExecutionHook,
 ) -> StartupReconcileReport needs {
     std.sys.Net,
     std.sys.Dns,
@@ -831,7 +849,7 @@ pub fn reconcile_on_startup(
 
     let conn = connect_admin_maintenance(config)?
     defer conn.close()
-    reconcile_on_startup_with_conn_locked(config, mut conn)?
+    reconcile_on_startup_with_conn_locked_hook(config, mut conn, rollback_hook)?
 }
 
 priv fn reconcile_on_startup_with_conn_locked(
@@ -843,15 +861,40 @@ priv fn reconcile_on_startup_with_conn_locked(
     std.sys.Fs,
     std.sys.Random,
 } fails { btm.core.AdapterError } {
+    reconcile_on_startup_with_conn_locked_hook(config, mut conn, .Normal)?
+}
+
+priv fn reconcile_on_startup_with_conn_locked_hook(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+    rollback_hook: HandoffExecutionHook,
+) -> StartupReconcileReport needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+    std.sys.Random,
+} fails { btm.core.AdapterError } {
     let live_cluster_id = query_cluster_identity(mut conn)?
     acquire_pg_advisory_lock(mut conn, live_cluster_id, config.source_database)?
     let res: Result<StartupReconcileReport, btm.core.AdapterError> = try {
-        let handoff_outcome = reconcile_handoff_journal_with_conn(config, mut conn, live_cluster_id)?
-        let intent_outcomes = reconcile_pending_creates_with_conn_advisory_held(
+        let handoff_outcome = reconcile_handoff_journal_with_conn(
             config,
             mut conn,
             live_cluster_id,
+            rollback_hook,
         )?
+        // If an unresolved handoff journal remains on disk, preserve its work_intent intact
+        // until the journal is cleanly resolved rather than prematurely clearing pending intents.
+        let intent_outcomes: Vec<IntentReconcileOutcome> =
+            if handoff_outcome is .NeedsManualInspection { .. } {
+                []
+            } else {
+                reconcile_pending_creates_with_conn_advisory_held(
+                    config,
+                    mut conn,
+                    live_cluster_id,
+                )?
+            }
         .Ok(StartupReconcileReport {
             handoff_outcome
             intent_outcomes
@@ -2124,15 +2167,21 @@ pub fn rollback_retired_fork_after_promote_failure(
     }
 }
 
-/// Deterministic execution hook for `OwnershipHandoff` durability boundaries so integration
-/// tests can inject failures at canonical verification, pre-commit generation/journal writes,
-/// and post-commit drop/catalog/journal cleanup steps without weakening production safety.
+/// Deterministic execution hook for `OwnershipHandoff` durability and rollback restoration
+/// boundaries so integration tests can inject single- and double-fault failures without
+/// weakening production safety.
 @derive(Copy, Eq, Show)
 pub enum HandoffExecutionHook {
     Normal
     SimulateCanonicalProbeFailure
     FailPreCommitGenerationWrite
     FailPreCommitCommitJournalWrite
+    FailPreCommitCommitJournalAndRollbackGeneration
+    FailCanonicalProbeAndRollbackAllowConn
+    FailCanonicalProbeAndRollbackCatalog
+    FailRollbackRestoreAllowConn
+    FailRollbackRestoreCatalog
+    FailRollbackRestoreGeneration
     FailPostCommitOldForkDrop
     FailPostCommitCatalogRemove
     FailPostCommitJournalClear
@@ -2359,17 +2408,43 @@ priv fn verify_uncommitted_handoff_rollback_plan(
     }
 
     if work_opt is .Some(wi) {
-        if !live_db_matches_exact_clone_marker(config, wi, work_marker_expected) {
+        // Accept genuine pre-promotion work_marker_expected at work_db_name, OR — during
+        // VerifyingCanonical / interrupted rollback subphases — accept the exact untouched
+        // canonical `journal.new_marker` moved back from final_fork_db_name to work_db_name
+        // without rewriting comments, provided matching durable catalog proof ALREADY exists!
+        let allow_promoted_marker_at_work = journal.phase is .VerifyingCanonical
+            | .RollingBackWorkToStaging
+            | .RollingBackOldRestored
+        if live_db_matches_exact_clone_marker(config, wi, work_marker_expected) {
+            let has_cat_work = cat_work is .Some(cw)
+                && catalog_record_matches_marker(cw, journal.work_db_name, work_marker_expected)
+            if !has_cat_work {
+                return .Err("staged database '${journal.work_db_name}' (oid=${wi.oid}) lacks matching durable OwnedDatabaseCatalog record; refusing to drop")
+            }
+            work_exists_at_work_name = true
+            work_live_marker = .Some(work_marker_expected.clone())
+            work_catalog_record_to_rekey = .Some(work_marker_expected.to_catalog_record())
+        } else if allow_promoted_marker_at_work
+            && live_db_matches_exact_clone_marker(config, wi, journal.new_marker)
+        {
+            let has_cat_final = cat_canon is .Some(cc)
+                && catalog_record_matches_marker(cc, journal.final_fork_db_name, journal.new_marker)
+            let has_cat_work_new = cat_work is .Some(cw)
+                && catalog_record_matches_marker(cw, journal.work_db_name, journal.new_marker)
+            let has_cat_work_pre = cat_work is .Some(cw)
+                && catalog_record_matches_marker(cw, journal.work_db_name, work_marker_expected)
+            if !has_cat_final && !has_cat_work_new && !has_cat_work_pre {
+                return .Err("rolled-back replacement database '${journal.work_db_name}' (oid=${wi.oid}) lacks matching durable OwnedDatabaseCatalog proof; refusing to fabricate catalog evidence")
+            }
+            work_exists_at_work_name = true
+            work_live_marker = .Some(journal.new_marker.clone())
+            work_catalog_record_to_rekey = .Some(OwnedDatabaseRecord {
+                database_name: journal.work_db_name.clone()
+                ..journal.new_marker.to_catalog_record()
+            })
+        } else {
             return .Err("staged database '${journal.work_db_name}' (oid=${wi.oid}) has missing, corrupted, or divergent live COMMENT ON DATABASE; refusing to drop")
         }
-        let has_cat_work = cat_work is .Some(cw)
-            && catalog_record_matches_marker(cw, journal.work_db_name, work_marker_expected)
-        if !has_cat_work {
-            return .Err("staged database '${journal.work_db_name}' (oid=${wi.oid}) lacks matching durable OwnedDatabaseCatalog record; refusing to drop")
-        }
-        work_exists_at_work_name = true
-        work_live_marker = .Some(work_marker_expected.clone())
-        work_catalog_record_to_rekey = .Some(work_marker_expected.to_catalog_record())
     }
 
     .Ok(VerifiedRollbackPlan {
@@ -2382,8 +2457,11 @@ priv fn verify_uncommitted_handoff_rollback_plan(
 }
 
 /// Rolls back durable generation in `pg_quiescence_state.json` back to `journal.previous_generation`
-/// when an uncommitted handoff (`VerifyingCanonical`) crashed after advancing durable generation
-/// but before committing `CommittedReadyToDisposeOld`. Caller holds `pg_quiescence.lock`.
+/// when an uncommitted handoff (`VerifyingCanonical` or rollback subphase) crashed after advancing
+/// durable generation but before committing `CommittedReadyToDisposeOld`. When
+/// `journal.previous_generation == journal.new_generation` (e.g. valid second-fork handoff),
+/// preserves the already-valid adapter generation coherently without regressing earlier forks!
+/// Caller holds `pg_quiescence.lock`.
 priv fn rollback_uncommitted_persisted_generation_if_needed(
     state_dir: str,
     journal: HandoffJournalEntry,
@@ -2407,18 +2485,22 @@ priv fn rollback_uncommitted_persisted_generation_if_needed(
     }
 }
 
-/// Rolls back an uncommitted handoff (`RetiringOld`, `PromotingNew`, or `VerifyingCanonical`):
-/// strictly verifies existing live ownership comments + recomputed digests + durable catalog
-/// entries BEFORE mutating anything (NEVER rewrites missing/corrupt comments, NEVER fabricates
-/// catalog records!), moves `final_fork_db_name` back to `work_db_name`, moves `retire_db_name`
-/// back to `final_fork_db_name` with `ALLOW_CONNECTIONS true`, restores durable catalog and
-/// pre-handoff generation state, and ONLY then disposes `work_db_name` via the verified
-/// private-retire drop gate.
+/// Rolls back an uncommitted handoff (`RetiringOld`, `PromotingNew`, `VerifyingCanonical`,
+/// `RollingBackWorkToStaging`, or `RollingBackOldRestored`):
+/// 1. Strictly verifies existing live ownership comments + recomputed digests + durable catalog
+///    entries BEFORE mutating anything (NEVER rewrites missing/corrupt comments, NEVER fabricates
+///    catalog records!);
+/// 2. Persists explicit rollback subphases (`RollingBackWorkToStaging` -> `RollingBackOldRestored`)
+///    around each rollback rename so crashes at ANY boundary resume idempotently;
+/// 3. Requires checked restoration AND verified readback of ALL THREE (`datallowconn = true`,
+///    `OwnedDatabaseCatalog`, and persisted generation) PLUS verified disposal of `work_db_name`
+///    BEFORE returning `RestoredVerified` (otherwise retains `pg_handoff_journal.json` intact!).
 priv fn rollback_verifying_canonical_handoff(
     config: AdapterConfig,
     mut admin: pg.Conn,
     journal: HandoffJournalEntry,
     exact_prev_bundle: Option<Option<PersistedQuiescenceBundle>>,
+    rollback_hook: HandoffExecutionHook,
 ) -> HandoffRollbackOutcome needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2434,8 +2516,20 @@ priv fn rollback_verifying_canonical_handoff(
         }
     }
 
-    // 1. Move already-verified promoted DB back to work_db_name WITHOUT rewriting its live comment!
+    // 1. Move already-verified promoted DB back to work_db_name WITHOUT rewriting its live comment,
+    //    persisting rollback subphase `RollingBackWorkToStaging` beforehand!
     if plan.work_at_canonical {
+        let j_rb_work = HandoffJournalEntry {
+            phase: .RollingBackWorkToStaging
+            ..journal.clone()
+        }
+        if (try save_handoff_journal(config.state_dir, j_rb_work)) is .Err(err) {
+            return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to persist RollingBackWorkToStaging journal subphase: $err"
+            }
+        }
         match (try exec_rename_database(mut admin, journal.final_fork_db_name, journal.work_db_name)) {
             .Ok(.Renamed) => ()
             other => return HandoffRollbackOutcome.RollbackFailed {
@@ -2446,34 +2540,81 @@ priv fn rollback_verifying_canonical_handoff(
         }
     }
 
-    // 2. Restore already-verified retired previous fork back to final_fork_db_name!
-    let rb_out: HandoffRollbackOutcome = if plan.old_at_retire {
-        let out = rollback_retired_fork_after_promote_failure(
+    // 2. Restore already-verified retired previous fork back to final_fork_db_name and persist
+    //    rollback subphase `RollingBackOldRestored`!
+    if plan.old_at_retire {
+        let rename_back = rollback_retired_fork_after_promote_failure(
             mut admin,
             journal.retire_db_name,
             journal.final_fork_db_name,
             journal.old_oid,
         )
-        if out is .RestoredVerified { .. } {
-            match (try exec_set_allow_connections(mut admin, journal.final_fork_db_name, true)) {
-                .Ok(_) | .Err(_) => ()
+        if !(rename_back is .RestoredVerified { .. }) {
+            return rename_back
+        }
+        let j_rb_old = HandoffJournalEntry {
+            phase: .RollingBackOldRestored
+            ..journal.clone()
+        }
+        if (try save_handoff_journal(config.state_dir, j_rb_old)) is .Err(err) {
+            return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to persist RollingBackOldRestored journal subphase: $err"
             }
-        }
-        out
-    } else {
-        match (try exec_set_allow_connections(mut admin, journal.final_fork_db_name, true)) {
-            .Ok(_) | .Err(_) => ()
-        }
-        HandoffRollbackOutcome.RestoredVerified {
-            canonical_db_name: journal.final_fork_db_name.clone()
-            verified_oid: journal.old_oid
         }
     }
 
-    // 3. ONLY if rollback positively verified old_oid at final_fork_db_name, restore catalog,
-    //    restore coherent pre-handoff durable generation, and dispose verified work_db_name!
-    if rb_out is .RestoredVerified { .. } {
-        match (try restore_owned_catalog_after_handoff_rollback(
+    // 3. Checked restoration AND verified live readback of `datallowconn = true` on restored fork!
+    let fail_allow_conn = rollback_hook is .FailCanonicalProbeAndRollbackAllowConn | .FailRollbackRestoreAllowConn
+    let allow_res: Result<(), btm.core.AdapterError> = if fail_allow_conn {
+        .Err(btm.core.AdapterError.TransientFailure {
+            operation: "rollback_restore_allow_connections"
+            reason: "injected failure restoring datallowconn=true during handoff rollback"
+        })
+    } else {
+        try exec_set_allow_connections(mut admin, journal.final_fork_db_name, true)
+    }
+    if allow_res is .Err(err) {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to restore datallowconn=true on '${journal.final_fork_db_name}': $err; journal retained"
+        }
+    }
+    match (try query_database_info(mut admin, journal.final_fork_db_name)) {
+        .Ok(.Some(live_restored)) => {
+            if !live_restored.allow_connections
+                || !live_db_matches_exact_clone_marker(config, live_restored, journal.old_marker)
+            {
+                return HandoffRollbackOutcome.RollbackFailed {
+                    canonical_db_name: journal.final_fork_db_name.clone()
+                    preserved_retire_db_name: journal.retire_db_name.clone()
+                    detail: "post-rollback live readback failed on '${journal.final_fork_db_name}' (allow_connections=${live_restored.allow_connections}, oid=${live_restored.oid}); journal retained"
+                }
+            }
+        }
+        .Ok(.None) => return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "post-rollback live readback found '${journal.final_fork_db_name}' missing; journal retained"
+        }
+        .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "post-rollback live readback query failed on '${journal.final_fork_db_name}': $err; journal retained"
+        }
+    }
+
+    // 4. Checked restoration AND verified readback of durable `OwnedDatabaseCatalog`!
+    let fail_cat = rollback_hook is .FailCanonicalProbeAndRollbackCatalog | .FailRollbackRestoreCatalog
+    let cat_res: Result<(), btm.core.AdapterError> = if fail_cat {
+        .Err(btm.core.AdapterError.TransientFailure {
+            operation: "rollback_restore_catalog"
+            reason: "injected failure restoring OwnedDatabaseCatalog during handoff rollback"
+        })
+    } else {
+        try restore_owned_catalog_after_handoff_rollback(
             config.state_dir,
             OwnedCatalogKey {
                 cluster_identity: journal.cluster_identity.clone()
@@ -2481,66 +2622,188 @@ priv fn rollback_verifying_canonical_handoff(
             },
             journal.old_marker.to_catalog_record(),
             plan.work_catalog_record_to_rekey,
-        )) {
-            .Ok(_) | .Err(_) => ()
-        }
-
-        // Restore coherent pre-handoff durable generation state!
-        match exact_prev_bundle {
-            .Some(prev_opt) => match (try restore_persisted_quiescence_bundle(config.state_dir, prev_opt)) {
-                .Ok(_) | .Err(_) => ()
-            }
-            .None => match (try rollback_uncommitted_persisted_generation_if_needed(config.state_dir, journal)) {
-                .Ok(_) | .Err(_) => ()
-            }
-        }
-
-        if (plan.work_at_canonical || plan.work_exists_at_work_name) {
-            if plan.work_live_marker is .Some(verified_work_marker) {
-                let work_drop_spec = VerifiedDropSpec {
-                    live_database_name: journal.work_db_name.clone()
-                    expected_marker_database_name: verified_work_marker.database_name.clone()
-                    expected_cluster_identity: journal.cluster_identity.clone()
-                    expected_oid: journal.work_oid
-                    expected_owner_role: verified_work_marker.owner_role.clone()
-                    expected_checkpoint_id: verified_work_marker.checkpoint_id.clone()
-                    expected_ownership: journal.new_ownership.clone()
-                    require_admin_template_owner: false
-                    allow_provisional: false
-                }
-                rollback_verified_owned_db_best_effort(
-                    config,
-                    mut admin,
-                    work_drop_spec,
-                    IntentKey {
-                        intent_id: journal.work_intent_id.clone()
-                        database_name: journal.work_db_name.clone()
-                    },
-                )
-            }
-        } else {
-            match (try remove_pending_create_intent_exact(
-                config.state_dir,
-                IntentKey {
-                    intent_id: journal.work_intent_id.clone()
-                    database_name: journal.work_db_name.clone()
-                },
-            )) {
-                .Ok(_) | .Err(_) => ()
-            }
+        )
+    }
+    if cat_res is .Err(err) {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to restore OwnedDatabaseCatalog during rollback: $err; journal retained"
         }
     }
-    rb_out
+    let rb_cat_old = try lookup_owned_catalog_record(
+        config.state_dir,
+        OwnedCatalogKey {
+            cluster_identity: journal.cluster_identity.clone()
+            database_name: journal.final_fork_db_name.clone()
+        },
+    )
+    let rb_cat_ret = try lookup_owned_catalog_record(
+        config.state_dir,
+        OwnedCatalogKey {
+            cluster_identity: journal.cluster_identity.clone()
+            database_name: journal.retire_db_name.clone()
+        },
+    )
+    let cat_old_verified = if rb_cat_old is .Ok(.Some(rec)) {
+        catalog_record_matches_marker(rec, journal.final_fork_db_name, journal.old_marker)
+    } else {
+        false
+    }
+    let cat_ret_cleared = rb_cat_ret is .Ok(.None)
+    let cat_work_verified = match plan.work_catalog_record_to_rekey {
+        .None => true
+        .Some(expected_wrec) => match (try lookup_owned_catalog_record(
+            config.state_dir,
+            OwnedCatalogKey {
+                cluster_identity: journal.cluster_identity.clone()
+                database_name: journal.work_db_name.clone()
+            },
+        )) {
+            .Ok(.Some(obs_wrec)) => obs_wrec == expected_wrec
+            _ => false
+        }
+    }
+    if !cat_old_verified || !cat_ret_cleared || !cat_work_verified {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "post-rollback OwnedDatabaseCatalog readback verification failed (old_ok=$cat_old_verified, retire_cleared=$cat_ret_cleared, work_ok=$cat_work_verified); journal retained"
+        }
+    }
+
+    // 5. Checked restoration AND verified readback of durable persisted generation!
+    let fail_gen = rollback_hook is .FailPreCommitCommitJournalAndRollbackGeneration | .FailRollbackRestoreGeneration
+    let gen_res: Result<(), btm.core.AdapterError> = if fail_gen {
+        .Err(btm.core.AdapterError.TransientFailure {
+            operation: "rollback_restore_generation"
+            reason: "injected failure restoring persisted generation during handoff rollback"
+        })
+    } else {
+        match exact_prev_bundle {
+            .Some(prev_opt) => try restore_persisted_quiescence_bundle(config.state_dir, prev_opt)
+            .None => try rollback_uncommitted_persisted_generation_if_needed(config.state_dir, journal)
+        }
+    }
+    if gen_res is .Err(err) {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to restore durable generation during rollback: $err; journal retained"
+        }
+    }
+    let readback_bundle = match (try load_persisted_quiescence_bundle(config.state_dir)) {
+        .Ok(b) => b
+        .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "post-rollback persisted generation readback failed: $err; journal retained"
+        }
+    }
+    let gen_verified = match exact_prev_bundle {
+        .Some(expected_prev) => readback_bundle == expected_prev
+        .None => match readback_bundle {
+            .None => true
+            .Some(obs) => obs.participant.persisted_generation <= journal.previous_generation
+                || (journal.previous_generation == journal.new_generation
+                    && obs.participant.persisted_generation == journal.previous_generation)
+        }
+    }
+    if !gen_verified {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "post-rollback durable generation readback mismatch (expected generation <= ${journal.previous_generation}); journal retained"
+        }
+    }
+
+    // 6. Checked disposal of verified staged replacement `work_db_name` + catalog & intent cleanup!
+    let work_intent_key = IntentKey {
+        intent_id: journal.work_intent_id.clone()
+        database_name: journal.work_db_name.clone()
+    }
+    if plan.work_at_canonical || plan.work_exists_at_work_name {
+        let .Some(verified_work_marker) = plan.work_live_marker else {
+            return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "missing verified live marker for '${journal.work_db_name}'; journal retained"
+            }
+        }
+        let work_drop_spec = VerifiedDropSpec {
+            live_database_name: journal.work_db_name.clone()
+            expected_marker_database_name: verified_work_marker.database_name.clone()
+            expected_cluster_identity: journal.cluster_identity.clone()
+            expected_oid: journal.work_oid
+            expected_owner_role: verified_work_marker.owner_role.clone()
+            expected_checkpoint_id: verified_work_marker.checkpoint_id.clone()
+            expected_ownership: journal.new_ownership.clone()
+            require_admin_template_owner: false
+            allow_provisional: false
+        }
+        match (try exec_verified_private_retire_and_drop(config, mut admin, work_drop_spec)) {
+            .Ok(.Dropped | .DoesNotExist) => {
+                if (try remove_owned_catalog_record(
+                    config.state_dir,
+                    OwnedCatalogKey {
+                        cluster_identity: journal.cluster_identity.clone()
+                        database_name: journal.work_db_name.clone()
+                    },
+                )) is .Err(err) {
+                    return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "dropped '${journal.work_db_name}' but failed to remove its catalog record: $err; journal retained"
+                    }
+                }
+                if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
+                    return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "dropped '${journal.work_db_name}' but failed to clear work_intent: $err; journal retained"
+                    }
+                }
+            }
+            .Ok(.ObjectInUse { sqlstate, message }) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to dispose staged replacement '${journal.work_db_name}' (SQLSTATE $sqlstate: $message); journal retained"
+            }
+            .Ok(.OwnershipLost { reason }) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "refused to dispose staged replacement '${journal.work_db_name}' ($reason); journal retained"
+            }
+            .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to dispose staged replacement '${journal.work_db_name}': $err; journal retained"
+            }
+        }
+    } else if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
+        return HandoffRollbackOutcome.RollbackFailed {
+            canonical_db_name: journal.final_fork_db_name.clone()
+            preserved_retire_db_name: journal.retire_db_name.clone()
+            detail: "failed to clear residual work_intent during rollback: $err; journal retained"
+        }
+    }
+
+    HandoffRollbackOutcome.RestoredVerified {
+        canonical_db_name: journal.final_fork_db_name.clone()
+        verified_oid: journal.old_oid
+    }
 }
 
 /// Reconciles an in-flight `<state_dir>/pg_handoff_journal.json` across process death (P0 + P1.1
-/// + P1.4) covering every phase: `RetiringOld`, `PromotingNew`, `VerifyingCanonical`, and
-/// `CommittedReadyToDisposeOld` (including pre-persisted `pending_drop_db_name` recovery!).
+/// + P1.4 + Round 3 P1) covering every phase: `RetiringOld`, `PromotingNew`, `VerifyingCanonical`,
+/// `RollingBackWorkToStaging`, `RollingBackOldRestored`, and `CommittedReadyToDisposeOld`
+/// (including pre-persisted `pending_drop_db_name` recovery!).
 /// Caller holds `pg_quiescence.lock` -> `pg_mutation.lock` -> PG advisory lock.
 priv fn reconcile_handoff_journal_with_conn(
     config: AdapterConfig,
     mut admin: pg.Conn,
     live_cluster_id: str,
+    rollback_hook: HandoffExecutionHook,
 ) -> HandoffReconcileOutcome needs {
     std.sys.Net,
     std.sys.Poll,
@@ -2566,14 +2829,20 @@ priv fn reconcile_handoff_journal_with_conn(
     }
 
     match journal.phase {
-        .RetiringOld | .PromotingNew | .VerifyingCanonical => {
-            // Uncommitted handoff -> strictly verify existing live comments & catalog, then
-            // roll back cleanly to the preserved previous fork (`old_oid`) and previous generation!
+        .RetiringOld
+        | .PromotingNew
+        | .VerifyingCanonical
+        | .RollingBackWorkToStaging
+        | .RollingBackOldRestored => {
+            // Uncommitted handoff or interrupted rollback -> strictly verify existing live
+            // comments & catalog, complete rollback with checked readback of datallowconn,
+            // catalog, and generation, and ONLY then clear pg_handoff_journal.json!
             let rb = rollback_verifying_canonical_handoff(
                 config,
                 mut admin,
                 journal,
                 .None,
+                rollback_hook,
             )
             match rb {
                 .RestoredVerified { canonical_db_name, verified_oid } => {
@@ -2594,7 +2863,7 @@ priv fn reconcile_handoff_journal_with_conn(
                             resource_identity: journal.old_ownership.resource_identity.clone()
                             owner: journal.old_ownership.owner.clone()
                             generation: journal.old_ownership.generation
-                            reason: "handoff recovery from phase ${journal.phase} refused without modifying live state ($detail); preserved '${journal.retire_db_name}' and journal"
+                            reason: "handoff recovery from phase ${journal.phase} did not verify complete rollback ($detail); retained journal"
                             cause: .OwnershipLost { requires_operator_reclaim: true }
                         }
                     }
@@ -3132,7 +3401,9 @@ priv fn finalize_restored_fork(
 
             // Verify canonical-name readiness via separate app_role connection!
             let canon_ready = match spec.execution_hook {
-                .SimulateCanonicalProbeFailure => false
+                .SimulateCanonicalProbeFailure
+                | .FailCanonicalProbeAndRollbackAllowConn
+                | .FailCanonicalProbeAndRollbackCatalog => false
                 _ => {
                     let (ok, cp_pid) = probe_database_select_one_with_pid(config, spec.final_fork_db_name, true)
                     wait_for_own_backends_exit(mut admin, [cp_pid])
@@ -3190,7 +3461,9 @@ priv fn finalize_restored_fork(
             )?
 
             // Commit point: durably record CommittedReadyToDisposeOld BEFORE dropping retire_db_name!
-            if spec.execution_hook is .FailPreCommitCommitJournalWrite {
+            if spec.execution_hook is .FailPreCommitCommitJournalWrite
+                | .FailPreCommitCommitJournalAndRollbackGeneration
+            {
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "commit_handoff_journal"
                     reason: "injected pre-commit CommittedReadyToDisposeOld journal write failure"
@@ -3208,22 +3481,26 @@ priv fn finalize_restored_fork(
                 mut admin,
                 journal_verifying,
                 .Some(prev_quiescence_bundle),
+                spec.execution_hook,
             )
             match rb {
                 .RestoredVerified { canonical_db_name, verified_oid } => {
                     match (try clear_handoff_journal(config.state_dir)) {
-                        .Ok(_) | .Err(_) => ()
-                    }
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "handoff_canonical_verification"
-                        reason: "canonical verification failed ($verify_err); restored previous owned fork '$canonical_db_name' (verified oid=$verified_oid)"
+                        .Ok(_) => fail btm.core.AdapterError.TransientFailure {
+                            operation: "handoff_canonical_verification"
+                            reason: "canonical verification failed ($verify_err); restored previous owned fork '$canonical_db_name' (verified oid=$verified_oid)"
+                        }
+                        .Err(clr_err) => fail btm.core.AdapterError.TransientFailure {
+                            operation: "handoff_canonical_verification"
+                            reason: "canonical verification failed ($verify_err); restored previous owned fork '$canonical_db_name' (verified oid=$verified_oid), but failed to clear handoff journal ($clr_err) — run reconcile_on_startup"
+                        }
                     }
                 }
                 .RestoredUnverified { preserved_retire_db_name, detail, .. }
                 | .RollbackFailed { preserved_retire_db_name, detail, .. } => {
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "handoff_canonical_verification"
-                        reason: "canonical verification failed ($verify_err); rollback ALSO failed ($detail); previous owned fork preserved intact at '$preserved_retire_db_name' with retained handoff journal"
+                        reason: "canonical verification failed ($verify_err); rollback ALSO failed ($detail); previous owned fork preserved at '$preserved_retire_db_name' with retained handoff journal"
                     }
                 }
             }

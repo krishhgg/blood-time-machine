@@ -184,6 +184,7 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
         "features/cli-version-help-json.json",
         "features/cli-malformed-arguments.json",
         "features/cli-unsupported-commands.json",
+        "features/contract-linkage-parity.json",
     ]
     for rel in required_files:
         assert (ok_evidence / rel).is_file(), f"missing evidence file {rel}"
@@ -191,9 +192,15 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
     summary = json.loads((ok_evidence / "summary.json").read_text(encoding="utf-8"))
     assert summary["overall_passed"] is True and summary["passed"] is True
     assert summary["hygiene"]["passed"] is True and summary["hygiene"]["findings_count"] == 0
-    assert summary["totals"]["cases"] == 120 and summary["totals"]["passed"] == 120
-    assert summary["totals"]["schema_checked"] == 82 and summary["totals"]["schema_passed"] == 82
-    assert summary["totals"]["non_mutation_clean"] == 120
+    assert summary["totals"]["cases"] == 140 and summary["totals"]["passed"] == 140
+    assert summary["totals"]["schema_checked"] == 90 and summary["totals"]["schema_passed"] == 90
+    assert summary["totals"]["non_mutation_clean"] == 140
+
+    by_feature = {entry["feature_id"]: entry for entry in summary["features"]}
+    assert by_feature["cli-version-help-json"]["passed_cases"] == 20
+    assert by_feature["cli-malformed-arguments"]["passed_cases"] == 45
+    assert by_feature["cli-unsupported-commands"]["passed_cases"] == 55
+    assert by_feature["contract-linkage-parity"]["passed_cases"] == 20
 
     run_id = summary["run_id"]
     git_rev = summary["git_revision"]
@@ -205,6 +212,7 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
         "features/cli-version-help-json.json",
         "features/cli-malformed-arguments.json",
         "features/cli-unsupported-commands.json",
+        "features/contract-linkage-parity.json",
     ):
         doc = json.loads((ok_evidence / rel).read_text(encoding="utf-8"))
         assert doc["run_id"] == run_id, f"{rel}: run_id mismatch"
@@ -707,7 +715,7 @@ def test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage(ctx: Test
 
 
 def test_p1_hygiene_block_fails_final_summary_through_cleanup(ctx: TestContext) -> None:
-    """Start from a fully passing 120/120 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
+    """Start from a fully passing 140/140 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
     base = ctx.base
     run_dir = base / "run-hb-summary"
     ev_dir = base / "ev-hb-summary"
@@ -1061,6 +1069,8 @@ def test_p2_manual_cleanup_without_drive_generates_summary(ctx: TestContext) -> 
     assert summary_json["cleanup_passed"] is True
     assert summary_json["exec_count"] == 1
     assert summary_json["missing_features"] == sorted(verify_cli.FEATURE_IDS)
+    assert len(summary_json["missing_features"]) == 4
+    assert "contract-linkage-parity" in summary_json["missing_features"]
     assert summary_json["overall_passed"] is False and summary_json["passed"] is False
     assert any("missing feature report(s)" in reason for reason in summary_json["incomplete_reasons"])
     assert summary_json["hygiene"]["passed"] is True and summary_json["hygiene"]["findings_count"] == 0
@@ -1096,6 +1106,67 @@ def test_p2_manual_cleanup_without_drive_generates_summary(ctx: TestContext) -> 
     assert not bad_run.exists()
 
 
+def test_contract_parity_duplicate_key_and_explicit_null(_ctx: TestContext) -> None:
+    """Prove verify_cli.validate_json_envelope rejects duplicate keys (both orders) and explicit nulls."""
+    root_schema = verify_cli.validate_contracts.load_schema()
+    fixtures_dir = REPO_ROOT / "contracts" / "v1" / "fixtures"
+
+    # 1. Valid reciprocal linkage, standalone empty correlation_ids, and non-duplicate additive fields pass.
+    for rel in (
+        "valid/cli_version_envelope.json",
+        "valid/reciprocal_cross_project_linkage.json",
+        "valid/envelope_additive_extra_fields.json",
+    ):
+        raw = (fixtures_dir / rel).read_text(encoding="utf-8")
+        parsed, res = verify_cli.validate_json_envelope(raw, root_schema)
+        assert parsed is not None and res["valid"] is True, f"{rel} failed validate_json_envelope: {res}"
+
+    # 2. Duplicate keys rejected in BOTH orders (invalid-then-valid and valid-then-invalid).
+    dup_samples = [
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"save","status":"ok","ok":true,'
+            '"correlation_ids":{"checkpoint_id":"ckpt_pre_submit_01","checkpoint_id":"cp_pre_submit_01"}}'
+        ),
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"save","status":"ok","ok":true,'
+            '"correlation_ids":{"checkpoint_id":"cp_pre_submit_01","checkpoint_id":"ckpt_pre_submit_01"}}'
+        ),
+        (
+            '{"contract":"blood-suite/v1","schema_version":"1.0.0","product":"time-machine",'
+            '"command":"version","status":"ok","ok":false,"ok":true,"correlation_ids":{}}'
+        ),
+    ]
+    for raw_dup in dup_samples:
+        parsed, res = verify_cli.validate_json_envelope(raw_dup, root_schema)
+        assert parsed is None and res["valid"] is False
+        assert any("duplicate" in err.lower() for err in res["errors"]), res["errors"]
+
+    # 3. Non-finite JSON constants (NaN, Infinity, -Infinity) rejected in otherwise valid reciprocal verify envelopes.
+    reciprocal_base = json.loads((fixtures_dir / "valid/reciprocal_cross_project_linkage.json").read_text(encoding="utf-8"))
+    for non_finite in ("NaN", "Infinity", "-Infinity"):
+        raw_nf = (
+            json.dumps({**reciprocal_base, "data": {"metric": "__NON_FINITE__"}}, separators=(",", ":"))
+            .replace('"__NON_FINITE__"', non_finite)
+        )
+        parsed_nf, res_nf = verify_cli.validate_json_envelope(raw_nf, root_schema)
+        assert parsed_nf is None and res_nf["valid"] is False, f"{non_finite} unexpectedly passed validate_json_envelope"
+        assert any("non-finite" in err.lower() for err in res_nf["errors"]), res_nf["errors"]
+
+    # 4. Explicit null on correlation IDs and verdict, retired tr_, and sibling prefixes rejected.
+    for rel in (
+        "invalid/explicit_null_checkpoint_id.json",
+        "invalid/explicit_null_verdict.json",
+        "invalid/trace_id_retired_tr_prefix.json",
+        "invalid/canonical_tm_rejects_devtools_ckpt_prefix.json",
+        "invalid/canonical_tm_rejects_localhost_upstream_chk_prefix.json",
+    ):
+        raw = (fixtures_dir / rel).read_text(encoding="utf-8")
+        _, res = verify_cli.validate_json_envelope(raw, root_schema)
+        assert res["valid"] is False, f"{rel} unexpectedly passed validate_json_envelope"
+
+
 SUITES: list[tuple[str, Callable[[TestContext], None]]] = [
     ("workspace-fingerprint-sensitivity", test_workspace_fingerprint_sensitivity),
     ("working-tree-dirty-untracked-git-fixture", test_working_tree_fingerprint_disposable_git_repo),
@@ -1108,6 +1179,7 @@ SUITES: list[tuple[str, Callable[[TestContext], None]]] = [
     ("p1-5-binding-cleanup-failure-head-drift-timeout", test_p1_5_binding_cleanup_failure_head_drift_and_timeout),
     ("p1-duplicate-exec-case-id-no-clobber", test_p1_duplicate_exec_case_id_preserves_failure),
     ("p2-manual-cleanup-without-drive-generates-summary", test_p2_manual_cleanup_without_drive_generates_summary),
+    ("contract-parity-duplicate-key-and-explicit-null", test_contract_parity_duplicate_key_and_explicit_null),
 ]
 
 
@@ -1133,10 +1205,12 @@ def main() -> int:
     total = len(SUITES)
     print(
         f"OK: cleanup and isolation self-test passed all {total}/{total} registered regression suites "
-        "(120/120 CLI cases, 82/82 schema checks, working-tree dirty/untracked fingerprinting, "
-        "atomic ownership/pairing/symlink guards, --case escape guards, pre-write leaf/credential/storage "
-        "hygiene canaries, hygiene-block summary failure through cleanup, standalone launch failure cleanup, "
-        "stale-report/cleanup/HEAD-drift binding, and timeout preservation)"
+        "(140/140 cases: 120 CLI + 20 contract linkage parity, 90/90 positive schema checks, "
+        "working-tree dirty/untracked fingerprinting, atomic ownership/pairing/symlink guards, "
+        "--case escape guards, pre-write leaf/credential/storage hygiene canaries, "
+        "hygiene-block summary failure through cleanup, standalone launch failure cleanup, "
+        "stale-report/cleanup/HEAD-drift binding, timeout preservation, duplicate-exec no-clobber, "
+        "unconditional cleanup summary generation, and duplicate-key/explicit-null parity)"
     )
     return 0
 

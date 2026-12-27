@@ -65,9 +65,13 @@ def assert_valid_json_envelope(
     raw: str, root_schema: dict[str, Any], label: str
 ) -> dict[str, Any]:
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise AssertionError(f"{label}: stdout is not valid JSON ({exc}): {raw!r}") from exc
+        parsed = validate_contracts.loads_strict_json(raw)
+    except (
+        json.JSONDecodeError,
+        validate_contracts.DuplicateKeyError,
+        validate_contracts.NonFiniteJsonConstantError,
+    ) as exc:
+        raise AssertionError(f"{label}: stdout is not valid strict JSON ({exc}): {raw!r}") from exc
     errs = validate_contracts.validate_target(parsed, "Envelope", root_schema)
     if errs:
         raise AssertionError(f"{label}: envelope failed schema validation: {errs}\nraw={raw}")

@@ -2,8 +2,8 @@ namespace btm.adapter.redis
 
 priv const MAX_PUBLISHED_SNAPSHOT_BYTES: u64 = 134_217_728u64
 
-/// Deterministic one-shot fault-injection hook for verifying real Redis 7 restore rollback
-/// and crash-recovery invariants (always `.None` in normal operation).
+/// Deterministic one-shot fault-injection hook for verifying real Redis 7 restore rollback,
+/// crash-recovery, and post-commit cleanup durability invariants (always `.None` in normal operation).
 @derive(Copy, Eq, Show)
 pub enum RestoreFaultInjection {
     None
@@ -11,6 +11,9 @@ pub enum RestoreFaultInjection {
     FailOnMarkerFinalize
     TamperSentinelBeforeReadback
     SimulateProcessCrashMidHandoff { after_keys: u64 }
+    FailPostCommitJournalAdvance
+    FailPostCommitJournalDelete
+    FailPostCommitTombstoneDelete
 }
 
 /// Deterministic one-shot fault-injection hook for verifying staging failure cleanup
@@ -185,7 +188,10 @@ pub fn AdapterState.reconcile_handoffs(
             .RolledBackToPrior { destination_identity, .. } => {
                 let _ = st.resources.remove(destination_identity)
             }
-            .CompletedCommittedCleanup { .. } | .ClearedUnstartedBackup { .. } | .RefusedOwnershipConflict { .. } => ()
+            .CompletedCommittedCleanup { .. }
+            | .CompletedTombstoneCleanup { .. }
+            | .ClearedUnstartedBackup { .. }
+            | .RefusedOwnershipConflict { .. } => ()
         }
     }
     actions
@@ -961,6 +967,22 @@ priv fn verify_live_freeze_barrier(
     }
 }
 
+priv fn join_cleanup_notes(notes: Vec<str>) -> str {
+    let out = std.bytes.Bytes.with_capacity(128)
+    let first = true
+    for note in notes {
+        if !first {
+            out.push_str("; ")
+        }
+        out.push_str(note)
+        first = false
+    }
+    match try std.bytes.to_str(out.view_of()) {
+        .Ok(s) => s
+        .Err(_) => "pending_cleanup"
+    }
+}
+
 priv fn release_adapter_mutex(move s: std.sync.Shared<std.sync.Mutex<AdapterState>>) {
     std.sync.Shared.release_mutex(move s)
 }
@@ -1426,6 +1448,14 @@ pub layer RedisServiceAdapter(
             let fault = st.restore_fault_inject
             st.restore_fault_inject = .None
 
+            // Acquire and HOLD the exclusive per-destination POSIX flock across the ENTIRE
+            // restore/handoff lifecycle (pending-journal check, backup snapshot, journal creation,
+            // phase advancement, Redis ownership transition, key install, commit/rollback, and
+            // post-commit journal/tombstone cleanup) so startup reconciliation can NEVER race an
+            // in-flight handoff writer between `InstallingReplacement` and Redis claim/commit!
+            let dest_lock = DestinationJournalLock.acquire(st.staging_base_dir, dest_id)?
+            defer DestinationJournalLock.release(move dest_lock)
+
             // Refuse overwriting a destination with an unreconciled crash-recovery handoff journal.
             if has_pending_handoff_journal(st.staging_base_dir, dest_id)? {
                 fail btm.core.AdapterError.PreconditionFailed {
@@ -1457,6 +1487,7 @@ pub layer RedisServiceAdapter(
             )?
             let is_occupied = !existing_keys.is_empty() || live_snap_opt.is_some() || st.resources.contains(dest_id)
             let sentinel_ok = false
+            let committed_handoff_journal: Option<HandoffJournalRecord> = .None
 
             if is_occupied {
                 let (live_raw_bytes, live_marker) = match live_snap_opt {
@@ -1517,8 +1548,8 @@ pub layer RedisServiceAdapter(
 
                 // 1. Capture complete prior-namespace backup snapshot (all 6 types + remaining TTLs),
                 //    validate ALL three encoded journal phases against `st.max_handoff_journal_bytes`
-                //    through the strict recovery parser, and exclusively create + advance the locked
-                //    `operation_id`-bound durable journal BEFORE modifying a single Redis key.
+                //    through the strict recovery parser, and exclusively create + advance the
+                //    `operation_id`-bound durable journal while CONTINUOUSLY holding `dest_lock`.
                 let backup_wall_ms = wall_clock_ms_now()
                 let backup_snap = capture_namespace_backup_snapshot(
                     mut client,
@@ -1536,8 +1567,8 @@ pub layer RedisServiceAdapter(
                     backup_wall_ms,
                 )?
                 preflight_validate_handoff_journal_phases(journal, st.max_handoff_journal_bytes)?
-                match create_handoff_journal_exclusive(
-                    st.staging_base_dir,
+                match create_handoff_journal_with_lock(
+                    dest_lock,
                     journal,
                     st.max_handoff_journal_bytes,
                 )? {
@@ -1549,17 +1580,16 @@ pub layer RedisServiceAdapter(
                     }
                 }
                 let installing_journal = HandoffJournalRecord { phase: .InstallingReplacement, ..journal.clone() }
-                advance_handoff_journal_owned(
-                    st.staging_base_dir,
-                    dest_id,
+                advance_handoff_journal_with_lock(
+                    dest_lock,
                     operation_id,
                     installing_journal,
                     st.max_handoff_journal_bytes,
                 )?
 
                 // 2. Atomically transition `<dest_ns>:__btm_owner__` via Lua EVAL from
-                //    `live_raw_bytes` to `new_pending_bytes` (with `pending_operation_id`).
-                //    On failure, clear ONLY our own `operation_id`-bound journal.
+                //    `live_raw_bytes` to `new_pending_bytes` (with `pending_operation_id`) while
+                //    `dest_lock` remains held. On failure, clear ONLY our own journal under lock.
                 match eval_transition_owner_marker(
                     mut client,
                     dest_prefix.view_of(),
@@ -1568,14 +1598,14 @@ pub layer RedisServiceAdapter(
                 )? {
                     .Ok { .. } => ()
                     .OwnershipLost => {
-                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                        let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "ownership_lost detected atomically before starting handoff"
                         }
                     }
                     .OwnershipMismatch | .PendingCommitActive => {
-                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                        let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "concurrent_owner_change"
@@ -1583,7 +1613,7 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     .NestedNamespaceConflict { detail } => {
-                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                        let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "prefix_conflict:$detail"
@@ -1623,19 +1653,8 @@ pub layer RedisServiceAdapter(
 
                 match handoff_apply_res {
                     .Ok(.Committed { sentinel_verified }) => {
-                        let ready_journal = HandoffJournalRecord {
-                            phase: .CommittedReadyToClearJournal
-                            ..installing_journal
-                        }
-                        advance_handoff_journal_owned(
-                            st.staging_base_dir,
-                            dest_id,
-                            operation_id,
-                            ready_journal,
-                            st.max_handoff_journal_bytes,
-                        )?
-                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                         sentinel_ok = sentinel_verified
+                        committed_handoff_journal = .Some(installing_journal)
                     }
                     .Ok(.SimulatedCrash { written_keys }) => {
                         // Intentionally leave durable `InstallingReplacement` journal on disk and
@@ -1667,7 +1686,7 @@ pub layer RedisServiceAdapter(
                             installing_journal,
                         )? {
                             .Ok { .. } => {
-                                let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                                let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                             }
                             .OwnershipLost => return btm.core.RestoreOutcome.RefusedOwnershipLost {
                                 destination_identity: dest_id.clone()
@@ -1696,7 +1715,7 @@ pub layer RedisServiceAdapter(
                         )
                         match rb_res {
                             .Ok(.Ok { .. }) => {
-                                let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                                let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                             }
                             .Ok(.OwnershipLost) | .Ok(.OwnershipMismatch) | .Ok(.PendingCommitActive) | .Ok(.NestedNamespaceConflict { .. }) => ()
                             .Err(_) => {
@@ -1708,7 +1727,7 @@ pub layer RedisServiceAdapter(
                                         new_pending_bytes.view_of(),
                                         installing_journal,
                                     )) is .Ok(.Ok { .. }) {
-                                        let _ = (try clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)).is_ok()
+                                        let _ = (try clear_handoff_journal_with_lock(dest_lock, operation_id)).is_ok()
                                     }
                                 }
                             }
@@ -1873,7 +1892,10 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            delete_cleaned_tombstone(mut client, dest_id)?
+            // Redis ownership marker has DEFINITIVELY COMMITTED (`pending_commit: false`).
+            // Immediately advance in-memory generation and resource tracking BEFORE any
+            // post-commit journal or tombstone cleanup so post-commit cleanup failures can
+            // NEVER leave in-memory adapter state stale or fail a committed restore!
             if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
                 st.current_generation = req.fencing.generation
             }
@@ -1886,13 +1908,95 @@ pub layer RedisServiceAdapter(
                     cleanup_attempts: 0
                 },
             )
+
+            let pending_cleanup_notes: Vec<str> = []
+
+            // Post-commit boundaries 1 & 2 (handoff): advance durable journal to
+            // `CommittedReadyToClearJournal`, then delete it under held `dest_lock`.
+            // On failure, preserve durable journal on disk for `reconcile_handoff_on_startup`
+            // and report explicit pending-cleanup diagnostics in `readiness.detail`.
+            if committed_handoff_journal is .Some(inst_j) {
+                let ready_journal = HandoffJournalRecord {
+                    phase: .CommittedReadyToClearJournal
+                    ..inst_j
+                }
+                let adv_res: Result<(), btm.core.AdapterError> = if fault is .FailPostCommitJournalAdvance {
+                    .Err(btm.core.AdapterError.TransientFailure {
+                        operation: "post_commit_journal_advance_fault"
+                        reason: "injected post-commit handoff journal advance failure"
+                    })
+                } else {
+                    try {
+                        advance_handoff_journal_with_lock(
+                            dest_lock,
+                            operation_id,
+                            ready_journal,
+                            st.max_handoff_journal_bytes,
+                        )?
+                        .Ok(())
+                    } catch { err => .Err(err) }
+                }
+                match adv_res {
+                    .Ok(()) => {
+                        let del_res: Result<bool, btm.core.AdapterError> = if fault is .FailPostCommitJournalDelete {
+                            .Err(btm.core.AdapterError.TransientFailure {
+                                operation: "post_commit_journal_delete_fault"
+                                reason: "injected post-commit handoff journal delete failure"
+                            })
+                        } else {
+                            try clear_handoff_journal_with_lock(dest_lock, operation_id)
+                        }
+                        if del_res is .Err(del_err) {
+                            pending_cleanup_notes.push("handoff_journal_delete_failed ($del_err)")
+                        }
+                    }
+                    .Err(adv_err) => {
+                        pending_cleanup_notes.push("handoff_journal_advance_failed ($adv_err)")
+                    }
+                }
+            }
+
+            // Post-commit boundary 3 (handoff & fresh restore): delete any prior cleaned tombstone.
+            // On failure, persist a durable `PendingTombstoneCleanupRecord` under `dest_lock` so
+            // `reconcile_handoff_on_startup` removes the stale tombstone cleanly.
+            let tomb_res: Result<(), btm.core.AdapterError> = if fault is .FailPostCommitTombstoneDelete {
+                .Err(btm.core.AdapterError.TransientFailure {
+                    operation: "post_commit_tombstone_delete_fault"
+                    reason: "injected post-commit cleaned tombstone delete failure"
+                })
+            } else {
+                try {
+                    delete_cleaned_tombstone(mut client, dest_id)?
+                    .Ok(())
+                } catch { err => .Err(err) }
+            }
+            match tomb_res {
+                .Ok(()) => {
+                    if (try clear_pending_tombstone_cleanup_with_lock(dest_lock)) is .Err(clr_err) {
+                        pending_cleanup_notes.push("tombstone_cleanup_record_clear_failed ($clr_err)")
+                    }
+                }
+                .Err(tomb_err) => {
+                    pending_cleanup_notes.push("tombstone_delete_failed ($tomb_err)")
+                    if (try write_pending_tombstone_cleanup_with_lock(dest_lock, req.destination.ownership)) is .Err(persist_err) {
+                        pending_cleanup_notes.push("tombstone_cleanup_record_persist_failed ($persist_err)")
+                    }
+                }
+            }
+
+            let detail = if pending_cleanup_notes.is_empty() {
+                "Redis namespace restored exclusively from verified published bytes"
+            } else {
+                let joined = join_cleanup_notes(pending_cleanup_notes)
+                "Redis namespace restored exclusively from verified published bytes; pending_cleanup: $joined"
+            }
             btm.core.RestoreOutcome.Restored {
                 destination_identity: dest_id.clone()
                 readiness: btm.core.ReadinessCheck {
                     target_identity: dest_id.clone()
                     ready: true
                     schema_fingerprint: art.digest.clone()
-                    detail: "Redis namespace restored exclusively from verified published bytes"
+                    detail
                 }
                 sentinel_verified: sentinel_ok
             }

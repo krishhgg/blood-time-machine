@@ -24,9 +24,9 @@ pub enum HandoffJournalPhase {
 }
 
 /// Self-contained durable handoff journal persisted via `AtomicFile.commit_durable_staged(.Stable)`
-/// under a per-destination exclusive POSIX flock before mutating an occupied Redis namespace
-/// during higher-generation `OwnershipHandoff`. Every journal update and removal is strictly
-/// bound to `operation_id` so competing handoffs can never overwrite or delete each other's journal.
+/// under a per-destination exclusive POSIX flock held across the ENTIRE handoff lifecycle.
+/// Every journal update and removal is strictly bound to `operation_id` so competing handoffs
+/// can never overwrite or delete each other's journal.
 @derive(Eq, Show, std.Json)
 pub struct HandoffJournalRecord {
     pub format_version: u32
@@ -39,6 +39,41 @@ pub struct HandoffJournalRecord {
     pub backup_snapshot_b64: str
     pub backup_snapshot_digest: str
     pub backup_captured_wall_ms: u64
+}
+
+/// Recoverable on-disk cleanup record persisted if post-commit `delete_cleaned_tombstone` fails
+/// after the Redis ownership marker has already committed (`pending_commit: false`).
+@derive(Eq, Show, std.Json)
+pub struct PendingTombstoneCleanupRecord {
+    pub format_version: u32
+    pub destination_identity: str
+    pub committed_ownership: btm.core.OwnershipMarker
+}
+
+pub fn PendingTombstoneCleanupRecord.validate(
+    rec: PendingTombstoneCleanupRecord,
+) fails { btm.core.AdapterError } {
+    if rec.format_version != HANDOFF_JOURNAL_FORMAT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "unsupported pending tombstone cleanup format_version ${rec.format_version}"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(rec.destination_identity)
+        || is_reserved_global_namespace(rec.destination_identity)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "invalid or reserved destination_identity '${rec.destination_identity}'"
+        }
+    }
+    rec.committed_ownership.validate()?
+    if rec.committed_ownership.resource_identity != rec.destination_identity {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "committed_ownership resource_identity does not match destination_identity '${rec.destination_identity}'"
+        }
+    }
 }
 
 /// Generates a globally unique, non-reusable cryptographic handoff `operation_id` (`hop_<32-hex>`).
@@ -258,18 +293,27 @@ pub fn handoff_journal_dir(staging_base_dir: str) -> str {
     std.path.join(staging_base_dir, HANDOFF_JOURNAL_DIR_NAME)
 }
 
+priv fn destination_hash_tag(destination_identity: str) -> str {
+    let digest = btm.core.sha256_str_digest(destination_identity)
+    digest[7..39].clone()
+}
+
 /// Collision-resistant journal file path for `destination_identity` under `staging_base_dir`.
 pub fn handoff_journal_path(staging_base_dir: str, destination_identity: str) -> str {
-    let digest = btm.core.sha256_str_digest(destination_identity)
-    let tag = digest[7..39]
+    let tag = destination_hash_tag(destination_identity)
     std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.json")
 }
 
-/// Per-destination advisory lockfile path serializing journal creation, phase transitions,
-/// startup reconciliation, and removal across processes.
+/// Collision-resistant pending tombstone cleanup record path for `destination_identity`.
+pub fn pending_tombstone_cleanup_path(staging_base_dir: str, destination_identity: str) -> str {
+    let tag = destination_hash_tag(destination_identity)
+    std.path.join(handoff_journal_dir(staging_base_dir), "tombstone_cleanup_$tag.json")
+}
+
+/// Per-destination advisory lockfile path serializing the ENTIRE handoff lifecycle and
+/// startup reconciliation across processes and threads.
 pub fn handoff_journal_lock_path(staging_base_dir: str, destination_identity: str) -> str {
-    let digest = btm.core.sha256_str_digest(destination_identity)
-    let tag = digest[7..39]
+    let tag = destination_hash_tag(destination_identity)
     std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.lock")
 }
 
@@ -358,6 +402,48 @@ priv fn acquire_journal_file_lock(lock_path: str) -> std.sys.Fs.Lock needs { std
             reason: "failed to acquire exclusive handoff journal lock '$lock_path': $err"
         }
     }
+}
+
+/// Linear guard holding the exclusive per-destination POSIX flock (`handoff_<hash>.lock`)
+/// across the ENTIRE handoff or startup reconciliation lifecycle so startup reconciliation can
+/// NEVER race an in-flight writer between `InstallingReplacement` persistence and Redis commit.
+pub linear struct DestinationJournalLock {
+    pub destination_identity: str
+    pub staging_base_dir: str
+    pub jdir: str
+    pub jpath: str
+    pub tombstone_cleanup_path: str
+    priv lock: std.sys.Fs.Lock
+}
+
+/// Acquires the exclusive per-destination POSIX flock for `destination_identity`.
+pub fn DestinationJournalLock.acquire(
+    staging_base_dir: str,
+    destination_identity: str,
+) -> DestinationJournalLock needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let jdir = ensure_handoff_journal_dir(staging_base_dir)?
+    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, destination_identity))?
+    DestinationJournalLock {
+        destination_identity: destination_identity.clone()
+        staging_base_dir: staging_base_dir.clone()
+        jdir
+        jpath: handoff_journal_path(staging_base_dir, destination_identity)
+        tombstone_cleanup_path: pending_tombstone_cleanup_path(staging_base_dir, destination_identity)
+        lock
+    }
+}
+
+/// Releases the exclusive per-destination POSIX flock.
+pub fn DestinationJournalLock.release(move g: DestinationJournalLock) needs { std.sys.Fs } {
+    let DestinationJournalLock {
+        destination_identity: _,
+        staging_base_dir: _,
+        jdir: _,
+        jpath: _,
+        tombstone_cleanup_path: _,
+        lock,
+    } = move g
+    std.sys.Fs.Lock.release(move lock)
 }
 
 priv fn write_journal_bytes_atomic_locked(
@@ -450,66 +536,81 @@ pub enum JournalCreateResult {
     AlreadyExists { existing_operation_id: str }
 }
 
-/// Exclusively creates `<staging_base_dir>/redis_handoff_journal/handoff_<hash>.json` under a
-/// per-destination exclusive POSIX flock. Refuses with `.AlreadyExists` (leaving any existing
-/// competing handoff journal completely untouched!) if a journal file already exists.
-/// Enforces `max_journal_bytes` and strict recovery readback validation BEFORE returning `.Created`.
-pub fn create_handoff_journal_exclusive(
-    staging_base_dir: str,
+/// Exclusively creates `<staging_base_dir>/redis_handoff_journal/handoff_<hash>.json` while the
+/// caller holds `guard: DestinationJournalLock` across the entire handoff lifecycle.
+pub fn create_handoff_journal_with_lock(
+    guard: DestinationJournalLock,
     record: HandoffJournalRecord,
     max_journal_bytes: u64,
 ) -> JournalCreateResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if record.destination_identity != guard.destination_identity {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "handoff_journal.destination_identity"
+            reason: "record destination_identity does not match held DestinationJournalLock"
+        }
+    }
     preflight_validate_handoff_journal_phases(record, max_journal_bytes)?
     let encoded = encode_and_verify_handoff_journal_bytes(record, max_journal_bytes)?
-    let jdir = ensure_handoff_journal_dir(staging_base_dir)?
-    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, record.destination_identity))?
-    defer std.sys.Fs.Lock.release(move lock)
 
-    let jpath = handoff_journal_path(staging_base_dir, record.destination_identity)
-    let already_exists = try { std.sys.Fs.exists(jpath)? } catch {
+    let already_exists = try { std.sys.Fs.exists(guard.jpath)? } catch {
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "handoff_journal_exists_locked"
             reason: "failed to check pending handoff journal under lock: $err"
         }
     }
     if already_exists {
-        let existing_op = match try read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
+        let existing_op = match try read_handoff_journal_file_bounded(guard.jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
             .Ok(existing) => existing.operation_id
             .Err(_) => "unreadable_existing_journal"
         }
         return .AlreadyExists { existing_operation_id: existing_op }
     }
 
-    write_journal_bytes_atomic_locked(jpath, encoded.view_of())?
-    // Verify the exact on-disk file passes strict recovery readback BEFORE mutating Redis!
-    let verify_res = try read_handoff_journal_file_bounded(jpath, max_journal_bytes)
+    write_journal_bytes_atomic_locked(guard.jpath, encoded.view_of())?
+    let verify_res = try read_handoff_journal_file_bounded(guard.jpath, max_journal_bytes)
     match verify_res {
         .Ok(read_back) => {
             if read_back != record {
-                let _ = (try remove_journal_file_locked(jdir, jpath)).is_ok()
+                let _ = (try remove_journal_file_locked(guard.jdir, guard.jpath)).is_ok()
                 fail btm.core.AdapterError.CorruptArtifact {
                     artifact_id: "redis_handoff_journal"
                     reason: "handoff journal on-disk readback verification diverged before Redis mutation"
                 }
             }
-            .Created { path: jpath }
+            .Created { path: guard.jpath.clone() }
         }
         .Err(err) => {
-            let _ = (try remove_journal_file_locked(jdir, jpath)).is_ok()
+            let _ = (try remove_journal_file_locked(guard.jdir, guard.jpath)).is_ok()
             fail err
         }
     }
 }
 
-/// Durably advances an existing handoff journal under exclusive POSIX flock ONLY IF the on-disk
-/// journal's `operation_id` strictly matches `expected_operation_id`.
-pub fn advance_handoff_journal_owned(
+/// Convenience wrapper acquiring `DestinationJournalLock` for standalone callers/tests.
+pub fn create_handoff_journal_exclusive(
     staging_base_dir: str,
-    destination_identity: str,
+    record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) -> JournalCreateResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let guard = DestinationJournalLock.acquire(staging_base_dir, record.destination_identity)?
+    defer DestinationJournalLock.release(move guard)
+    create_handoff_journal_with_lock(guard, record, max_journal_bytes)?
+}
+
+/// Durably advances an existing handoff journal under caller-held `guard` ONLY IF the on-disk
+/// journal's `operation_id` strictly matches `expected_operation_id`.
+pub fn advance_handoff_journal_with_lock(
+    guard: DestinationJournalLock,
     expected_operation_id: str,
     updated_record: HandoffJournalRecord,
     max_journal_bytes: u64,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if updated_record.destination_identity != guard.destination_identity {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "handoff_journal.destination_identity"
+            reason: "updated record destination_identity does not match held DestinationJournalLock"
+        }
+    }
     if updated_record.operation_id != expected_operation_id {
         fail btm.core.AdapterError.InvalidInput {
             field: "handoff_journal.operation_id"
@@ -517,19 +618,14 @@ pub fn advance_handoff_journal_owned(
         }
     }
     let encoded = encode_and_verify_handoff_journal_bytes(updated_record, max_journal_bytes)?
-    let _ = ensure_handoff_journal_dir(staging_base_dir)?
-    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, destination_identity))?
-    defer std.sys.Fs.Lock.release(move lock)
-
-    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
-    let existing = read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
+    let existing = read_handoff_journal_file_bounded(guard.jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
     if existing.operation_id != expected_operation_id {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "refusing to overwrite handoff journal owned by competing operation '${existing.operation_id}' (caller='$expected_operation_id')"
         }
     }
-    write_journal_bytes_atomic_locked(jpath, encoded.view_of())?
-    let read_back = read_handoff_journal_file_bounded(jpath, max_journal_bytes)?
+    write_journal_bytes_atomic_locked(guard.jpath, encoded.view_of())?
+    let read_back = read_handoff_journal_file_bounded(guard.jpath, max_journal_bytes)?
     if read_back != updated_record {
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_handoff_journal"
@@ -538,10 +634,46 @@ pub fn advance_handoff_journal_owned(
     }
 }
 
-/// Durably deletes the handoff journal for `destination_identity` under exclusive POSIX flock
-/// ONLY IF the on-disk journal's `operation_id` strictly matches `expected_operation_id`.
-/// Returns `true` if our journal was deleted, or `false` if absent or owned by another operation
-/// (leaving any competing operation's journal completely intact!).
+/// Convenience wrapper acquiring `DestinationJournalLock` for standalone callers/tests.
+pub fn advance_handoff_journal_owned(
+    staging_base_dir: str,
+    destination_identity: str,
+    expected_operation_id: str,
+    updated_record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let guard = DestinationJournalLock.acquire(staging_base_dir, destination_identity)?
+    defer DestinationJournalLock.release(move guard)
+    advance_handoff_journal_with_lock(guard, expected_operation_id, updated_record, max_journal_bytes)?
+}
+
+/// Durably deletes the handoff journal under caller-held `guard` ONLY IF the on-disk journal's
+/// `operation_id` strictly matches `expected_operation_id`.
+pub fn clear_handoff_journal_with_lock(
+    guard: DestinationJournalLock,
+    expected_operation_id: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let exists_now = try { std.sys.Fs.exists(guard.jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_clear_check"
+            reason: "failed to inspect handoff journal under lock: $err"
+        }
+    }
+    if !exists_now {
+        return false
+    }
+    let existing = match try read_handoff_journal_file_bounded(guard.jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
+        .Ok(rec) => rec
+        .Err(_) => return false
+    }
+    if existing.operation_id != expected_operation_id {
+        return false
+    }
+    remove_journal_file_locked(guard.jdir, guard.jpath)?
+    true
+}
+
+/// Convenience wrapper acquiring `DestinationJournalLock` for standalone callers/tests.
 pub fn clear_handoff_journal_owned(
     staging_base_dir: str,
     destination_identity: str,
@@ -551,28 +683,103 @@ pub fn clear_handoff_journal_owned(
     if (try std.sys.Fs.exists(jdir)) is .Ok(false) {
         return false
     }
-    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, destination_identity))?
-    defer std.sys.Fs.Lock.release(move lock)
+    let guard = DestinationJournalLock.acquire(staging_base_dir, destination_identity)?
+    defer DestinationJournalLock.release(move guard)
+    clear_handoff_journal_with_lock(guard, expected_operation_id)?
+}
 
-    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
-    let exists_now = try { std.sys.Fs.exists(jpath)? } catch {
+/// Durably persists a `PendingTombstoneCleanupRecord` under caller-held `guard` when post-commit
+/// `delete_cleaned_tombstone` fails, so startup reconciliation finishes removing the stale tombstone.
+pub fn write_pending_tombstone_cleanup_with_lock(
+    guard: DestinationJournalLock,
+    committed_ownership: btm.core.OwnershipMarker,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let rec = PendingTombstoneCleanupRecord {
+        format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+        destination_identity: guard.destination_identity.clone()
+        committed_ownership: committed_ownership.clone()
+    }
+    rec.validate()?
+    let bytes = std.bytes.of_str(std.json.encode(rec))
+    write_journal_bytes_atomic_locked(guard.tombstone_cleanup_path, bytes.view_of())?
+}
+
+/// Durably persists a `PendingTombstoneCleanupRecord` acquiring `DestinationJournalLock`
+/// (used when fresh-restore post-commit tombstone cleanup fails).
+pub fn write_pending_tombstone_cleanup_durable(
+    staging_base_dir: str,
+    destination_identity: str,
+    committed_ownership: btm.core.OwnershipMarker,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let guard = DestinationJournalLock.acquire(staging_base_dir, destination_identity)?
+    defer DestinationJournalLock.release(move guard)
+    write_pending_tombstone_cleanup_with_lock(guard, committed_ownership)?
+}
+
+/// Removes any stale `PendingTombstoneCleanupRecord` under caller-held `guard`.
+pub fn clear_pending_tombstone_cleanup_with_lock(
+    guard: DestinationJournalLock,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let exists_now = try { std.sys.Fs.exists(guard.tombstone_cleanup_path)? } catch {
         err => fail btm.core.AdapterError.TransientFailure {
-            operation: "handoff_journal_clear_check"
-            reason: "failed to inspect handoff journal under lock: $err"
+            operation: "tombstone_cleanup_clear_check"
+            reason: "failed to inspect pending tombstone cleanup file: $err"
         }
     }
-    if !exists_now {
-        return false
+    if exists_now {
+        remove_journal_file_locked(guard.jdir, guard.tombstone_cleanup_path)?
     }
-    let existing = match try read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
-        .Ok(rec) => rec
-        .Err(_) => return false
+}
+
+/// Returns true iff a pending tombstone cleanup record exists on disk for `destination_identity`.
+pub fn has_pending_tombstone_cleanup(
+    staging_base_dir: str,
+    destination_identity: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let p = pending_tombstone_cleanup_path(staging_base_dir, destination_identity)
+    try { std.sys.Fs.exists(p)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "tombstone_cleanup_exists"
+            reason: "failed to check pending tombstone cleanup file: $err"
+        }
     }
-    if existing.operation_id != expected_operation_id {
-        return false
+}
+
+priv fn read_pending_tombstone_cleanup_file(
+    path: str,
+) -> PendingTombstoneCleanupRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lst = try { std.sys.Fs.lstat(path)? } catch {
+        err => fail btm.core.AdapterError.NotFound {
+            resource: "pending tombstone cleanup '$path' unreadable: $err"
+        }
     }
-    remove_journal_file_locked(jdir, jpath)?
-    true
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "pending tombstone cleanup '$path' is a symbolic link or non-regular file"
+        }
+    }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(path, 65_536u64)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "tombstone_cleanup_read"
+            reason: "failed to read pending tombstone cleanup '$path': $err"
+        }
+    }
+    let raw = buf.into_vec()
+    let text = try { std.bytes.to_str(raw.view_of())? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "pending tombstone cleanup '$path' is not valid UTF-8"
+        }
+    }
+    let rec = try { std.json.decode<PendingTombstoneCleanupRecord>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "failed to decode pending tombstone cleanup JSON '$path': $err"
+        }
+    }
+    rec.validate()?
+    rec
 }
 
 /// Returns true iff a pending handoff journal file exists on disk for `destination_identity`.
@@ -635,8 +842,8 @@ pub fn read_handoff_journal_file(
 }
 
 /// Atomically rolls back `dest_prefix` to the prior namespace captured in `journal` while
-/// guarding every unlink, key write, and marker restoration with `expected_guard_bytes`
-/// (which carries `pending_commit: true` and `pending_operation_id == .Some(journal.operation_id)`).
+/// verifying `expected_guard_bytes` carries `pending_commit: true` AND exact
+/// `pending_operation_id == .Some(journal.operation_id)`.
 pub fn rollback_namespace_from_journal_checked(
     mut client: redis.Client,
     dest_prefix: [u8],
@@ -646,6 +853,20 @@ pub fn rollback_namespace_from_journal_checked(
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { btm.core.AdapterError }
 {
+    let guard_text = try { std.bytes.to_str(expected_guard_bytes)? } catch {
+        _ => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "rollback guard bytes are not valid UTF-8"
+        }
+    }
+    let guard_rec = try { std.json.decode<LiveOwnershipRecord>(guard_text)? } catch {
+        _ => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "rollback guard bytes are not a valid LiveOwnershipRecord"
+        }
+    }
+    if !guard_rec.pending_commit || guard_rec.pending_operation_id != .Some(journal.operation_id.clone()) {
+        return .OwnershipMismatch
+    }
+
     let backup_snap = journal.decode_and_validate_backup()?
     match unlink_owned_namespace_keys_checked(mut client, dest_prefix, expected_guard_bytes, false)? {
         .Ok { .. } => ()
@@ -684,23 +905,28 @@ pub fn rollback_namespace_from_journal_checked(
     )?
 }
 
-/// Action taken by `reconcile_handoff_on_startup` for each discovered on-disk handoff journal.
+/// Action taken by `reconcile_handoff_on_startup` for each discovered on-disk recovery record.
 @derive(Eq, Show)
 pub enum HandoffReconcileAction {
     /// Crashed mid-install: rolled back partial keys, restored prior keys + wall-clock-adjusted
     /// TTLs + prior ownership marker, and cleared the durable journal.
     RolledBackToPrior { destination_identity: str, restored_generation: u64 }
-    /// Handoff had already committed in Redis before crash: cleared the obsolete durable journal.
+    /// Handoff had already committed in Redis before crash or post-commit cleanup failure:
+    /// cleared any stale tombstone and removed the durable journal.
     CompletedCommittedCleanup { destination_identity: str, committed_generation: u64 }
+    /// Finished removing a stale cleaned tombstone recorded after a post-commit cleanup failure.
+    CompletedTombstoneCleanup { destination_identity: str, committed_generation: u64 }
     /// Crashed before modifying Redis: prior namespace remained intact; cleared the journal.
     ClearedUnstartedBackup { destination_identity: str }
-    /// Ownership was lost or taken over externally: preserved Redis and journal for operator inspect.
+    /// Ownership was lost, missing `pending_operation_id`, or taken over externally: preserved
+    /// Redis and journal untouched for operator inspection.
     RefusedOwnershipConflict { destination_identity: str, reason: str }
 }
 
-/// Recovers any interrupted Redis higher-generation handoffs found under
-/// `<staging_base_dir>/redis_handoff_journal/` using a fresh Redis connection and per-target
-/// exclusive POSIX flock, enforcing `max_journal_bytes` and `operation_id` matching.
+/// Recovers any interrupted Redis higher-generation handoffs and pending post-commit tombstone
+/// cleanups found under `<staging_base_dir>/redis_handoff_journal/` using a fresh Redis connection
+/// and holding the exclusive per-destination POSIX flock throughout the ENTIRE reconciliation of
+/// each destination.
 pub fn reconcile_handoff_on_startup_bounded(
     staging_base_dir: str,
     connection: ConnectionConfig,
@@ -737,21 +963,30 @@ pub fn reconcile_handoff_on_startup_bounded(
         }
     }
     let journal_names: Vec<str> = []
+    let tombstone_names: Vec<str> = []
     for entry in entries {
-        if entry.name.starts_with("handoff_") && entry.name.ends_with(".json") {
+        if entry.name.starts_with("handoff_") && entry.name.ends_with(".json") && entry.name.len() > 13 {
             journal_names.push(entry.name.clone())
+        } else if entry.name.starts_with("tombstone_cleanup_")
+            && entry.name.ends_with(".json")
+            && entry.name.len() > 23
+        {
+            tombstone_names.push(entry.name.clone())
         }
     }
-    if journal_names.is_empty() {
+    if journal_names.is_empty() && tombstone_names.is_empty() {
         return []
     }
     journal_names.sort()
+    tombstone_names.sort()
 
     let client = connect_redis(connection)?
     defer client.close()
     redis_ping(mut client)?
 
-    let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len())
+    let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len() + tombstone_names.len())
+
+    // 1. Reconcile durable handoff journals under the per-destination exclusive POSIX flock.
     for fname in journal_names {
         let stem = fname[0..fname.len() - 5]
         let lock_path = std.path.join(jdir, "${stem}.lock")
@@ -764,6 +999,12 @@ pub fn reconcile_handoff_on_startup_bounded(
         }
         let journal = read_handoff_journal_file_bounded(jpath, max_journal_bytes)?
         let dest_id = journal.destination_identity
+        if handoff_journal_path(staging_base_dir, dest_id) != jpath {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_handoff_journal"
+                reason: "handoff journal filename '$fname' does not match destination_identity '$dest_id'"
+            }
+        }
         let dest_prefix = namespace_key_prefix(dest_id)
 
         if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
@@ -783,14 +1024,18 @@ pub fn reconcile_handoff_on_startup_bounded(
             continue
         }
         let live_marker = live_snap.record.to_ownership_marker()
+        // STRICT Finding 2 invariant: require an EXACT, PRESENT `pending_operation_id` matching
+        // `journal.operation_id`; NEVER accept `.None` to authorize destructive rollback!
         let pending_op_matches = match live_snap.record.pending_operation_id {
             .Some(op_id) => op_id == journal.operation_id
-            .None => true
+            .None => false
         }
 
         match journal.phase {
             .CommittedReadyToClearJournal => {
                 if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    delete_cleaned_tombstone(mut client, dest_id)?
+                    remove_journal_file_locked(jdir, pending_tombstone_cleanup_path(staging_base_dir, dest_id))?
                     remove_journal_file_locked(jdir, jpath)?
                     actions.push(.CompletedCommittedCleanup {
                         destination_identity: dest_id.clone()
@@ -840,12 +1085,14 @@ pub fn reconcile_handoff_on_startup_bounded(
                 } else {
                     actions.push(.RefusedOwnershipConflict {
                         destination_identity: dest_id.clone()
-                        reason: "live ownership marker or operation_id diverged from BackupPersisted handoff journal"
+                        reason: "live ownership marker is missing exact pending_operation_id '${journal.operation_id}' or diverged from BackupPersisted journal"
                     })
                 }
             }
             .InstallingReplacement => {
                 if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                    delete_cleaned_tombstone(mut client, dest_id)?
+                    remove_journal_file_locked(jdir, pending_tombstone_cleanup_path(staging_base_dir, dest_id))?
                     remove_journal_file_locked(jdir, jpath)?
                     actions.push(.CompletedCommittedCleanup {
                         destination_identity: dest_id.clone()
@@ -887,10 +1134,62 @@ pub fn reconcile_handoff_on_startup_bounded(
                 } else {
                     actions.push(.RefusedOwnershipConflict {
                         destination_identity: dest_id.clone()
-                        reason: "live ownership marker or operation_id does not match InstallingReplacement handoff journal"
+                        reason: "live ownership marker is missing exact pending_operation_id '${journal.operation_id}' or does not match InstallingReplacement handoff journal"
                     })
                 }
             }
+        }
+    }
+
+    // 2. Reconcile any standalone post-commit pending tombstone cleanups under the same per-destination flock.
+    for tname in tombstone_names {
+        let tag = tname[18..tname.len() - 5]
+        let lock_path = std.path.join(jdir, "handoff_${tag}.lock")
+        let lock = acquire_journal_file_lock(lock_path)?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let tpath = std.path.join(jdir, tname)
+        if (try std.sys.Fs.exists(tpath)) is .Ok(false) {
+            continue
+        }
+        let trec = read_pending_tombstone_cleanup_file(tpath)?
+        let dest_id = trec.destination_identity
+        if pending_tombstone_cleanup_path(staging_base_dir, dest_id) != tpath {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_tombstone_cleanup"
+                reason: "pending tombstone cleanup filename '$tname' does not match destination_identity '$dest_id'"
+            }
+        }
+        let dest_prefix = namespace_key_prefix(dest_id)
+        if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "destination has ownership_lost marker during pending tombstone cleanup"
+            })
+            continue
+        }
+        let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
+        let .Some(.Ok(live_snap)) = live_opt else {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "live ownership marker missing or corrupt during pending tombstone cleanup"
+            })
+            continue
+        }
+        if !live_snap.record.pending_commit
+            && live_snap.record.to_ownership_marker().matches(trec.committed_ownership)
+        {
+            delete_cleaned_tombstone(mut client, dest_id)?
+            remove_journal_file_locked(jdir, tpath)?
+            actions.push(.CompletedTombstoneCleanup {
+                destination_identity: dest_id.clone()
+                committed_generation: trec.committed_ownership.generation
+            })
+        } else {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "live ownership marker does not match pending tombstone cleanup committed_ownership"
+            })
         }
     }
     actions

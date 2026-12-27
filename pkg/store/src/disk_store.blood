@@ -1,0 +1,4242 @@
+namespace btm.store
+
+/// Validated handle to a disk-backed atomic `CheckpointStore`.
+///
+/// Holds ONLY configuration and staging-source path bindings (zero in-memory cache of
+/// checkpoint records or staged entries), so every operation reads and persists directly
+/// through `std.sys.Fs` and observes cross-handle / post-restart state immediately.
+@derive(Eq, Show)
+pub struct DiskStore {
+    pub root_dir: str
+    pub target_identity: str
+    pub staging_sources: Map<str, str>
+    pub default_staging_sources_dir: Option<str>
+}
+
+priv enum DurableAckState {
+    Valid
+    Missing
+    Corrupt { reason: str }
+}
+
+priv enum MarkerCheckState {
+    Absent
+    Valid { marker: UncertainPublishMarker }
+    Corrupt { reason: str }
+}
+
+priv enum ClaimCheckState {
+    Absent
+    Valid { claim: PublishClaimRecord }
+    Corrupt { reason: str }
+}
+
+priv enum CheckpointCollision {
+    None
+    CleanExactPublished
+    PreservedOrAmbiguous { reason: str }
+}
+
+priv fn io_transient(op: str, err: std.sys.IoError) -> btm.core.AdapterError {
+    btm.core.AdapterError.TransientFailure {
+        operation: op.clone()
+        reason: "filesystem error on '${err.path}': ${err.kind}"
+    }
+}
+
+priv fn validate_store_config(config: DiskStoreConfig) fails { btm.core.AdapterError } {
+    if config.root_dir.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "store.root_dir"
+            reason: "root_dir must be non-empty"
+        }
+    }
+    if (try collect_ancestry_chain(config.root_dir)).is_err() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "store.root_dir"
+            reason: "root_dir must have a valid parent chain within MAX_ANCESTRY_DEPTH ($MAX_ANCESTRY_DEPTH)"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(config.target_identity) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "store.target_identity"
+            reason: "target_identity must be a valid target identity"
+        }
+    }
+    if config.generation == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "store.generation"
+            reason: "generation must be >= 1"
+        }
+    }
+}
+
+priv fn verify_layout_or_fail(root: str, op: str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        verify_store_layout_confined(root)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+}
+
+priv fn acquire_store_lock(root: str, op: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    verify_layout_or_fail(root, op)?
+    try {
+        std.sys.Fs.lock_path(lock_target_path(root), .Exclusive)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+}
+
+priv fn ensure_internal_store_dirs(root: str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        verify_real_dir(root)?
+        ensure_dir_durable(root, "meta")?
+        ensure_dir_durable(root, "staging")?
+        ensure_dir_durable(root, "aborted")?
+        ensure_dir_durable(root, "checkpoints")?
+        ensure_dir_durable(checkpoints_dir(root), "blobs")?
+        ensure_dir_durable(root, "durable")?
+        ensure_dir_durable(root, "uncertain")?
+        ensure_dir_durable(root, "pending_deletes")?
+        ensure_dir_durable(root, "claims")?
+        ensure_dir_durable(root, "quarantine")?
+        sync_dir(root)?
+    } catch {
+        err => fail io_transient("init_store_dirs", err)
+    }
+}
+
+priv fn load_store_meta(root: str) -> Meta needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let raw = try {
+        read_confined_regular_text(meta_dir(root), "store_meta.json")?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                fail btm.core.AdapterError.NotFound { resource: meta_file_path(root) }
+            }
+            fail io_transient("load_store_meta", std.sys.IoError { kind, path: err_path })
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "store_meta"
+            reason: "store metadata is not valid UTF-8"
+        }
+    }
+    let meta = try {
+        std.json.decode<Meta>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "store_meta"
+            reason: "failed to decode store_meta.json: $err"
+        }
+    }
+    if meta.meta_version != STORE_META_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "store_meta"
+            reason: "unsupported store_meta version ${meta.meta_version}"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(meta.target_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "store_meta"
+            reason: "store_meta.target_identity is invalid"
+        }
+    }
+    if meta.current_generation == 0 || meta.next_staging_seq == 0 || meta.next_quarantine_seq == 0 {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "store_meta"
+            reason: "store_meta counters and generation must be >= 1"
+        }
+    }
+    meta
+}
+
+priv fn load_verified_store_meta(store: DiskStore) -> Meta needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !bdev.contract.is_valid_target_identity(store.target_identity) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "store.target_identity"
+            reason: "store handle target_identity is invalid"
+        }
+    }
+    let meta = load_store_meta(store.root_dir)?
+    if meta.target_identity != store.target_identity {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "store root target_identity '${meta.target_identity}' does not match handle target_identity '${store.target_identity}'"
+        }
+    }
+    meta
+}
+
+/// Read-only confinement and target-identity verification run BEFORE acquiring `.store.lock`
+/// so a handle whose root directory was replaced by another target's store fails closed with
+/// zero writes to the replacement store.
+priv fn verify_store_identity_before_lock(
+    store: DiskStore,
+    op: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    verify_layout_or_fail(store.root_dir, op)?
+    let _ = load_verified_store_meta(store)?
+}
+
+priv fn save_store_meta(root: str, meta: Meta, op: str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let encoded = std.json.encode(meta)
+    try {
+        verify_real_dir(meta_dir(root))?
+        atomic_write_durable_text(meta_file_path(root), encoded)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+}
+
+/// Verifies in read-only fashion that an existing `root` directory is either strictly empty
+/// OR contains ONLY the residue of an aborted/interrupted `init_fresh` attempt (zero
+/// `meta/store_meta.json`, only `.store.lock` and/or empty real internal store subdirs plus
+/// optional `.blood-tmp-*` files in `meta/`, zero user files, checkpoints, blobs, staging
+/// entries, acks, or markers). Returns `Err(PreconditionFailed)` with zero filesystem writes
+/// if `root` is already initialized or contains any non-empty/foreign content.
+priv fn verify_uninitialized_store_root(root: str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        verify_real_dir(root)?
+    } catch {
+        err => fail io_transient("init_fresh", err)
+    }
+    let meta_exists = try {
+        std.sys.Fs.exists(meta_file_path(root))?
+    } catch {
+        err => fail io_transient("init_fresh", err)
+    }
+    if meta_exists {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "init_fresh refused: store root '$root' was already initialized; use open_existing"
+        }
+    }
+    let root_entries = try {
+        std.sys.Fs.list(root)?
+    } catch {
+        err => fail io_transient("init_fresh", err)
+    }
+    for e in root_entries {
+        let child = join_path(root, e.name)
+        if e.name == ".store.lock" {
+            let st = try {
+                std.sys.Fs.stat(child)?
+            } catch {
+                err => fail io_transient("init_fresh", err)
+            }
+            if !(st.kind is .File) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "init_fresh refused: '.store.lock' in '$root' is not a regular file"
+                }
+            }
+            continue
+        }
+        let is_known_dir = e.name == "meta"
+            || e.name == "staging"
+            || e.name == "aborted"
+            || e.name == "checkpoints"
+            || e.name == "durable"
+            || e.name == "uncertain"
+            || e.name == "pending_deletes"
+            || e.name == "claims"
+            || e.name == "quarantine"
+        if !is_known_dir {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "init_fresh refused: store root '$root' contains non-store entry '${e.name}'"
+            }
+        }
+        try {
+            verify_real_dir(child)?
+        } catch {
+            err => fail io_transient("init_fresh", err)
+        }
+        let sub_entries = try {
+            std.sys.Fs.list(child)?
+        } catch {
+            err => fail io_transient("init_fresh", err)
+        }
+        if e.name == "meta" {
+            for me in sub_entries {
+                if !is_store_meta_blood_tmp_name(me.name) {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "init_fresh refused: store root '$root' already contains 'meta/${me.name}'"
+                    }
+                }
+                let mpath = join_path(child, me.name)
+                let mst = try {
+                    std.sys.Fs.stat(mpath)?
+                } catch {
+                    err => fail io_transient("init_fresh", err)
+                }
+                if !(mst.kind is .File) {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "init_fresh refused: non-file temp entry 'meta/${me.name}' in '$root'"
+                    }
+                }
+            }
+        } else if e.name == "checkpoints" {
+            for ce in sub_entries {
+                if ce.name != "blobs" {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "init_fresh refused: store root '$root' already contains 'checkpoints/${ce.name}'"
+                    }
+                }
+                let blobs_path = join_path(child, "blobs")
+                try {
+                    verify_real_dir(blobs_path)?
+                } catch {
+                    err => fail io_transient("init_fresh", err)
+                }
+                let blob_entries = try {
+                    std.sys.Fs.list(blobs_path)?
+                } catch {
+                    err => fail io_transient("init_fresh", err)
+                }
+                if !blob_entries.is_empty() {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "init_fresh refused: store root '$root' already contains published blobs"
+                    }
+                }
+            }
+        } else if !sub_entries.is_empty() {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "init_fresh refused: store root '$root' subdirectory '${e.name}' is non-empty"
+            }
+        }
+    }
+}
+
+/// Initializes a brand-new disk-backed `DiskStore` under a non-existent, empty, or
+/// provably uninitialized interrupted-init `config.root_dir`.
+///
+/// Creates missing root path components durably, acquires the exclusive store lock BEFORE
+/// creating internal subdirectories, re-verifies under the lock that the store is still
+/// uninitialized, durably syncs the full parent ancestry chain of `root_dir` (even on retry
+/// when `root_dir` or an intermediate parent already existed after an earlier `SyncDir`
+/// failure), initializes all store subdirectories, and writes `meta/store_meta.json`.
+/// Refuses with `PreconditionFailed` and zero writes if `root_dir` is already initialized
+/// or contains any foreign/checkpoint/blob/staging entries.
+pub fn DiskStore.init_fresh(config: DiskStoreConfig) -> DiskStore needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    validate_store_config(config)?
+    let root_exists = try {
+        std.sys.Fs.exists(config.root_dir)?
+    } catch {
+        err => fail io_transient("init_fresh", err)
+    }
+    if root_exists {
+        verify_uninitialized_store_root(config.root_dir)?
+    } else {
+        try {
+            create_dir_all_durable(config.root_dir)?
+        } catch {
+            err => fail io_transient("init_fresh", err)
+        }
+    }
+
+    // Acquire exclusive store lock BEFORE creating any internal directories or metadata
+    // so concurrent `init_fresh` callers serialize and never overwrite an earlier winner.
+    let lock = acquire_store_lock(config.root_dir, "init_fresh")?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    // Re-verify under lock that `meta/store_meta.json` and all store data are still absent.
+    verify_uninitialized_store_root(config.root_dir)?
+
+    // Always durably sync the ancestry chain of `root_dir` (P1.2), including when `root_dir`
+    // or a nested intermediate parent already existed empty after an interrupted earlier init!
+    try {
+        sync_ancestry_chain_durable(config.root_dir)?
+    } catch {
+        err => fail io_transient("init_fresh_sync_ancestry", err)
+    }
+
+    ensure_internal_store_dirs(config.root_dir)?
+    clean_owned_tmp_files_in_dir(meta_dir(config.root_dir), .StoreMeta)
+
+    try {
+        sync_dir(config.root_dir)?
+    } catch {
+        err => fail io_transient("init_fresh_sync_root", err)
+    }
+
+    let initial = Meta {
+        meta_version: STORE_META_VERSION
+        target_identity: config.target_identity.clone()
+        current_generation: config.generation
+        next_staging_seq: 1
+        next_quarantine_seq: 1
+    }
+    save_store_meta(config.root_dir, initial, "init_fresh")?
+
+    DiskStore {
+        root_dir: config.root_dir.clone()
+        target_identity: config.target_identity.clone()
+        staging_sources: config.staging_sources.clone()
+        default_staging_sources_dir: config.default_staging_sources_dir.clone()
+    }
+}
+
+/// Opens an existing disk-backed `DiskStore` under `config.root_dir`.
+///
+/// Strictly verifies store confinement, persisted `meta/store_meta.json`, `target_identity`,
+/// and monotonic `generation` BEFORE creating any directory, acquiring a lock sentinel, or
+/// issuing any write. Any mismatch, missing metadata, or stale generation fails with zero
+/// filesystem mutations.
+pub fn DiskStore.open_existing(config: DiskStoreConfig) -> DiskStore needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    validate_store_config(config)?
+    let root_exists = try {
+        std.sys.Fs.exists(config.root_dir)?
+    } catch {
+        err => fail io_transient("open_existing", err)
+    }
+    if !root_exists {
+        fail btm.core.AdapterError.NotFound { resource: config.root_dir.clone() }
+    }
+    // Read-only confinement and metadata verification BEFORE any lock or directory creation!
+    verify_layout_or_fail(config.root_dir, "open_existing")?
+    let pre_meta = load_store_meta(config.root_dir)?
+    if pre_meta.target_identity != config.target_identity {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "store target_identity '${pre_meta.target_identity}' does not match requested '${config.target_identity}'"
+        }
+    }
+    if config.generation < pre_meta.current_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: pre_meta.target_identity.clone()
+            expected: pre_meta.current_generation
+            actual: config.generation
+        }
+    }
+
+    // Verified target identity and generation: now acquire lock and re-verify under lock.
+    let lock = acquire_store_lock(config.root_dir, "open_existing")?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let existing = load_store_meta(config.root_dir)?
+    if existing.target_identity != config.target_identity {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "store target_identity '${existing.target_identity}' does not match requested '${config.target_identity}'"
+        }
+    }
+    if config.generation < existing.current_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: existing.target_identity.clone()
+            expected: existing.current_generation
+            actual: config.generation
+        }
+    }
+    ensure_internal_store_dirs(config.root_dir)?
+    if config.generation > existing.current_generation {
+        let bumped = Meta {
+            current_generation: config.generation
+            ..existing
+        }
+        save_store_meta(config.root_dir, bumped, "open_existing")?
+    }
+
+    DiskStore {
+        root_dir: config.root_dir.clone()
+        target_identity: config.target_identity.clone()
+        staging_sources: config.staging_sources.clone()
+        default_staging_sources_dir: config.default_staging_sources_dir.clone()
+    }
+}
+
+/// Safe dispatcher: initializes a fresh store ONLY when `root_dir` does not exist or is
+/// strictly empty; otherwise requires a valid existing store via `open_existing` (refusing
+/// non-empty directories with missing metadata, wrong target identity, or stale generation
+/// with zero filesystem writes).
+pub fn DiskStore.open(config: DiskStoreConfig) -> DiskStore needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    validate_store_config(config)?
+    let root_exists = try {
+        std.sys.Fs.exists(config.root_dir)?
+    } catch {
+        err => fail io_transient("open", err)
+    }
+    if !root_exists {
+        return DiskStore.init_fresh(config)?
+    }
+    try {
+        verify_real_dir(config.root_dir)?
+    } catch {
+        err => fail io_transient("open", err)
+    }
+    let entries = try {
+        std.sys.Fs.list(config.root_dir)?
+    } catch {
+        err => fail io_transient("open", err)
+    }
+    if entries.is_empty() {
+        DiskStore.init_fresh(config)?
+    } else {
+        DiskStore.open_existing(config)?
+    }
+}
+
+/// Durably advances the store's monotonic fencing generation to `new_generation` (`> current`).
+/// Re-verifies persisted `store_meta.target_identity` against `store.target_identity` before
+/// acquiring the lock and again under lock so a replaced store root is never mutated.
+pub fn DiskStore.advance_generation(
+    store: DiskStore,
+    new_generation: u64,
+) -> u64 needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    verify_store_identity_before_lock(store, "advance_generation")?
+    let lock = acquire_store_lock(store.root_dir, "advance_generation")?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let meta = load_verified_store_meta(store)?
+    if new_generation <= meta.current_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: meta.target_identity.clone()
+            expected: meta.current_generation + 1
+            actual: new_generation
+        }
+    }
+    let updated = Meta {
+        current_generation: new_generation
+        ..meta
+    }
+    save_store_meta(store.root_dir, updated, "advance_generation")?
+    new_generation
+}
+
+/// Returns the current persisted store generation directly from disk after verifying target identity.
+pub fn DiskStore.current_generation(store: DiskStore) -> u64 needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    verify_store_identity_before_lock(store, "current_generation")?
+    let lock = acquire_store_lock(store.root_dir, "current_generation")?
+    defer std.sys.Fs.Lock.release(move lock)
+    load_verified_store_meta(store)?.current_generation
+}
+
+priv fn resolve_transfer_source_base(
+    store: DiskStore,
+    tr: btm.core.StagedArtifactTransfer,
+) -> str fails { btm.core.AdapterError } {
+    if !btm.core.is_safe_relative_artifact_path(tr.relative_path) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "transfer.relative_path"
+            reason: "relative_path '${tr.relative_path}' is not a safe relative path"
+        }
+    }
+    if store.staging_sources.lookup(tr.source_staging_root_id) is .Some(mapped_dir) {
+        return mapped_dir
+    }
+    if store.default_staging_sources_dir is .Some(base_dir) {
+        let root_seg = encode_staging_root_dir_name(tr.source_staging_root_id)
+        return join_path(base_dir, root_seg)
+    }
+    fail btm.core.AdapterError.NotFound {
+        resource: "${tr.source_staging_root_id}::${tr.relative_path}"
+    }
+}
+
+priv fn verify_confined_blobs(
+    parent_root: str,
+    rel_blob_dir: str,
+    manifest: btm.core.CheckpointManifest,
+) -> Vec<str> needs { std.sys.Fs } {
+    let errors: Vec<str> = []
+    for art in manifest.all_artifacts() {
+        if art.locator is .StagedBlob { content_digest, size_bytes, .. } {
+            let rel = "$rel_blob_dir/${art.artifact_id}.blob"
+            let maybe_bytes: Result<Vec<u8>, std.sys.IoError> = try {
+                Result.Ok(read_confined_regular_bytes(parent_root, rel)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            let .Ok(data) = maybe_bytes else {
+                errors.push("missing, symlinked, or unreadable blob file for artifact '${art.artifact_id}'")
+                continue
+            }
+            if data.len() != size_bytes {
+                errors.push("byte length mismatch for artifact '${art.artifact_id}': expected $size_bytes, got ${data.len()}")
+                continue
+            }
+            let actual = btm.core.sha256_hex_digest(data)
+            if actual != content_digest || actual != art.digest {
+                errors.push("SHA-256 digest mismatch for artifact '${art.artifact_id}'")
+            }
+        }
+    }
+    errors
+}
+
+priv fn load_staged_entry(
+    root: str,
+    staging_id: str,
+) -> PersistedStagedEntry needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !is_safe_path_segment(staging_id) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "staging_id"
+            reason: "staging_id '$staging_id' is not a safe path segment"
+        }
+    }
+    let dir_path = staging_entry_dir(root, staging_id)
+    let dir_exists = try {
+        std.sys.Fs.exists(dir_path)?
+    } catch {
+        err => fail io_transient("load_staged_entry", err)
+    }
+    if !dir_exists {
+        fail btm.core.AdapterError.NotFound { resource: staging_id.clone() }
+    }
+    let raw = try {
+        read_confined_regular_text(staging_dir(root), "$staging_id/entry.json")?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: staging_id.clone()
+                    reason: "staging directory '$staging_id' is missing entry.json"
+                }
+            }
+            if kind is .Invalid | .NotDir | .IsDir {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: staging_id.clone()
+                    reason: "staging path confinement violation on '$err_path'"
+                }
+            }
+            fail io_transient("load_staged_entry", std.sys.IoError { kind, path: err_path })
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: staging_id.clone()
+            reason: "staging entry.json is not valid UTF-8"
+        }
+    }
+    let entry = try {
+        std.json.decode<PersistedStagedEntry>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: staging_id.clone()
+            reason: "failed to decode staging entry.json: $err"
+        }
+    }
+    if entry.handle.staging_id != staging_id {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: staging_id.clone()
+            reason: "staging entry handle.staging_id '${entry.handle.staging_id}' diverges from directory '$staging_id'"
+        }
+    }
+    entry
+}
+
+priv fn save_staged_entry(
+    root: str,
+    staging_id: str,
+    entry: PersistedStagedEntry,
+    op: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let encoded = std.json.encode(entry)
+    try {
+        verify_real_dir(staging_dir(root))?
+        verify_real_dir(staging_entry_dir(root, staging_id))?
+        atomic_write_durable_text(staging_entry_file(root, staging_id), encoded)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+}
+
+priv fn verify_handle_and_writer(
+    stored: PersistedStagedEntry,
+    presented: btm.core.StagingHandle,
+    fencing: btm.core.FencingToken,
+) fails { btm.core.AdapterError } {
+    presented.validate()?
+    if stored.handle != presented {
+        fail btm.core.AdapterError.OwnershipMismatch {
+            resource_identity: stored.handle.staging_destination_identity.clone()
+            reason: "presented StagingHandle does not match stored handle binding"
+        }
+    }
+    if stored.handle.holder_id != fencing.holder_id {
+        fail btm.core.AdapterError.OwnershipMismatch {
+            resource_identity: stored.handle.staging_destination_identity.clone()
+            reason: "fencing holder '${fencing.holder_id}' is not authorized staging holder '${stored.handle.holder_id}'"
+        }
+    }
+    if stored.handle.staging_generation != fencing.generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: fencing.target_identity.clone()
+            expected: fencing.generation
+            actual: stored.handle.staging_generation
+        }
+    }
+}
+
+priv fn inspect_uncertain_marker(
+    root: str,
+    cp_id_str: str,
+) -> MarkerCheckState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let rel = "$cp_id_str.marker"
+    let full = uncertain_marker_file(root, cp_id_str)
+    let exists = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        err => fail io_transient("inspect_uncertain_marker", err)
+    }
+    if !exists {
+        return .Absent
+    }
+    let raw = try {
+        read_confined_regular_text(uncertain_dir(root), rel)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return .Absent
+            }
+            return .Corrupt { reason: "unreadable or confined-violation uncertainty marker '$err_path': $kind" }
+        }
+        std.Malformed { .. } => {
+            return .Corrupt { reason: "uncertainty marker '$cp_id_str' is not valid UTF-8" }
+        }
+    }
+    let marker = try {
+        std.json.decode<UncertainPublishMarker>(raw)?
+    } catch {
+        err => return .Corrupt { reason: "malformed uncertainty marker '$cp_id_str': $err" }
+    }
+    if marker.checkpoint_id.value != cp_id_str {
+        return .Corrupt {
+            reason: "uncertainty marker filename '$cp_id_str' does not match checkpoint_id '${marker.checkpoint_id.value}'"
+        }
+    }
+    if !bdev.contract.is_valid_digest(marker.manifest_digest) {
+        return .Corrupt { reason: "uncertainty marker '$cp_id_str' has invalid manifest_digest" }
+    }
+    if marker.generation == 0 {
+        return .Corrupt { reason: "uncertainty marker '$cp_id_str' has generation 0" }
+    }
+    if marker.parent_checkpoint_id is .Some(pid) {
+        if !bdev.contract.is_valid_prefixed_id(pid.value, "cp_") || pid.value == cp_id_str {
+            return .Corrupt { reason: "uncertainty marker '$cp_id_str' has invalid or self parent_checkpoint_id" }
+        }
+    }
+    if !is_valid_declared_blobs(marker.declared_blobs) {
+        return .Corrupt { reason: "uncertainty marker '$cp_id_str' has invalid or unsorted declared_blobs" }
+    }
+    .Valid { marker }
+}
+
+priv fn inspect_publish_claim(
+    root: str,
+    cp_id_str: str,
+) -> ClaimCheckState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let rel = "$cp_id_str.claim"
+    let full = claim_file(root, cp_id_str)
+    let exists = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        err => fail io_transient("inspect_publish_claim", err)
+    }
+    if !exists {
+        return .Absent
+    }
+    let raw = try {
+        read_confined_regular_text(claims_dir(root), rel)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return .Absent
+            }
+            return .Corrupt { reason: "unreadable or confined-violation publish claim '$err_path': $kind" }
+        }
+        std.Malformed { .. } => {
+            return .Corrupt { reason: "publish claim '$cp_id_str' is not valid UTF-8" }
+        }
+    }
+    let claim = try {
+        std.json.decode<PublishClaimRecord>(raw)?
+    } catch {
+        err => return .Corrupt { reason: "malformed or legacy publish claim '$cp_id_str' missing declared_blobs: $err" }
+    }
+    if claim.checkpoint_id.value != cp_id_str {
+        return .Corrupt {
+            reason: "publish claim filename '$cp_id_str' does not match checkpoint_id '${claim.checkpoint_id.value}'"
+        }
+    }
+    if !bdev.contract.is_valid_digest(claim.manifest_digest) {
+        return .Corrupt { reason: "publish claim '$cp_id_str' has invalid manifest_digest" }
+    }
+    if claim.generation == 0 {
+        return .Corrupt { reason: "publish claim '$cp_id_str' has generation 0" }
+    }
+    if !is_valid_declared_blobs(claim.declared_blobs) {
+        return .Corrupt { reason: "publish claim '$cp_id_str' has invalid or unsorted declared_blobs" }
+    }
+    .Valid { claim }
+}
+
+priv fn check_durable_ack(
+    root: str,
+    cp_id: bdev.contract.CheckpointId,
+    manifest_digest: str,
+    generation: u64,
+) -> DurableAckState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let key = cp_id.value
+    let full = durable_ack_file(root, key)
+    let exists = try {
+        std.sys.Fs.exists(full)?
+    } catch {
+        err => fail io_transient("check_durable_ack", err)
+    }
+    if !exists {
+        return .Missing
+    }
+    let raw = try {
+        read_confined_regular_text(durable_dir(root), "$key.ack")?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return .Missing
+            }
+            return .Corrupt { reason: "unreadable durable ack '$err_path': $kind" }
+        }
+        std.Malformed { .. } => {
+            return .Corrupt { reason: "durable ack '$key' is not valid UTF-8" }
+        }
+    }
+    let ack = try {
+        std.json.decode<DurableAckRecord>(raw)?
+    } catch {
+        err => return .Corrupt { reason: "malformed durable ack '$key': $err" }
+    }
+    if ack.checkpoint_id != cp_id
+        || ack.manifest_digest != manifest_digest
+        || ack.generation != generation
+    {
+        return .Corrupt {
+            reason: "durable ack '$key' does not match checkpoint_id, manifest_digest, or generation"
+        }
+    }
+    .Valid
+}
+
+/// Reads and verifies `checkpoints/<cp_id>.json` against filename identity, canonical
+/// manifest SHA-256 digest, store `target_identity` binding, valid generation bounds
+/// (`1 <= rec.generation <= meta.current_generation`), lease checkpoint bindings, positive
+/// durability ack, and uncertainty marker.
+priv fn load_verified_record(
+    root: str,
+    cp_id: bdev.contract.CheckpointId,
+    meta: Meta,
+) -> Option<btm.core.HistoryRecord> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let key = cp_id.value
+    let path = checkpoint_record_file(root, key)
+    let exists = try {
+        std.sys.Fs.exists(path)?
+    } catch {
+        err => fail io_transient("load_verified_record", err)
+    }
+    if !exists {
+        return .None
+    }
+    let raw = try {
+        read_confined_regular_text(checkpoints_dir(root), "$key.json")?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return .None
+            }
+            if kind is .Invalid | .NotDir | .IsDir {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: key.clone()
+                    reason: "checkpoint path confinement violation on '$err_path'"
+                }
+            }
+            fail io_transient("load_verified_record", std.sys.IoError { kind, path: err_path })
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "checkpoint record JSON is not valid UTF-8"
+        }
+    }
+    let rec = try {
+        std.json.decode<btm.core.HistoryRecord>(raw)?
+    } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "failed to decode checkpoint record '$key': $err"
+        }
+    }
+    if rec.manifest.checkpoint_id != cp_id {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "record filename '$key' does not match manifest.checkpoint_id '${rec.manifest.checkpoint_id.value}'"
+        }
+    }
+    rec.manifest.validate()?
+    if rec.manifest.compute_canonical_digest() != rec.manifest.manifest_digest {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "manifest_digest mismatch on persisted record '$key'"
+        }
+    }
+    if rec.manifest.target.canonical_id != meta.target_identity {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "persisted checkpoint '$key' target_identity '${rec.manifest.target.canonical_id}' does not match store target_identity '${meta.target_identity}'"
+        }
+    }
+    if rec.generation == 0 || rec.generation > meta.current_generation {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: "persisted checkpoint '$key' generation ${rec.generation} is outside valid store bounds 1..=${meta.current_generation}"
+        }
+    }
+    let seen_lease_ids: Set<str> = Set.new()
+    let seen_holders: Set<str> = Set.new()
+    for l in rec.active_leases {
+        l.validate()?
+        if l.checkpoint_id != cp_id {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: key.clone()
+                reason: "persisted lease '${l.lease_id}' names checkpoint '${l.checkpoint_id.value}', not '$key'"
+            }
+        }
+        if !seen_lease_ids.insert(l.lease_id.clone()) || !seen_holders.insert(l.holder_id.clone()) {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: key.clone()
+                reason: "duplicate persisted lease_id or holder_id on checkpoint '$key'"
+            }
+        }
+    }
+    if rec.parent_checkpoint_id is .Some(pid) {
+        if pid == cp_id {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: key.clone()
+                reason: "persisted checkpoint '$key' names itself as parent_checkpoint_id"
+            }
+        }
+    }
+
+    let marker_state = inspect_uncertain_marker(root, key)?
+    let ack_state = check_durable_ack(root, cp_id, rec.manifest.manifest_digest, rec.generation)?
+    if ack_state is .Corrupt { reason } {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: key.clone()
+            reason: reason.clone()
+        }
+    }
+    let is_uncertain = rec.durability_uncertain
+        || !(marker_state is .Absent)
+        || (ack_state is .Missing)
+    if is_uncertain && !rec.durability_uncertain {
+        return .Some(btm.core.HistoryRecord {
+            durability_uncertain: true
+            ..rec
+        })
+    }
+    .Some(rec)
+}
+
+priv fn save_record_durable(
+    root: str,
+    rec: btm.core.HistoryRecord,
+    op: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let path = checkpoint_record_file(root, rec.manifest.checkpoint_id.value)
+    let encoded = std.json.encode(rec)
+    try {
+        verify_real_dir(checkpoints_dir(root))?
+        atomic_write_durable_text(path, encoded)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+}
+
+@derive(Copy)
+priv enum TempFileScope {
+    StoreMeta
+    CheckpointRecord
+    DurableAck
+    CheckpointMarker
+    PublishClaim
+    AbortedRecord
+}
+
+priv fn matches_owned_tmp_name(scope: TempFileScope, name: str) -> bool {
+    match scope {
+        .StoreMeta => is_store_meta_blood_tmp_name(name)
+        .CheckpointRecord => is_checkpoint_record_blood_tmp_name(name)
+        .DurableAck => is_durable_ack_blood_tmp_name(name)
+        .CheckpointMarker => is_cp_marker_blood_tmp_name(name)
+        .PublishClaim => is_claim_blood_tmp_name(name)
+        .AbortedRecord => is_aborted_record_blood_tmp_name(name)
+    }
+}
+
+priv fn is_regular_file_entry(parent_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let full = join_path(parent_dir, name)
+    match try std.sys.Fs.stat(full) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// Fail-closed retention and reciprocal dependency guard executed by BOTH `expire` and `delete`.
+///
+/// Enforces:
+/// 1. `target_rec` is not pinned, leased, or listed with `dependent_checkpoints`.
+/// 2. No uncertainty marker or pending-delete marker is malformed/foreign or references `target_id`.
+/// 3. Across EVERY checkpoint record on disk (both durable and uncertain):
+///    - No non-deleted child (active, expired, or durability-uncertain) references
+///      `parent_checkpoint_id == Some(target_id)` — even if `target_rec.dependent_checkpoints`
+///      was damaged or stripped on disk!
+///    - Reciprocal parent/dependent edges involving `target_id` are intact and uncorrupted.
+priv fn verify_retention_guard_and_dependencies(
+    root: str,
+    target_id: bdev.contract.CheckpointId,
+    target_rec: btm.core.HistoryRecord,
+    meta: Meta,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let key = target_id.value
+    if target_rec.has_retention_guard() {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "cannot mutate checkpoint '$key' while pinned, leased, or referenced by dependent checkpoints"
+        }
+    }
+
+    // 1. Inspect every uncertainty marker on disk — FAIL CLOSED on any unreadable/malformed/foreign entry!
+    let unc_dir = uncertain_dir(root)
+    let marker_entries = try {
+        std.sys.Fs.list(unc_dir)?
+    } catch {
+        err => fail io_transient("check_retention_deps", err)
+    }
+    for e in marker_entries {
+        if is_cp_marker_blood_tmp_name(e.name) && is_regular_file_entry(unc_dir, e.name) {
+            continue
+        }
+        if !e.name.ends_with(".marker") || e.name.len() <= 7 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "unexpected or malformed file in uncertain directory blocks retention mutation"
+            }
+        }
+        let stem = e.name[0..(e.name.len() - 7)].clone()
+        if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "invalid checkpoint ID in uncertain marker blocks retention mutation"
+            }
+        }
+        match inspect_uncertain_marker(root, stem)? {
+            .Absent => ()
+            .Corrupt { reason } => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: stem
+                reason: "$reason (refusing retention mutation)"
+            }
+            .Valid { marker } => {
+                let rec_exists = try {
+                    std.sys.Fs.exists(checkpoint_record_file(root, stem))?
+                } catch {
+                    err => fail io_transient("check_retention_deps", err)
+                }
+                if rec_exists && marker.parent_checkpoint_id == .Some(target_id.clone()) {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "cannot mutate checkpoint '$key' while un-reconciled uncertain child '$stem' references it"
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Inspect every pending_deletes marker on disk — fail closed on corrupt/unreconciled markers!
+    let pdel_dir = pending_deletes_dir(root)
+    let pdel_entries = try {
+        std.sys.Fs.list(pdel_dir)?
+    } catch {
+        err => fail io_transient("check_retention_deps", err)
+    }
+    for e in pdel_entries {
+        if is_cp_marker_blood_tmp_name(e.name) && is_regular_file_entry(pdel_dir, e.name) {
+            continue
+        }
+        if !e.name.ends_with(".marker") || e.name.len() <= 7 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "unexpected or malformed file in pending_deletes directory blocks retention mutation"
+            }
+        }
+        let stem = e.name[0..(e.name.len() - 7)].clone()
+        if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "invalid checkpoint ID in pending_deletes marker blocks retention mutation"
+            }
+        }
+        let raw = try {
+            read_confined_regular_text(pdel_dir, e.name)?
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: stem
+                reason: "unreadable pending_deletes marker '${e.name}' blocks retention mutation"
+            }
+        }
+        let pmarker = try {
+            std.json.decode<PendingDeleteMarker>(raw)?
+        } catch {
+            err => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: stem
+                reason: "malformed pending_deletes marker '${e.name}': $err"
+            }
+        }
+        if pmarker.parent_checkpoint_id == target_id || pmarker.child_checkpoint_id == target_id {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot mutate checkpoint '$key' while pending delete marker '${e.name}' awaits reconciliation"
+            }
+        }
+    }
+
+    // 3. Scan EVERY checkpoint record on disk (BOTH durable AND uncertain) to enforce live
+    //    dependent-child protection and reciprocal dependency integrity!
+    let cp_dir = checkpoints_dir(root)
+    let cp_entries = try {
+        std.sys.Fs.list(cp_dir)?
+    } catch {
+        err => fail io_transient("check_retention_deps", err)
+    }
+    for e in cp_entries {
+        if e.name == "blobs"
+            || (is_checkpoint_record_blood_tmp_name(e.name) && is_regular_file_entry(cp_dir, e.name))
+        {
+            continue
+        }
+        if !e.name.ends_with(".json") || e.name.len() <= 5 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "corrupt file in checkpoints directory blocks retention mutation"
+            }
+        }
+        let stem = e.name[0..(e.name.len() - 5)].clone()
+        if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.name.clone()
+                reason: "invalid checkpoint filename in checkpoints directory blocks retention mutation"
+            }
+        }
+        if stem == key {
+            continue
+        }
+        let other_id = bdev.contract.CheckpointId { value: stem.clone() }
+        let .Some(other_rec) = load_verified_record(root, other_id, meta)? else {
+            continue
+        }
+
+        // Refuse mutation whenever ANY non-deleted child (durable, expired, or uncertain)
+        // references `target_id` — even when `target_rec.dependent_checkpoints` was damaged!
+        if other_rec.parent_checkpoint_id == .Some(target_id.clone()) && !other_rec.deleted {
+            if other_rec.durability_uncertain {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "cannot mutate checkpoint '$key' while durability-uncertain child '$stem' references it"
+                }
+            }
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: key.clone()
+                reason: "damaged reciprocal dependency metadata: active child '$stem' references parent '$key' without parent dependent_checkpoints entry"
+            }
+        }
+
+        // Verify reciprocal integrity on `target_rec`'s own parent edge (if any).
+        let other_lists_target = for dep in other_rec.dependent_checkpoints {
+            if dep == target_id {
+                break true
+            }
+        } else {
+            false
+        }
+        if target_rec.parent_checkpoint_id == .Some(other_id.clone()) {
+            if !other_lists_target && !target_rec.deleted {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: key.clone()
+                    reason: "damaged reciprocal dependency metadata: parent '$stem' is missing dependent_checkpoints entry for active child '$key'"
+                }
+            }
+        } else if other_lists_target {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: key.clone()
+                reason: "damaged reciprocal dependency metadata: checkpoint '$stem' lists '$key' as dependent without reciprocal parent_checkpoint_id"
+            }
+        }
+    }
+}
+
+priv fn clean_owned_tmp_files_in_dir(dir: str, scope: TempFileScope) needs { std.sys.Fs } {
+    if (try verify_real_dir(dir)).is_err() {
+        return
+    }
+    let entries = match try std.sys.Fs.list(dir) {
+        .Ok(es) => es
+        .Err(_) => return
+    }
+    let removed_any = false
+    for e in entries {
+        if !matches_owned_tmp_name(scope, e.name) {
+            continue
+        }
+        let full = join_path(dir, e.name)
+        if (try std.sys.Fs.stat(full)) is .Ok(st) && (st.kind is .File) {
+            if (try std.sys.Fs.remove(full)).is_ok() {
+                removed_any = true
+            }
+        }
+    }
+    if removed_any {
+        let _ = sync_dir_best_effort(dir)
+    }
+}
+
+/// Returns true iff `dir_path` is a real directory whose entries are strictly regular files
+/// matching `<opaque_id>.blob` or exact `<opaque_id>.blob.blood-tmp-<pid>-<nonce>` temp files
+/// (never foreign files, symlinks, or subdirectories).
+priv fn is_strict_btm_blob_dir(dir_path: str) -> bool needs { std.sys.Fs } {
+    if (try verify_real_dir(dir_path)).is_err() {
+        return false
+    }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => es
+        .Err(_) => return false
+    }
+    for e in entries {
+        if !(is_valid_blob_filename(e.name) || is_blob_blood_tmp_name(e.name)) {
+            return false
+        }
+        if !is_regular_file_entry(dir_path, e.name) {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `dir_path` (`staging/<staging_id>`) is a real directory whose ENTIRE
+/// recursive contents consist STRICTLY of BTM-owned staging artifacts:
+/// - regular file `entry.json` (or exact `.entry.json.blood-tmp-<pid>-<nonce>` regular file)
+/// - real directory `blobs` containing ONLY regular `<opaque_id>.blob` or exact
+///   `.<opaque_id>.blob.blood-tmp-<pid>-<nonce>` files.
+/// Returns `false` if ANY foreign file (e.g. `notes.txt`), unexpected subdirectory, or
+/// symlink exists anywhere inside `staging/<staging_id>`.
+priv fn is_strict_btm_staging_dir(dir_path: str) -> bool needs { std.sys.Fs } {
+    if (try verify_real_dir(dir_path)).is_err() {
+        return false
+    }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => es
+        .Err(_) => return false
+    }
+    for e in entries {
+        if e.name == "entry.json" || is_staging_entry_blood_tmp_name(e.name) {
+            if !is_regular_file_entry(dir_path, e.name) {
+                return false
+            }
+        } else if e.name == "blobs" {
+            if !is_strict_btm_blob_dir(join_path(dir_path, "blobs")) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Verifies that every entry inside a blob directory (`staging/<id>/blobs` or
+/// `checkpoints/blobs/<cp_id>`) is a regular file corresponding strictly to a filename in
+/// `declared_blobs` (or its exact `AtomicFile` sibling temp file), rejecting foreign files,
+/// unexpected subdirs, symlinks, and undeclared `.blob` files.
+priv fn blob_dir_matches_declared_blobs(
+    blobs_path: str,
+    declared_blobs: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_declared_blobs(declared_blobs) || !is_strict_btm_blob_dir(blobs_path) {
+        return false
+    }
+    let expected: Set<str> = Set.new()
+    for name in declared_blobs {
+        let _ = expected.insert(name.clone())
+    }
+    let entries = match try std.sys.Fs.list(blobs_path) {
+        .Ok(es) => es
+        .Err(_) => return false
+    }
+    for e in entries {
+        if !is_regular_file_entry(blobs_path, e.name) {
+            return false
+        }
+        if expected.contains(e.name) {
+            continue
+        }
+        if parse_atomic_blood_tmp_leaf(e.name) is .Some(leaf) && expected.contains(leaf) {
+            continue
+        }
+        return false
+    }
+    true
+}
+
+/// Verifies that every entry inside a blob directory (`staging/<id>/blobs` or
+/// `checkpoints/blobs/<cp_id>`) is a regular file corresponding strictly to a declared
+/// `StagedBlob` artifact in `manifest` (or its exact `AtomicFile` sibling temp file),
+/// rejecting foreign files, unexpected subdirs, symlinks, and undeclared `.blob` files.
+priv fn blob_dir_matches_manifest(
+    blobs_path: str,
+    manifest: btm.core.CheckpointManifest,
+) -> bool needs { std.sys.Fs } {
+    blob_dir_matches_declared_blobs(blobs_path, declared_blob_filenames(manifest))
+}
+
+/// Verifies that every entry inside `staging/<staging_id>/blobs` (if present) corresponds
+/// strictly to a declared `StagedBlob` artifact in `manifest` (or its exact `AtomicFile`
+/// sibling temp file), rejecting any stray foreign `.blob` files dropped into `blobs/`.
+priv fn staging_blobs_match_manifest(
+    dir_path: str,
+    manifest: btm.core.CheckpointManifest,
+) -> bool needs { std.sys.Fs } {
+    let blobs_path = join_path(dir_path, "blobs")
+    let blobs_exists = match try std.sys.Fs.exists(blobs_path) {
+        .Ok(yes) => yes
+        .Err(_) => return false
+    }
+    if !blobs_exists {
+        return true
+    }
+    blob_dir_matches_manifest(blobs_path, manifest)
+}
+
+/// Best-effort removal of a newly created published blob bucket ONLY after verifying every
+/// entry inside it is strictly BTM-owned and declared in `manifest` (never deleting foreign
+/// files, undeclared `.blob` files, unexpected subdirs, or symlinks).
+priv fn remove_owned_published_blobs_dir_best_effort(
+    root: str,
+    cp_key: str,
+    manifest: btm.core.CheckpointManifest,
+) -> bool needs { std.sys.Fs } {
+    let dir_path = published_blobs_dir(root, cp_key)
+    if !blob_dir_matches_manifest(dir_path, manifest) {
+        return false
+    }
+    remove_confined_child_tree_best_effort(published_blobs_root(root), cp_key)
+}
+
+/// Best-effort removal of a staging directory ONLY after verifying every entry inside it is
+/// strictly BTM-owned AND every file in `blobs/` matches a declared `StagedBlob` in `manifest`
+/// (never deleting foreign files, stray blobs, unexpected subdirs, or symlinks).
+priv fn remove_owned_staging_dir_best_effort(
+    root: str,
+    staging_id: str,
+    manifest: btm.core.CheckpointManifest,
+) -> bool needs { std.sys.Fs } {
+    let dir_path = staging_entry_dir(root, staging_id)
+    if !is_strict_btm_staging_dir(dir_path) || !staging_blobs_match_manifest(dir_path, manifest) {
+        return false
+    }
+    remove_confined_child_tree_best_effort(staging_dir(root), staging_id)
+}
+
+priv fn remove_file_durable(parent_dir: str, file_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    verify_real_dir(parent_dir)?
+    try {
+        std.sys.Fs.remove(file_path)?
+    } catch {
+        err => {
+            if !(err.kind is .NotFound) {
+                fail err
+            }
+        }
+    }
+    sync_dir(parent_dir)?
+}
+
+priv fn add_unique_cp_id(
+    mut list: Vec<bdev.contract.CheckpointId>,
+    mut seen: Set<str>,
+    cp_id: bdev.contract.CheckpointId,
+) {
+    if seen.insert(cp_id.value.clone()) {
+        list.push(cp_id.clone())
+    }
+}
+
+/// Registers an exact checkpoint ID in the cross-directory ASCII-folded spelling table.
+/// Whenever ANY folded checkpoint ID appears under more than one distinct exact spelling
+/// across any combination of store directories (`claims/`, `checkpoints/`, `durable/`,
+/// `uncertain/`, `pending_deletes/`, `checkpoints/blobs/`), marks the entire folded ID
+/// conflicted and surfaces `NeedsManualInspection` so zero objects under it are mutated
+/// or deleted.
+priv fn register_folded_cp_id(
+    mut exact_by_lower: Map<str, str>,
+    mut conflicts: Set<str>,
+    exact_id: str,
+    mut ambiguous: bool,
+    mut inspect_ids: Vec<bdev.contract.CheckpointId>,
+    mut inspect_seen: Set<str>,
+    mut inspect_reasons: Vec<str>,
+    source_label: str,
+) {
+    let lower = ascii_to_lower(exact_id)
+    match exact_by_lower.lookup(lower) {
+        .None => {
+            exact_by_lower.insert(lower, exact_id.clone())
+        }
+        .Some(prev) => {
+            if prev != exact_id {
+                ambiguous = true
+                let _ = conflicts.insert(lower)
+                if bdev.contract.is_valid_prefixed_id(prev, "cp_") {
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: prev.clone() })
+                }
+                if bdev.contract.is_valid_prefixed_id(exact_id, "cp_") {
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: exact_id.clone() })
+                }
+                inspect_reasons.push("ASCII case-variant checkpoint ID conflict between '$prev' and '$exact_id' ($source_label)")
+            }
+        }
+    }
+}
+
+priv fn list_sorted_names(dir: str, op: str) -> Vec<str> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    try {
+        verify_real_dir(dir)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+    let entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail io_transient(op, err)
+    }
+    let names: Vec<str> = [e.name.clone() for e in entries]
+    sort_strings(mut names)
+    names
+}
+
+/// Inspects ALL durable evidence for `cp_key` (exact and ASCII case-insensitive) across
+/// `checkpoints/` (filenames AND parsed `manifest.checkpoint_id`), `claims/`, `uncertain/`,
+/// `durable/`, `checkpoints/blobs/`, and `pending_deletes/`.
+///
+/// - `.None`: zero durable evidence for `cp_key` (safe to stage and publish).
+/// - `.CleanExactPublished`: an exact, clean `checkpoints/<cp_key>.json` exists with no
+///   uncertainty/claim/case-variant/corrupt conflicts (`stage()` may isolate in `staging/`,
+///   while `publish_atomic()` refuses with `CompetingPublisher` without modifying anything).
+/// - `.PreservedOrAmbiguous`: preserved payload/ack/marker/blob/misnamed/case-variant/corrupt
+///   evidence exists (BOTH `stage()` and `publish_atomic()` refuse immediately with zero writes).
+priv fn inspect_checkpoint_collision(
+    root: str,
+    cp_key: str,
+    op: str,
+) -> CheckpointCollision needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let want_lower = ascii_to_lower(cp_key)
+    let has_exact_clean_record = false
+
+    // 1. Scan `checkpoints/` filenames AND parsed `manifest.checkpoint_id` values.
+    let cp_dir = checkpoints_dir(root)
+    let cp_names = list_sorted_names(cp_dir, op)?
+    for fname in cp_names {
+        if fname == "blobs"
+            || (is_checkpoint_record_blood_tmp_name(fname) && is_regular_file_entry(cp_dir, fname))
+        {
+            continue
+        }
+        if !fname.ends_with(".json") || fname.len() <= 5 {
+            return .PreservedOrAmbiguous {
+                reason: "unexpected file '$fname' in checkpoints directory blocks checkpoint '$cp_key'"
+            }
+        }
+        let stem = fname[0..(fname.len() - 5)].clone()
+        let raw_opt: Option<str> = try {
+            .Some(read_confined_regular_text(checkpoints_dir(root), fname)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw_text) = raw_opt else {
+            return .PreservedOrAmbiguous {
+                reason: "unreadable checkpoint record '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let .Ok(rec) = (try std.json.decode<btm.core.HistoryRecord>(raw_text)) else {
+            return .PreservedOrAmbiguous {
+                reason: "corrupt checkpoint record '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        if stem == cp_key {
+            if rec.manifest.checkpoint_id.value != cp_key {
+                return .PreservedOrAmbiguous {
+                    reason: "checkpoint file '$fname' has mismatched manifest.checkpoint_id '${rec.manifest.checkpoint_id.value}'"
+                }
+            }
+            has_exact_clean_record = true
+        } else {
+            if ascii_to_lower(stem) == want_lower {
+                return .PreservedOrAmbiguous {
+                    reason: "case-insensitive checkpoint filename collision between '$cp_key' and '$stem'"
+                }
+            }
+            if ascii_to_lower(rec.manifest.checkpoint_id.value) == want_lower {
+                return .PreservedOrAmbiguous {
+                    reason: "misnamed checkpoint record '$fname' already owns checkpoint_id '${rec.manifest.checkpoint_id.value}'"
+                }
+            }
+        }
+    }
+
+    // 2. Scan `claims/` for exact or case-insensitive publish claims (filename AND parsed checkpoint_id).
+    let cl_dir = claims_dir(root)
+    let claim_names = list_sorted_names(cl_dir, op)?
+    for fname in claim_names {
+        if is_claim_blood_tmp_name(fname) && is_regular_file_entry(cl_dir, fname) {
+            continue
+        }
+        if !fname.ends_with(".claim") || fname.len() <= 6 {
+            return .PreservedOrAmbiguous {
+                reason: "unexpected claim file '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let stem = fname[0..(fname.len() - 6)].clone()
+        if ascii_to_lower(stem) == want_lower {
+            return .PreservedOrAmbiguous {
+                reason: "active claim sentinel '$fname' exists for checkpoint '$cp_key'"
+            }
+        }
+        let raw_opt: Option<str> = try {
+            .Some(read_confined_regular_text(cl_dir, fname)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw_text) = raw_opt else {
+            return .PreservedOrAmbiguous {
+                reason: "unreadable publish claim '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let .Ok(claim) = (try std.json.decode<PublishClaimRecord>(raw_text)) else {
+            return .PreservedOrAmbiguous {
+                reason: "corrupt or legacy publish claim '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        if ascii_to_lower(claim.checkpoint_id.value) == want_lower {
+            return .PreservedOrAmbiguous {
+                reason: "publish claim '$fname' references checkpoint '$cp_key'"
+            }
+        }
+    }
+
+    // 3. Scan `uncertain/` markers (filename AND parsed `checkpoint_id`).
+    let unc_dir = uncertain_dir(root)
+    let unc_names = list_sorted_names(unc_dir, op)?
+    for fname in unc_names {
+        if is_cp_marker_blood_tmp_name(fname) && is_regular_file_entry(unc_dir, fname) {
+            continue
+        }
+        if !fname.ends_with(".marker") || fname.len() <= 7 {
+            return .PreservedOrAmbiguous {
+                reason: "unexpected uncertainty marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let stem = fname[0..(fname.len() - 7)].clone()
+        if ascii_to_lower(stem) == want_lower {
+            return .PreservedOrAmbiguous {
+                reason: "uncertainty marker '$fname' exists for checkpoint '$cp_key'"
+            }
+        }
+        let raw_opt: Option<str> = try {
+            .Some(read_confined_regular_text(uncertain_dir(root), fname)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw_text) = raw_opt else {
+            return .PreservedOrAmbiguous {
+                reason: "unreadable uncertainty marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let .Ok(marker) = (try std.json.decode<UncertainPublishMarker>(raw_text)) else {
+            return .PreservedOrAmbiguous {
+                reason: "corrupt uncertainty marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        if ascii_to_lower(marker.checkpoint_id.value) == want_lower {
+            return .PreservedOrAmbiguous {
+                reason: "uncertainty marker '$fname' references checkpoint '$cp_key'"
+            }
+        }
+    }
+
+    // 4. Scan `durable/` positive durability acks (filename AND parsed `checkpoint_id`).
+    let dur_dir = durable_dir(root)
+    let ack_names = list_sorted_names(dur_dir, op)?
+    for fname in ack_names {
+        if is_durable_ack_blood_tmp_name(fname) && is_regular_file_entry(dur_dir, fname) {
+            continue
+        }
+        if !fname.ends_with(".ack") || fname.len() <= 4 {
+            return .PreservedOrAmbiguous {
+                reason: "unexpected durable ack file '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let stem = fname[0..(fname.len() - 4)].clone()
+        let raw_opt: Option<str> = try {
+            .Some(read_confined_regular_text(durable_dir(root), fname)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw_text) = raw_opt else {
+            return .PreservedOrAmbiguous {
+                reason: "unreadable durable ack '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let .Ok(ack) = (try std.json.decode<DurableAckRecord>(raw_text)) else {
+            return .PreservedOrAmbiguous {
+                reason: "corrupt durable ack '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        if ascii_to_lower(stem) == want_lower || ascii_to_lower(ack.checkpoint_id.value) == want_lower {
+            if !has_exact_clean_record || stem != cp_key || ack.checkpoint_id.value != cp_key {
+                return .PreservedOrAmbiguous {
+                    reason: "preserved durable ack '$fname' exists for checkpoint '$cp_key'"
+                }
+            }
+        }
+    }
+
+    // 5. Scan `checkpoints/blobs/` for preserved or case-variant blob directories.
+    let blob_names = list_sorted_names(published_blobs_root(root), op)?
+    for bname in blob_names {
+        if ascii_to_lower(bname) == want_lower {
+            if !has_exact_clean_record || bname != cp_key {
+                return .PreservedOrAmbiguous {
+                    reason: "preserved published blob directory '$bname' exists for checkpoint '$cp_key'"
+                }
+            }
+        }
+    }
+
+    // 6. Scan `pending_deletes/` markers (filename AND parsed `child_checkpoint_id`).
+    let pdel_dir = pending_deletes_dir(root)
+    let del_names = list_sorted_names(pdel_dir, op)?
+    for fname in del_names {
+        if is_cp_marker_blood_tmp_name(fname) && is_regular_file_entry(pdel_dir, fname) {
+            continue
+        }
+        if !fname.ends_with(".marker") || fname.len() <= 7 {
+            return .PreservedOrAmbiguous {
+                reason: "unexpected pending_deletes marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let stem = fname[0..(fname.len() - 7)].clone()
+        let raw_opt: Option<str> = try {
+            .Some(read_confined_regular_text(pending_deletes_dir(root), fname)?)
+        } catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => .None
+        }
+        let .Some(raw_text) = raw_opt else {
+            return .PreservedOrAmbiguous {
+                reason: "unreadable pending_deletes marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        let .Ok(marker) = (try std.json.decode<PendingDeleteMarker>(raw_text)) else {
+            return .PreservedOrAmbiguous {
+                reason: "corrupt pending_deletes marker '$fname' blocks checkpoint '$cp_key'"
+            }
+        }
+        if ascii_to_lower(stem) == want_lower || ascii_to_lower(marker.child_checkpoint_id.value) == want_lower {
+            if !has_exact_clean_record || stem != cp_key {
+                return .PreservedOrAmbiguous {
+                    reason: "pending delete marker '$fname' exists for checkpoint '$cp_key'"
+                }
+            }
+        }
+    }
+
+    if has_exact_clean_record {
+        .CleanExactPublished
+    } else {
+        .None
+    }
+}
+
+priv fn quarantine_staging_entry(
+    root: str,
+    mut meta: Meta,
+    staging_name: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !is_safe_path_segment(staging_name) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "staging_name"
+            reason: "unsafe staging entry name '$staging_name'"
+        }
+    }
+    let src = staging_entry_dir(root, staging_name)
+    let dest_base = join_path(quarantine_dir(root), staging_name)
+    let dest_exists = try {
+        std.sys.Fs.exists(dest_base)?
+    } catch {
+        err => fail io_transient("quarantine_staging", err)
+    }
+    let dest = if !dest_exists {
+        dest_base
+    } else {
+        let seq = meta.next_quarantine_seq
+        meta.next_quarantine_seq = seq + 1
+        save_store_meta(root, meta, "quarantine_staging")?
+        join_path(quarantine_dir(root), "${staging_name}_q$seq")
+    }
+    try {
+        verify_real_dir(staging_dir(root))?
+        verify_real_dir(quarantine_dir(root))?
+        std.sys.Fs.rename(src, dest)?
+        sync_dir(quarantine_dir(root))?
+        sync_dir(staging_dir(root))?
+    } catch {
+        err => fail io_transient("quarantine_staging", err)
+    }
+}
+
+priv fn validate_staging_dir_for_reconcile(
+    root: str,
+    staging_name: str,
+    expected_target_identity: str,
+) -> Option<PersistedStagedEntry> needs { std.sys.Fs } {
+    if !is_safe_path_segment(staging_name) {
+        return .None
+    }
+    let dir_path = staging_entry_dir(root, staging_name)
+    if !is_strict_btm_staging_dir(dir_path) {
+        return .None
+    }
+    let .Ok(entry) = (try load_staged_entry(root, staging_name)) else {
+        return .None
+    }
+    if (try entry.handle.validate()).is_err() {
+        return .None
+    }
+    if entry.handle.staging_id != staging_name {
+        return .None
+    }
+    if (try entry.manifest.validate()).is_err() {
+        return .None
+    }
+    if entry.manifest.target.canonical_id != expected_target_identity {
+        return .None
+    }
+    let recomputed = entry.manifest.compute_canonical_digest()
+    if recomputed != entry.manifest.manifest_digest
+        || recomputed != entry.handle.manifest_digest
+        || entry.manifest.checkpoint_id != entry.handle.checkpoint_id
+    {
+        return .None
+    }
+    if !staging_blobs_match_manifest(dir_path, entry.manifest) {
+        return .None
+    }
+    let blob_errs = verify_confined_blobs(staging_dir(root), "$staging_name/blobs", entry.manifest)
+    if !blob_errs.is_empty() {
+        return .None
+    }
+    .Some(entry)
+}
+
+priv fn add_dependent_to_parent(
+    root: str,
+    parent_id: bdev.contract.CheckpointId,
+    child_id: bdev.contract.CheckpointId,
+    meta: Meta,
+    op: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let .Some(parent_rec) = load_verified_record(root, parent_id, meta)? else {
+        fail btm.core.AdapterError.NotFound { resource: parent_id.value.clone() }
+    }
+    let already_listed = for dep in parent_rec.dependent_checkpoints {
+        if dep == child_id {
+            break true
+        }
+    } else {
+        false
+    }
+    if already_listed {
+        return
+    }
+    let deps = parent_rec.dependent_checkpoints.clone()
+    deps.push(child_id.clone())
+    let updated = btm.core.HistoryRecord {
+        dependent_checkpoints: deps
+        ..parent_rec
+    }
+    save_record_durable(root, updated, op)?
+}
+
+priv fn remove_dependent_from_parent(
+    root: str,
+    parent_id: bdev.contract.CheckpointId,
+    child_id: bdev.contract.CheckpointId,
+    meta: Meta,
+    op: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let .Some(parent_rec) = load_verified_record(root, parent_id, meta)? else {
+        return false
+    }
+    let remaining: Vec<bdev.contract.CheckpointId> = []
+    let removed = false
+    for dep in parent_rec.dependent_checkpoints {
+        if dep == child_id {
+            removed = true
+        } else {
+            remaining.push(dep.clone())
+        }
+    }
+    if !removed {
+        return false
+    }
+    let updated = btm.core.HistoryRecord {
+        dependent_checkpoints: remaining
+        ..parent_rec
+    }
+    save_record_durable(root, updated, op)?
+    true
+}
+
+priv fn add_dep_in_memory(
+    rec: btm.core.HistoryRecord,
+    child_id: bdev.contract.CheckpointId,
+) -> btm.core.HistoryRecord {
+    for d in rec.dependent_checkpoints {
+        if d == child_id {
+            return rec.clone()
+        }
+    }
+    let deps = rec.dependent_checkpoints.clone()
+    deps.push(child_id.clone())
+    btm.core.HistoryRecord {
+        dependent_checkpoints: deps
+        ..rec.clone()
+    }
+}
+
+priv fn remove_dep_in_memory(
+    rec: btm.core.HistoryRecord,
+    child_id: bdev.contract.CheckpointId,
+) -> btm.core.HistoryRecord {
+    let deps: Vec<bdev.contract.CheckpointId> = []
+    for d in rec.dependent_checkpoints {
+        if d != child_id {
+            deps.push(d.clone())
+        }
+    }
+    btm.core.HistoryRecord {
+        dependent_checkpoints: deps
+        ..rec.clone()
+    }
+}
+
+/// Real disk-backed atomic `btm.core.CheckpointStore` layer over `std.sys.Fs`
+/// (`caps: [.Fs]`, zero FFI).
+pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs { std.sys.Fs } {
+    fn stage(req: btm.core.StageRequest) -> btm.core.StagingHandle fails { btm.core.AdapterError } {
+        req.validate()?
+
+        // Reject case-insensitive artifact_id collisions inside the manifest before touching disk.
+        let seen_lower_arts: Set<str> = Set.new()
+        for art in req.manifest.all_artifacts() {
+            if !seen_lower_arts.insert(ascii_to_lower(art.artifact_id)) {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "manifest.artifacts"
+                    reason: "case-insensitive artifact_id collision on '${art.artifact_id}'"
+                }
+            }
+        }
+
+        verify_store_identity_before_lock(store, "stage")?
+        let lock = acquire_store_lock(store.root_dir, "stage")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        btm.core.validate_adapter_capture_binding(
+            meta.target_identity,
+            req.manifest.target.canonical_id,
+            req.staging_destination,
+            req.fencing,
+            meta.current_generation,
+            [.StagingDir],
+        )?
+
+        // Reject staging destination collision across active staged handles on disk, AND
+        // verify the next staging_id path is NOT already occupied by any pre-existing file,
+        // symlink, or directory before mutating metadata or touching `staging/<staging_id>`.
+        let seq = meta.next_staging_seq
+        let staging_id = "stg_disk_$seq"
+        let want_stg_lower = ascii_to_lower(staging_id)
+        let want_dest_lower = ascii_to_lower(req.staging_destination.destination_identity)
+        let existing_staging = list_sorted_names(staging_dir(store.root_dir), "stage")?
+        for name in existing_staging {
+            if ascii_to_lower(name) == want_stg_lower {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging path '$staging_id' is already occupied by an existing filesystem entry"
+                }
+            }
+            if (try load_staged_entry(store.root_dir, name)) is .Ok(existing) {
+                if ascii_to_lower(existing.handle.staging_destination_identity) == want_dest_lower {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "staging destination '${req.staging_destination.destination_identity}' is already occupied"
+                    }
+                }
+            }
+        }
+
+        // Refuse staging immediately if preserved, misnamed, case-variant, uncertain, or
+        // corrupt durable evidence already exists for this checkpoint_id (P0).
+        if inspect_checkpoint_collision(store.root_dir, req.manifest.checkpoint_id.value, "stage")?
+            is .PreservedOrAmbiguous { reason }
+        {
+            fail btm.core.AdapterError.PreconditionFailed { reason }
+        }
+
+        // Validate parent checkpoint strictly before staging.
+        if req.parent_checkpoint_id is .Some(pid) {
+            let .Some(parent_rec) = load_verified_record(store.root_dir, pid, meta)? else {
+                fail btm.core.AdapterError.NotFound { resource: pid.value.clone() }
+            }
+            if parent_rec.durability_uncertain || parent_rec.expired || parent_rec.deleted {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "parent checkpoint '${pid.value}' must be durable, active, and non-deleted"
+                }
+            }
+        }
+
+        // Read every transferred source blob from disk with full intermediate-directory symlink confinement.
+        let copied_blobs: Map<str, Vec<u8>> = Map.new()
+        for tr in req.artifact_transfers {
+            let src_base = resolve_transfer_source_base(store, tr)?
+            let data = try {
+                read_confined_regular_bytes(src_base, tr.relative_path)?
+            } catch {
+                err => {
+                    if err.kind is .NotFound {
+                        fail btm.core.AdapterError.NotFound {
+                            resource: "${tr.source_staging_root_id}::${tr.relative_path}"
+                        }
+                    }
+                    fail io_transient("stage", err)
+                }
+            }
+            copied_blobs.insert(tr.artifact_id.clone(), data)
+        }
+
+        // Persist incremented monotonic staging sequence durably.
+        let next_meta = Meta {
+            next_staging_seq: seq + 1
+            ..meta
+        }
+        save_store_meta(store.root_dir, next_meta, "stage")?
+
+        let stage_dir = staging_entry_dir(store.root_dir, staging_id)
+
+        // Exclusively create `staging/<staging_id>` via `mkdir` (never reusing an existing
+        // file, symlink, or directory) and track `created_staging_dir` so rollback ONLY
+        // deletes a directory created by THIS staging attempt!
+        let created_staging_dir = false
+        let mkdir_res: Result<(), std.sys.IoError> = try {
+            verify_real_dir(staging_dir(store.root_dir))?
+            std.sys.Fs.create_dir(stage_dir)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if mkdir_res is .Err(err) {
+            if err.kind is .Exists {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging path '$staging_id' already exists; refusing to overwrite or remove pre-existing entry"
+                }
+            }
+            fail io_transient("stage", err)
+        }
+        created_staging_dir = true
+
+        // Write staged blobs durably (fsynced + dir-synced) BEFORE writing entry.json.
+        let write_res: Result<(), std.sys.IoError> = try {
+            sync_dir(staging_dir(store.root_dir))?
+            create_new_dir_durable(stage_dir, "blobs")?
+            for tr in req.artifact_transfers {
+                if copied_blobs.lookup(tr.artifact_id) is .Some(data) {
+                    let dst = staging_blob_file(store.root_dir, staging_id, tr.artifact_id)
+                    atomic_write_durable_bytes(dst, data)?
+                }
+            }
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if write_res is .Err(err) {
+            if created_staging_dir {
+                let _ = remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest)
+            }
+            fail io_transient("stage", err)
+        }
+
+        let handle = btm.core.StagingHandle {
+            staging_id: staging_id.clone()
+            checkpoint_id: req.manifest.checkpoint_id.clone()
+            manifest_digest: req.manifest.manifest_digest.clone()
+            owner_id: req.staging_destination.ownership.owner.owner_id.clone()
+            holder_id: req.fencing.holder_id.clone()
+            staging_generation: req.fencing.generation
+            staging_destination_identity: req.staging_destination.destination_identity.clone()
+            staging_destination: req.staging_destination.clone()
+            created_at_ms: req.created_at_ms
+        }
+        let persisted = PersistedStagedEntry {
+            handle: handle.clone()
+            manifest: req.manifest.clone()
+            transfers: req.artifact_transfers.clone()
+            parent_checkpoint_id: req.parent_checkpoint_id.clone()
+            validated: false
+        }
+        let save_res: Result<(), btm.core.AdapterError> = try {
+            save_staged_entry(store.root_dir, staging_id, persisted, "stage")?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if save_res is .Err(err) {
+            if created_staging_dir {
+                let _ = remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest)
+            }
+            fail err
+        }
+        handle
+    }
+
+    fn validate_staged(
+        handle: btm.core.StagingHandle,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ValidationReport fails { btm.core.AdapterError } {
+        handle.validate()?
+        verify_store_identity_before_lock(store, "validate_staged")?
+        let lock = acquire_store_lock(store.root_dir, "validate_staged")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+        let entry = load_staged_entry(store.root_dir, handle.staging_id)?
+        verify_handle_and_writer(entry, handle, fencing)?
+
+        // Reset persisted validation state to `false` BEFORE running checks so a failed or
+        // interrupted revalidation can never leave stale `validated: true` on disk.
+        let invalidated = PersistedStagedEntry {
+            validated: false
+            ..entry.clone()
+        }
+        save_staged_entry(store.root_dir, handle.staging_id, invalidated, "validate_staged")?
+
+        let errors = verify_confined_blobs(staging_dir(store.root_dir), "${handle.staging_id}/blobs", entry.manifest)
+        if (try entry.manifest.validate()).is_err() {
+            errors.push("manifest validation or canonical SHA-256 digest check failed")
+        }
+        let recomputed = entry.manifest.compute_canonical_digest()
+        if recomputed != entry.manifest.manifest_digest || recomputed != handle.manifest_digest {
+            errors.push("canonical manifest digest does not match StagingHandle.manifest_digest")
+        }
+        if entry.manifest.checkpoint_id != handle.checkpoint_id {
+            errors.push("manifest checkpoint_id does not match StagingHandle.checkpoint_id")
+        }
+        if entry.manifest.target.canonical_id != meta.target_identity {
+            errors.push("manifest target_identity does not match store target_identity")
+        }
+        if !errors.is_empty() {
+            return btm.core.ValidationReport {
+                staging_id: handle.staging_id.clone()
+                checkpoint_id: handle.checkpoint_id.clone()
+                valid: false
+                manifest_digest: recomputed
+                verified_artifact_count: 0
+                errors
+            }
+        }
+
+        let verified_entry = PersistedStagedEntry {
+            validated: true
+            ..entry.clone()
+        }
+        save_staged_entry(store.root_dir, handle.staging_id, verified_entry, "validate_staged")?
+        btm.core.ValidationReport {
+            staging_id: handle.staging_id.clone()
+            checkpoint_id: handle.checkpoint_id.clone()
+            valid: true
+            manifest_digest: recomputed
+            verified_artifact_count: entry.manifest.all_artifacts().len()
+            errors: []
+        }
+    }
+
+    fn publish_atomic(
+        handle: btm.core.StagingHandle,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.PublicationOutcome fails { btm.core.AdapterError } {
+        handle.validate()?
+        verify_store_identity_before_lock(store, "publish_atomic")?
+        let lock = acquire_store_lock(store.root_dir, "publish_atomic")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+        let entry = load_staged_entry(store.root_dir, handle.staging_id)?
+        verify_handle_and_writer(entry, handle, fencing)?
+
+        if !entry.validated {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "staged checkpoint '${handle.staging_id}' must be validated before publish_atomic"
+            }
+        }
+
+        // Immediately re-verify canonical manifest, StagingHandle binding, and EVERY staged
+        // artifact blob's SHA-256 on disk (with full path confinement) before promoting.
+        if (try entry.manifest.validate()).is_err() {
+            save_staged_entry(
+                store.root_dir,
+                handle.staging_id,
+                PersistedStagedEntry { validated: false, ..entry.clone() },
+                "publish_atomic",
+            )?
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .CorruptStagedPayload {
+                    staging_id: handle.staging_id.clone()
+                    reason: "staged manifest failed revalidation immediately before publish_atomic"
+                }
+            }
+        }
+        let recomputed = entry.manifest.compute_canonical_digest()
+        if recomputed != entry.manifest.manifest_digest
+            || recomputed != handle.manifest_digest
+            || entry.manifest.checkpoint_id != handle.checkpoint_id
+            || entry.manifest.target.canonical_id != meta.target_identity
+        {
+            save_staged_entry(
+                store.root_dir,
+                handle.staging_id,
+                PersistedStagedEntry { validated: false, ..entry.clone() },
+                "publish_atomic",
+            )?
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .CorruptStagedPayload {
+                    staging_id: handle.staging_id.clone()
+                    reason: "staged manifest digest, checkpoint_id, or target_identity diverged from binding"
+                }
+            }
+        }
+
+        let verified_blob_bytes: Map<str, Vec<u8>> = Map.new()
+        let has_blob_artifacts = false
+        for art in entry.manifest.all_artifacts() {
+            if art.locator is .StagedBlob { content_digest, size_bytes, .. } {
+                has_blob_artifacts = true
+                let rel = "${handle.staging_id}/blobs/${art.artifact_id}.blob"
+                let maybe_data: Result<Vec<u8>, std.sys.IoError> = try {
+                    Result.Ok(read_confined_regular_bytes(staging_dir(store.root_dir), rel)?)
+                } catch {
+                    err => Result.Err(err)
+                }
+                let .Ok(data) = maybe_data else {
+                    save_staged_entry(
+                        store.root_dir,
+                        handle.staging_id,
+                        PersistedStagedEntry { validated: false, ..entry.clone() },
+                        "publish_atomic",
+                    )?
+                    return btm.core.PublicationOutcome.Unpublished {
+                        error: .CorruptStagedPayload {
+                            staging_id: handle.staging_id.clone()
+                            reason: "staged artifact blob '${art.artifact_id}' missing, symlinked, or unreadable before promotion"
+                        }
+                    }
+                }
+                if data.len() != size_bytes
+                    || btm.core.sha256_hex_digest(data) != content_digest
+                    || btm.core.sha256_hex_digest(data) != art.digest
+                {
+                    save_staged_entry(
+                        store.root_dir,
+                        handle.staging_id,
+                        PersistedStagedEntry { validated: false, ..entry.clone() },
+                        "publish_atomic",
+                    )?
+                    return btm.core.PublicationOutcome.Unpublished {
+                        error: .CorruptStagedPayload {
+                            staging_id: handle.staging_id.clone()
+                            reason: "staged artifact blob '${art.artifact_id}' failed SHA-256 verification before promotion"
+                        }
+                    }
+                }
+                verified_blob_bytes.insert(art.artifact_id.clone(), data)
+            }
+        }
+
+        // Winner protection (P0): inspect ALL durable evidence (exact & case-insensitive)
+        // across checkpoints/, parsed manifest.checkpoint_id, claims/, uncertain/, durable/,
+        // checkpoints/blobs/, and pending_deletes/ BEFORE acquiring claims or touching any file!
+        let cp_id = entry.manifest.checkpoint_id.clone()
+        let cp_key = cp_id.value.clone()
+        let record_path = checkpoint_record_file(store.root_dir, cp_key)
+        if !(inspect_checkpoint_collision(store.root_dir, cp_key, "publish_atomic")? is .None) {
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .CompetingPublisher { checkpoint_id: cp_id.clone() }
+            }
+        }
+
+        let declared_blobs = declared_blob_filenames(entry.manifest)
+        let claim_path = claim_file(store.root_dir, cp_key)
+        let claim_pre_exists = try {
+            verify_real_dir(claims_dir(store.root_dir))?
+            std.sys.Fs.exists(claim_path)?
+        } catch {
+            err => {
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .FailedBeforePublish {
+                        reason: "failed to verify claims directory before publication: ${err.kind}"
+                    }
+                }
+            }
+        }
+        if claim_pre_exists {
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .CompetingPublisher { checkpoint_id: cp_id.clone() }
+            }
+        }
+        let claim_bytes = std.bytes.of_str(std.json.encode(PublishClaimRecord {
+            checkpoint_id: cp_id.clone()
+            manifest_digest: entry.manifest.manifest_digest.clone()
+            generation: fencing.generation
+            declared_blobs: declared_blobs.clone()
+        }))
+        // Durably commit `claims/<cp_key>.claim` with exact `declared_blobs` BEFORE creating
+        // `checkpoints/blobs/<cp_key>/` so any crash or failed rollback during Step 1 leaves
+        // exact manifest-declared blob membership for startup reconciliation!
+        let claim_res: Result<(), std.sys.AtomicCommitError> = try {
+            atomic_commit_bytes_staged(claim_path, claim_bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if claim_res is .Err(commit_err) {
+            if commit_err.is_published() {
+                let _ = remove_file_best_effort(claims_dir(store.root_dir), claim_path)
+            }
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .FailedBeforePublish {
+                    reason: "failed to acquire durable atomic publish claim: $commit_err"
+                }
+            }
+        }
+        let keep_claim_for_reconcile = false
+        defer {
+            if !keep_claim_for_reconcile {
+                let _ = remove_file_best_effort(claims_dir(store.root_dir), claim_path)
+            }
+        }
+
+        // Re-validate parent checkpoint immediately before publishing.
+        if entry.parent_checkpoint_id is .Some(pid) {
+            if pid == cp_id {
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .InvalidParentCheckpoint {
+                        parent_checkpoint_id: pid.clone()
+                        reason: "checkpoint cannot name itself as parent"
+                    }
+                }
+            }
+            let parent_lookup: Result<Option<btm.core.HistoryRecord>, btm.core.AdapterError> = try {
+                Result.Ok(load_verified_record(store.root_dir, pid, meta)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            let .Ok(.Some(parent_rec)) = parent_lookup else {
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .InvalidParentCheckpoint {
+                        parent_checkpoint_id: pid.clone()
+                        reason: "parent checkpoint does not exist or failed integrity verification"
+                    }
+                }
+            }
+            if parent_rec.durability_uncertain || parent_rec.expired || parent_rec.deleted {
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .InvalidParentCheckpoint {
+                        parent_checkpoint_id: pid.clone()
+                        reason: "parent checkpoint is not durable and active"
+                    }
+                }
+            }
+        }
+
+        // Step 1 (pre-visibility): exclusively create `checkpoints/blobs/<cp_id>/` and
+        // durably publish every verified artifact blob BEFORE `checkpoints/<cp_id>.json`.
+        let created_pub_blobs_dir = false
+        if has_blob_artifacts {
+            let blob_dir_res: Result<(), std.sys.IoError> = try {
+                verify_real_dir(published_blobs_root(store.root_dir))?
+                std.sys.Fs.create_dir(published_blobs_dir(store.root_dir, cp_key))?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            if blob_dir_res is .Err(err) {
+                if err.kind is .Exists {
+                    return btm.core.PublicationOutcome.Unpublished {
+                        error: .CompetingPublisher { checkpoint_id: cp_id.clone() }
+                    }
+                }
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .FailedBeforePublish {
+                        reason: "failed to create published blob directory before canonical publication: ${err.kind}"
+                    }
+                }
+            }
+            created_pub_blobs_dir = true
+
+            let blob_pub_res: Result<(), std.sys.IoError> = try {
+                sync_dir(published_blobs_root(store.root_dir))?
+                for art in entry.manifest.all_artifacts() {
+                    if art.locator is .StagedBlob { .. } {
+                        if verified_blob_bytes.lookup(art.artifact_id) is .Some(data) {
+                            let dst = published_blob_file(store.root_dir, cp_key, art.artifact_id)
+                            atomic_write_durable_bytes(dst, data)?
+                        }
+                    }
+                }
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            if blob_pub_res is .Err(err) {
+                if created_pub_blobs_dir {
+                    if !remove_owned_published_blobs_dir_best_effort(store.root_dir, cp_key, entry.manifest) {
+                        keep_claim_for_reconcile = true
+                    }
+                }
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .FailedBeforePublish {
+                        reason: "failed to durably write published blobs before canonical publication: ${err.kind}"
+                    }
+                }
+            }
+        }
+
+        // Step 2 (pre-visibility): durably persist uncertainty marker BEFORE the canonical
+        // rename, strictly binding `(checkpoint_id, manifest_digest, parent_checkpoint_id, generation, declared_blobs)`.
+        let marker_path = uncertain_marker_file(store.root_dir, cp_key)
+        let marker_json = std.json.encode(UncertainPublishMarker {
+            checkpoint_id: cp_id.clone()
+            manifest_digest: entry.manifest.manifest_digest.clone()
+            parent_checkpoint_id: entry.parent_checkpoint_id.clone()
+            generation: fencing.generation
+            declared_blobs: declared_blobs.clone()
+        })
+        let marker_res: Result<(), std.sys.IoError> = try {
+            atomic_write_durable_text(marker_path, marker_json)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if marker_res is .Err(err) {
+            let blobs_cleaned = if created_pub_blobs_dir {
+                remove_owned_published_blobs_dir_best_effort(store.root_dir, cp_key, entry.manifest)
+            } else {
+                true
+            }
+            if blobs_cleaned {
+                let _ = remove_file_best_effort(uncertain_dir(store.root_dir), marker_path)
+            } else {
+                keep_claim_for_reconcile = true
+            }
+            return btm.core.PublicationOutcome.Unpublished {
+                error: .FailedBeforePublish {
+                    reason: "failed to write pre-publish durability marker: ${err.kind}"
+                }
+            }
+        }
+
+        // Step 3 (SINGLE ATOMIC PUBLICATION BOUNDARY): commit `checkpoints/<cp_id>.json`
+        // via `std.sys.AtomicFile.commit_durable_staged`. Because `durable/<cp_id>.ack` is
+        // NOT created until Step 5, every post-rename error remains observably
+        // `durability_uncertain: true` both immediately and across reopens.
+        let record = btm.core.HistoryRecord {
+            manifest: entry.manifest.clone()
+            durability_uncertain: false
+            pinned: false
+            expired: false
+            deleted: false
+            parent_checkpoint_id: entry.parent_checkpoint_id.clone()
+            active_leases: []
+            dependent_checkpoints: []
+            generation: fencing.generation
+        }
+        let record_bytes = std.bytes.of_str(std.json.encode(record))
+        let commit_res: Result<(), std.sys.AtomicCommitError> = try {
+            atomic_commit_bytes_staged(record_path, record_bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if commit_res is .Err(commit_err) {
+            if !commit_err.is_published() {
+                // Pre-rename failure (`Sync`, `Close`, `Rename`): canonical file was NEVER visible.
+                // Remove owned published blobs + sync `checkpoints/blobs/` FIRST; only drop ownership
+                // markers/claims once orphan blobs are durably gone!
+                let blobs_cleaned = if created_pub_blobs_dir {
+                    remove_owned_published_blobs_dir_best_effort(store.root_dir, cp_key, entry.manifest)
+                } else {
+                    true
+                }
+                if blobs_cleaned {
+                    let _ = remove_file_best_effort(uncertain_dir(store.root_dir), marker_path)
+                } else {
+                    keep_claim_for_reconcile = true
+                }
+                return btm.core.PublicationOutcome.Unpublished {
+                    error: .FailedBeforePublish {
+                        reason: "atomic commit failed before publication rename: $commit_err"
+                    }
+                }
+            }
+            // Post-rename `SyncDir` failure (`commit_err.is_published() == true`):
+            // canonical file IS visible on disk, marker remains, durable ack is absent.
+            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
+                checkpoint_id: cp_id.clone()
+                manifest_digest: entry.manifest.manifest_digest.clone()
+                generation: fencing.generation
+                error: .SyncUncertainAfterPublish {
+                    checkpoint_id: cp_id.clone()
+                    reason: "canonical rename completed before parent directory sync acknowledgement: $commit_err"
+                }
+            }
+        }
+
+        // Step 4: If child checkpoint, durably update parent's `dependent_checkpoints` BEFORE
+        // writing `durable/<cp_id>.ack` or clearing the uncertainty marker.
+        if entry.parent_checkpoint_id is .Some(pid) {
+            let parent_res: Result<(), btm.core.AdapterError> = try {
+                add_dependent_to_parent(store.root_dir, pid, cp_id, meta, "publish_atomic_parent")?
+                Result.Ok(())
+            } catch {
+                err => Result.Err(err)
+            }
+            if parent_res is .Err(err) {
+                let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+                return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
+                    checkpoint_id: cp_id.clone()
+                    manifest_digest: entry.manifest.manifest_digest.clone()
+                    generation: fencing.generation
+                    error: .SyncUncertainAfterPublish {
+                        checkpoint_id: cp_id.clone()
+                        reason: "checkpoint published before parent dependent_checkpoints update completed: $err"
+                    }
+                }
+            }
+        }
+
+        // Step 5 (P1.2 inverted finalization): Commit positive durability acknowledgement
+        // `durable/<cp_id>.ack` via `AtomicFile.commit_durable_staged` (syncing `durable/`)
+        // WHILE `uncertain/<cp_id>.marker` STILL EXISTS DURABLY ON DISK!
+        //
+        // Durability is defined as: valid `durable/<cp_id>.ack` exists AND
+        // `uncertain/<cp_id>.marker` does NOT exist. Therefore, if `SyncDir(durable/)` fails
+        // here (even without withdrawing `durable/<cp_id>.ack`), `uncertain/<cp_id>.marker`
+        // remains durably on disk and every subsequent read/mutation/materialization stays
+        // 100% observably fail-closed (`durability_uncertain: true`) across reopens!
+        let ack_path = durable_ack_file(store.root_dir, cp_key)
+        let ack_bytes = std.bytes.of_str(std.json.encode(DurableAckRecord {
+            checkpoint_id: cp_id.clone()
+            manifest_digest: entry.manifest.manifest_digest.clone()
+            generation: fencing.generation
+        }))
+        let ack_res: Result<(), std.sys.AtomicCommitError> = try {
+            atomic_commit_bytes_staged(ack_path, ack_bytes)?
+            Result.Ok(())
+        } catch {
+            err => Result.Err(err)
+        }
+        if ack_res is .Err(ack_err) {
+            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
+                checkpoint_id: cp_id.clone()
+                manifest_digest: entry.manifest.manifest_digest.clone()
+                generation: fencing.generation
+                error: .SyncUncertainAfterPublish {
+                    checkpoint_id: cp_id.clone()
+                    reason: "failed to durably commit positive durability ack: $ack_err"
+                }
+            }
+        }
+
+        // Step 6: ONLY AFTER Step 5 durably synced `durable/<cp_id>.ack`, unlink
+        // `uncertain/<cp_id>.marker` and sync `uncertain/`.
+        // - If `unlink` fails: `uncertain/<cp_id>.marker` stays on disk -> return
+        //   `PublishedDurabilityUncertain` (matches observed fail-closed state).
+        // - Once `unlink` succeeds: Steps 1, 3, 4, and 5 ALREADY durably synced every blob,
+        //   canonical record, parent backref, and `durable/<cp_id>.ack`, so sudden power loss
+        //   can never lose the checkpoint or parent edge (at worst `uncertain/<cp_id>.marker`
+        //   reappears after reboot and `reconcile_on_startup()` re-verifies and unlinks it).
+        //   Returning `DurableAcknowledged` matches both live visibility and crash durability!
+        let unlink_res: Result<(), std.sys.IoError> = try {
+            verify_real_dir(uncertain_dir(store.root_dir))?
+            std.sys.Fs.remove(marker_path)?
+            Result.Ok(())
+        } catch {
+            err => {
+                if err.kind is .NotFound {
+                    Result.Ok(())
+                } else {
+                    Result.Err(err)
+                }
+            }
+        }
+        if unlink_res is .Err(err) {
+            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
+                checkpoint_id: cp_id.clone()
+                manifest_digest: entry.manifest.manifest_digest.clone()
+                generation: fencing.generation
+                error: .SyncUncertainAfterPublish {
+                    checkpoint_id: cp_id.clone()
+                    reason: "failed to unlink uncertainty marker: ${err.kind}"
+                }
+            }
+        }
+        let _ = sync_dir_best_effort(uncertain_dir(store.root_dir))
+
+        // Best-effort cleanup of consumed staging directory (ONLY if strictly BTM-owned).
+        let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+
+        btm.core.PublicationOutcome.DurableAcknowledged {
+            checkpoint_id: cp_id.clone()
+            manifest_digest: entry.manifest.manifest_digest.clone()
+            generation: fencing.generation
+        }
+    }
+
+    fn abort_staged(
+        handle: btm.core.StagingHandle,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.CleanupOutcome fails { btm.core.AdapterError } {
+        handle.validate()?
+        verify_store_identity_before_lock(store, "abort_staged")?
+        let lock = acquire_store_lock(store.root_dir, "abort_staged")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let stage_dir = staging_entry_dir(store.root_dir, handle.staging_id)
+        let stage_exists = try {
+            std.sys.Fs.exists(stage_dir)?
+        } catch {
+            err => fail io_transient("abort_staged", err)
+        }
+        if stage_exists {
+            let entry = load_staged_entry(store.root_dir, handle.staging_id)?
+            verify_handle_and_writer(entry, handle, fencing)?
+
+            // Verify EVERY entry inside `staging/<staging_id>` is strictly BTM-owned
+            // (no foreign files, unexpected subdirs, or symlinks) before deleting!
+            if !is_strict_btm_staging_dir(stage_dir)
+                || !staging_blobs_match_manifest(stage_dir, entry.manifest)
+            {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: handle.staging_id.clone()
+                    reason: "staging directory '${handle.staging_id}' contains unexpected, symlinked, or non-owned entries; refusing destructive abort"
+                }
+            }
+
+            // Persist aborted handle record durably so repeat aborts stay idempotent and reject
+            // forged/foreign handles even after reopen.
+            let abort_json = std.json.encode(AbortedHandleRecord { handle: entry.handle.clone() })
+            try {
+                verify_real_dir(aborted_dir(store.root_dir))?
+                atomic_write_durable_text(aborted_file(store.root_dir, handle.staging_id), abort_json)?
+                remove_confined_child_tree(staging_dir(store.root_dir), handle.staging_id)?
+            } catch {
+                err => fail io_transient("abort_staged", err)
+            }
+            return btm.core.CleanupOutcome.Cleaned {
+                resource_identity: entry.handle.staging_destination_identity
+            }
+        }
+
+        let ab_path = aborted_file(store.root_dir, handle.staging_id)
+        let ab_exists = try {
+            std.sys.Fs.exists(ab_path)?
+        } catch {
+            err => fail io_transient("abort_staged", err)
+        }
+        if ab_exists {
+            let raw = try {
+                read_confined_regular_text(aborted_dir(store.root_dir), "${handle.staging_id}.json")?
+            } catch {
+                std.sys.IoError { kind, path: err_path } => fail io_transient(
+                    "abort_staged",
+                    std.sys.IoError { kind, path: err_path },
+                )
+                std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: handle.staging_id.clone()
+                    reason: "aborted handle record is not valid UTF-8"
+                }
+            }
+            let prev_rec = try {
+                std.json.decode<AbortedHandleRecord>(raw)?
+            } catch {
+                err => fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: handle.staging_id.clone()
+                    reason: "failed to decode aborted handle record: $err"
+                }
+            }
+            let prev = prev_rec.handle
+            if prev != handle || prev.holder_id != fencing.holder_id {
+                fail btm.core.AdapterError.OwnershipMismatch {
+                    resource_identity: prev.staging_destination_identity
+                    reason: "forged or foreign handle on already-aborted staging entry"
+                }
+            }
+            if prev.staging_generation != fencing.generation {
+                fail btm.core.AdapterError.StaleGeneration {
+                    target_identity: fencing.target_identity.clone()
+                    expected: fencing.generation
+                    actual: prev.staging_generation
+                }
+            }
+            return btm.core.CleanupOutcome.AlreadyCleaned {
+                resource_identity: prev.staging_destination_identity
+            }
+        }
+
+        fail btm.core.AdapterError.NotFound { resource: handle.staging_id.clone() }
+    }
+
+    fn reconcile_on_startup(
+        fencing: btm.core.FencingToken,
+    ) -> Vec<btm.core.ReconcileOutcome> fails { btm.core.AdapterError } {
+        verify_store_identity_before_lock(store, "reconcile_on_startup")?
+        let lock = acquire_store_lock(store.root_dir, "reconcile_on_startup")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        // Clean ONLY demonstrably BTM-owned regular `AtomicFile` sibling temp files
+        // matching `.<known-store-file>.blood-tmp-<pid>-<nonce>` in directories where
+        // `AtomicFile` actually writes (NEVER touching `claims/`, `checkpoints/blobs/`,
+        // `staging/` top level, or any foreign `*.blood-tmp-*` backup!).
+        clean_owned_tmp_files_in_dir(meta_dir(store.root_dir), .StoreMeta)
+        clean_owned_tmp_files_in_dir(checkpoints_dir(store.root_dir), .CheckpointRecord)
+        clean_owned_tmp_files_in_dir(durable_dir(store.root_dir), .DurableAck)
+        clean_owned_tmp_files_in_dir(uncertain_dir(store.root_dir), .CheckpointMarker)
+        clean_owned_tmp_files_in_dir(pending_deletes_dir(store.root_dir), .CheckpointMarker)
+        clean_owned_tmp_files_in_dir(claims_dir(store.root_dir), .PublishClaim)
+        clean_owned_tmp_files_in_dir(aborted_dir(store.root_dir), .AbortedRecord)
+
+        let synced_ids: Vec<bdev.contract.CheckpointId> = []
+        let synced_seen: Set<str> = Set.new()
+        let inspect_ids: Vec<bdev.contract.CheckpointId> = []
+        let inspect_seen: Set<str> = Set.new()
+        let inspect_reasons: Vec<str> = []
+
+        // ====================================================================
+        // PHASE A: Read-Only Full Verification & Graph Validation
+        //          (ZERO mutations, promotions, or deletions before complete check)
+        // ====================================================================
+
+        let ambiguous_records = false
+        let in_flight_declared_blobs: Map<str, Vec<str>> = Map.new()
+        let in_flight_conflict_ids: Set<str> = Set.new()
+        let valid_claims_by_cp: Map<str, PublishClaimRecord> = Map.new()
+        let folded_exact_spelling: Map<str, str> = Map.new()
+        let folded_case_conflicts: Set<str> = Set.new()
+
+        // A.0 Inspect `meta/`, `aborted/`, and `claims/` for any foreign/unrecognized entries.
+        //     Preserve EVERY unrecognized entry byte-for-byte and report `NeedsManualInspection`.
+        let meta_names = list_sorted_names(meta_dir(store.root_dir), "reconcile_meta")?
+        for mname in meta_names {
+            if mname == "store_meta.json" {
+                continue
+            }
+            ambiguous_records = true
+            add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_meta" })
+            inspect_reasons.push("unrecognized entry '$mname' in meta directory")
+        }
+
+        let ab_dir = aborted_dir(store.root_dir)
+        let aborted_names = list_sorted_names(ab_dir, "reconcile_aborted")?
+        for abname in aborted_names {
+            let valid_ab = abname.ends_with(".json")
+                && abname.len() > 5
+                && is_valid_disk_staging_id(abname[0..(abname.len() - 5)].clone())
+                && is_regular_file_entry(ab_dir, abname)
+            if !valid_ab {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_aborted" })
+                inspect_reasons.push("unrecognized entry '$abname' in aborted directory")
+            }
+        }
+
+        let cl_dir = claims_dir(store.root_dir)
+        let claim_names = list_sorted_names(cl_dir, "reconcile_claims")?
+        let valid_claim_names: Vec<str> = []
+        let seen_lower_claims: Set<str> = Set.new()
+        for cname in claim_names {
+            if is_claim_blood_tmp_name(cname) && is_regular_file_entry(cl_dir, cname) {
+                continue
+            }
+            if !cname.ends_with(".claim") || cname.len() <= 6 {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_claim" })
+                inspect_reasons.push("unrecognized entry '$cname' in claims directory")
+                continue
+            }
+            let cstem = cname[0..(cname.len() - 6)].clone()
+            if !bdev.contract.is_valid_prefixed_id(cstem, "cp_") {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_claim" })
+                inspect_reasons.push("invalid checkpoint ID in publish claim '$cname'")
+                continue
+            }
+            let c_cp_id = bdev.contract.CheckpointId { value: cstem.clone() }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                cstem,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "claims",
+            )
+            if !seen_lower_claims.insert(ascii_to_lower(cstem)) {
+                ambiguous_records = true
+                let _ = in_flight_conflict_ids.insert(cstem.clone())
+                let _ = in_flight_declared_blobs.remove(cstem)
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, c_cp_id)
+                inspect_reasons.push("case-insensitive publish claim collision on '$cstem'")
+                continue
+            }
+            match inspect_publish_claim(store.root_dir, cstem)? {
+                .Absent => ()
+                .Corrupt { reason } => {
+                    ambiguous_records = true
+                    let _ = in_flight_conflict_ids.insert(cstem.clone())
+                    let _ = in_flight_declared_blobs.remove(cstem)
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, c_cp_id)
+                    inspect_reasons.push(reason)
+                }
+                .Valid { claim } => {
+                    if claim.generation > meta.current_generation {
+                        ambiguous_records = true
+                        let _ = in_flight_conflict_ids.insert(cstem.clone())
+                        let _ = in_flight_declared_blobs.remove(cstem)
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, c_cp_id)
+                        inspect_reasons.push("publish claim for '$cstem' generation ${claim.generation} exceeds store generation ${meta.current_generation}")
+                    } else {
+                        valid_claim_names.push(cname.clone())
+                        valid_claims_by_cp.insert(cstem.clone(), claim.clone())
+                        in_flight_declared_blobs.insert(cstem, claim.declared_blobs)
+                    }
+                }
+            }
+        }
+
+        let cp_dir = checkpoints_dir(store.root_dir)
+        let cp_dir_names = list_sorted_names(cp_dir, "reconcile_checkpoints")?
+        let valid_records: Map<str, btm.core.HistoryRecord> = Map.new()
+        let raw_uncertain_in_json: Set<str> = Set.new()
+        let valid_durable_acks: Set<str> = Set.new()
+        let uncertain_candidates: Set<str> = Set.new()
+        let stale_deleted_markers: Vec<str> = []
+        let stale_deleted_marker_set: Set<str> = Set.new()
+        let record_keys_on_disk: Set<str> = Set.new()
+        let referenced_blob_buckets: Set<str> = Set.new()
+        let referenced_blob_buckets_lower: Map<str, str> = Map.new()
+        let seen_lower_cp_ids: Set<str> = Set.new()
+
+        // A.1 Scan all checkpoint records in `checkpoints/`.
+        for fname in cp_dir_names {
+            if fname == "blobs"
+                || (is_checkpoint_record_blood_tmp_name(fname) && is_regular_file_entry(cp_dir, fname))
+            {
+                continue
+            }
+            if !fname.ends_with(".json") || fname.len() <= 5 {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_entry" })
+                inspect_reasons.push("unexpected file '$fname' in checkpoints directory")
+                continue
+            }
+            let stem = fname[0..(fname.len() - 5)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_entry" })
+                inspect_reasons.push("invalid checkpoint filename '$fname'")
+                continue
+            }
+            let cp_id = bdev.contract.CheckpointId { value: stem.clone() }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                stem,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "checkpoints",
+            )
+            let _ = record_keys_on_disk.insert(stem.clone())
+            let _ = referenced_blob_buckets.insert(stem.clone())
+            let stem_lower = ascii_to_lower(stem)
+            if referenced_blob_buckets_lower.lookup(stem_lower) is .None {
+                referenced_blob_buckets_lower.insert(stem_lower.clone(), stem.clone())
+            }
+
+            if !seen_lower_cp_ids.insert(stem_lower) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                inspect_reasons.push("case-insensitive checkpoint filename collision on '$stem'")
+                continue
+            }
+
+            // Read raw JSON first so even a misnamed file (e.g., A.json renamed to B.json)
+            // preserves its parsed manifest.checkpoint_id in `referenced_blob_buckets`!
+            let raw_opt: Option<str> = try {
+                .Some(read_confined_regular_text(checkpoints_dir(store.root_dir), fname)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None
+            }
+            let .Some(raw_text) = raw_opt else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                inspect_reasons.push("checkpoint '$stem' unreadable, symlinked, or non-UTF-8")
+                continue
+            }
+            let raw_dec_res = try std.json.decode<btm.core.HistoryRecord>(raw_text)
+            if raw_dec_res is .Ok(raw_rec) {
+                let raw_cp_id = raw_rec.manifest.checkpoint_id.value
+                register_folded_cp_id(
+                    mut folded_exact_spelling,
+                    mut folded_case_conflicts,
+                    raw_cp_id,
+                    mut ambiguous_records,
+                    mut inspect_ids,
+                    mut inspect_seen,
+                    mut inspect_reasons,
+                    "checkpoints manifest",
+                )
+                let _ = referenced_blob_buckets.insert(raw_cp_id.clone())
+                let raw_lower = ascii_to_lower(raw_cp_id)
+                if referenced_blob_buckets_lower.lookup(raw_lower) is .None {
+                    referenced_blob_buckets_lower.insert(raw_lower, raw_cp_id.clone())
+                }
+                if raw_rec.durability_uncertain {
+                    let _ = raw_uncertain_in_json.insert(stem.clone())
+                }
+            } else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                inspect_reasons.push("checkpoint '$stem' failed JSON decode")
+                continue
+            }
+
+            let rec_res: Result<Option<btm.core.HistoryRecord>, btm.core.AdapterError> = try {
+                Result.Ok(load_verified_record(store.root_dir, cp_id, meta)?)
+            } catch {
+                err => Result.Err(err)
+            }
+            match rec_res {
+                .Ok(.Some(rec)) => {
+                    let blob_errs = if !rec.deleted {
+                        verify_confined_blobs(published_blobs_root(store.root_dir), stem, rec.manifest)
+                    } else {
+                        []
+                    }
+                    if !blob_errs.is_empty() {
+                        ambiguous_records = true
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                        inspect_reasons.push("published checkpoint '$stem' failed artifact SHA-256 verification")
+                        continue
+                    }
+                    let ack_state = check_durable_ack(
+                        store.root_dir,
+                        cp_id,
+                        rec.manifest.manifest_digest,
+                        rec.generation,
+                    )?
+                    if ack_state is .Valid {
+                        let _ = valid_durable_acks.insert(stem.clone())
+                    }
+                    if rec.deleted {
+                        if raw_uncertain_in_json.contains(stem) || !(ack_state is .Valid) {
+                            ambiguous_records = true
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                            inspect_reasons.push("deleted checkpoint '$stem' lacks a valid durable ack or has durability_uncertain in JSON")
+                            continue
+                        }
+                        // If a verified deleted tombstone shows `durability_uncertain == true`,
+                        // it is solely because a stale `uncertain/<stem>.marker` exists on disk;
+                        // Phase A.3 verifies its 4-field binding into `stale_deleted_markers`
+                        // without ever re-attaching the deleted child to its parent!
+                    } else if rec.durability_uncertain {
+                        let _ = uncertain_candidates.insert(stem.clone())
+                    }
+                    valid_records.insert(stem.clone(), rec)
+                }
+                .Ok(.None) => ()
+                .Err(err) => {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                    inspect_reasons.push("checkpoint '$stem' failed integrity/identity verification: $err")
+                }
+            }
+        }
+
+        // A.2 Inspect all `durable/*.ack` files for corruption, case collisions, generation
+        //     bounds, or orphan acks without records.
+        let dur_dir = durable_dir(store.root_dir)
+        let ack_names = list_sorted_names(dur_dir, "reconcile_durable_acks")?
+        let seen_lower_acks: Set<str> = Set.new()
+        for aname in ack_names {
+            if is_durable_ack_blood_tmp_name(aname) && is_regular_file_entry(dur_dir, aname) {
+                continue
+            }
+            if !aname.ends_with(".ack") || aname.len() <= 4 {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_ack" })
+                inspect_reasons.push("unexpected file '$aname' in durable ack directory")
+                continue
+            }
+            let stem = aname[0..(aname.len() - 4)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_ack" })
+                inspect_reasons.push("invalid durable ack filename '$aname'")
+                continue
+            }
+            let _ = referenced_blob_buckets.insert(stem.clone())
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                stem,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "durable",
+            )
+            let ack_lower = ascii_to_lower(stem)
+            if referenced_blob_buckets_lower.lookup(ack_lower) is .None {
+                referenced_blob_buckets_lower.insert(ack_lower.clone(), stem.clone())
+            }
+            let ack_cp_id = bdev.contract.CheckpointId { value: stem.clone() }
+            if !seen_lower_acks.insert(ack_lower) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, ack_cp_id)
+                inspect_reasons.push("case-insensitive durable ack filename collision on '$stem'")
+                continue
+            }
+            let ack_raw_opt: Option<str> = try {
+                .Some(read_confined_regular_text(durable_dir(store.root_dir), aname)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None
+            }
+            let .Some(ack_raw) = ack_raw_opt else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, ack_cp_id)
+                inspect_reasons.push("unreadable durable ack '$aname'")
+                continue
+            }
+            let .Ok(ack) = (try std.json.decode<DurableAckRecord>(ack_raw)) else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, ack_cp_id)
+                inspect_reasons.push("malformed durable ack '$aname'")
+                continue
+            }
+            if ack.checkpoint_id.value != stem
+                || ack.generation == 0
+                || ack.generation > meta.current_generation
+            {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, ack_cp_id)
+                inspect_reasons.push("durable ack '$aname' has mismatched checkpoint_id or out-of-bounds generation")
+                continue
+            }
+            if !record_keys_on_disk.contains(stem) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, ack_cp_id)
+                inspect_reasons.push("durable ack exists for missing checkpoint record '$stem'")
+            }
+        }
+
+        // A.3 Inspect and strictly cross-verify ALL `uncertain/*.marker` files BEFORE promotion!
+        let unc_dir = uncertain_dir(store.root_dir)
+        let unc_marker_names = list_sorted_names(unc_dir, "reconcile_uncertain")?
+        let orphan_valid_markers: Vec<str> = []
+        let valid_markers_for_records: Set<str> = Set.new()
+        let seen_lower_markers: Set<str> = Set.new()
+        for mname in unc_marker_names {
+            if is_cp_marker_blood_tmp_name(mname) && is_regular_file_entry(unc_dir, mname) {
+                continue
+            }
+            if !mname.ends_with(".marker") || mname.len() <= 7 {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_marker" })
+                inspect_reasons.push("unexpected file '$mname' in uncertain marker directory")
+                continue
+            }
+            let stem = mname[0..(mname.len() - 7)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_marker" })
+                inspect_reasons.push("invalid checkpoint ID in uncertain marker '$mname'")
+                continue
+            }
+            let cp_id = bdev.contract.CheckpointId { value: stem.clone() }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                stem,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "uncertain",
+            )
+            let marker_lower = ascii_to_lower(stem)
+            if record_keys_on_disk.contains(stem) {
+                let _ = referenced_blob_buckets.insert(stem.clone())
+                if referenced_blob_buckets_lower.lookup(marker_lower) is .None {
+                    referenced_blob_buckets_lower.insert(marker_lower.clone(), stem.clone())
+                }
+            }
+            if !seen_lower_markers.insert(marker_lower.clone()) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                inspect_reasons.push("case-insensitive uncertain marker collision on '$stem'")
+                let _ = valid_records.remove(stem)
+                let _ = uncertain_candidates.remove(stem)
+                continue
+            }
+            match inspect_uncertain_marker(store.root_dir, stem)? {
+                .Absent => ()
+                .Corrupt { reason } => {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                    inspect_reasons.push(reason)
+                    let _ = valid_records.remove(stem)
+                    let _ = uncertain_candidates.remove(stem)
+                }
+                .Valid { marker } => {
+                    if marker.generation > meta.current_generation {
+                        ambiguous_records = true
+                        let _ = in_flight_conflict_ids.insert(stem.clone())
+                        let _ = in_flight_declared_blobs.remove(stem)
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                        inspect_reasons.push("uncertainty marker for '$stem' generation ${marker.generation} exceeds store generation ${meta.current_generation}")
+                        let _ = valid_records.remove(stem)
+                        let _ = uncertain_candidates.remove(stem)
+                    } else if !record_keys_on_disk.contains(stem) {
+                        if in_flight_conflict_ids.contains(stem) || folded_case_conflicts.contains(marker_lower) {
+                            ambiguous_records = true
+                            let _ = in_flight_conflict_ids.insert(stem.clone())
+                            let _ = in_flight_declared_blobs.remove(stem)
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                        } else if valid_claims_by_cp.lookup(stem) is .Some(claim) {
+                            if claim.declared_blobs != marker.declared_blobs
+                                || claim.manifest_digest != marker.manifest_digest
+                                || claim.generation != marker.generation
+                            {
+                                ambiguous_records = true
+                                let _ = in_flight_conflict_ids.insert(stem.clone())
+                                let _ = in_flight_declared_blobs.remove(stem)
+                                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                                inspect_reasons.push("publish claim and uncertainty marker for '$stem' disagree on declared_blobs or publish metadata")
+                            } else {
+                                orphan_valid_markers.push(stem)
+                            }
+                        } else {
+                            in_flight_declared_blobs.insert(stem.clone(), marker.declared_blobs)
+                            orphan_valid_markers.push(stem)
+                        }
+                    } else if valid_records.lookup(stem) is .Some(rec) {
+                        // Strict 5-field binding check: checkpoint_id, manifest_digest,
+                        // parent_checkpoint_id, generation, AND declared_blobs MUST all match!
+                        if marker.checkpoint_id != rec.manifest.checkpoint_id
+                            || marker.manifest_digest != rec.manifest.manifest_digest
+                            || marker.parent_checkpoint_id != rec.parent_checkpoint_id
+                            || marker.generation != rec.generation
+                            || marker.declared_blobs != declared_blob_filenames(rec.manifest)
+                        {
+                            ambiguous_records = true
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                            inspect_reasons.push("uncertainty marker for '$stem' diverges from persisted checkpoint record metadata")
+                            let _ = valid_records.remove(stem)
+                            let _ = uncertain_candidates.remove(stem)
+                        } else if rec.deleted {
+                            if valid_durable_acks.contains(stem) && !raw_uncertain_in_json.contains(stem) {
+                                if stale_deleted_marker_set.insert(stem.clone()) {
+                                    stale_deleted_markers.push(stem)
+                                }
+                            } else {
+                                ambiguous_records = true
+                                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                                inspect_reasons.push("deleted checkpoint '$stem' with uncertainty marker lacks valid durable ack")
+                                let _ = valid_records.remove(stem)
+                            }
+                        } else {
+                            let _ = valid_markers_for_records.insert(stem.clone())
+                            let _ = uncertain_candidates.insert(stem)
+                        }
+                    } else {
+                        // Record on disk already failed verification; never delete marker or promote.
+                        ambiguous_records = true
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                    }
+                }
+            }
+        }
+
+        // Cross-check any leftover publish claims whose checkpoint record already exists on disk.
+        let claim_keys: Vec<str> = []
+        for ck in valid_claims_by_cp.keys_view() {
+            claim_keys.push(ck.clone())
+        }
+        sort_strings(mut claim_keys)
+        for cstem in claim_keys {
+            if !record_keys_on_disk.contains(cstem) {
+                continue
+            }
+            let .Some(claim) = valid_claims_by_cp.lookup(cstem) else {
+                continue
+            }
+            let c_cp_id = bdev.contract.CheckpointId { value: cstem.clone() }
+            if valid_records.lookup(cstem) is .Some(rec) {
+                if claim.checkpoint_id != rec.manifest.checkpoint_id
+                    || claim.manifest_digest != rec.manifest.manifest_digest
+                    || claim.generation != rec.generation
+                    || claim.declared_blobs != declared_blob_filenames(rec.manifest)
+                {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, c_cp_id)
+                    inspect_reasons.push("publish claim for '$cstem' diverges from persisted checkpoint record metadata")
+                    let _ = valid_records.remove(cstem)
+                    let _ = uncertain_candidates.remove(cstem)
+                }
+            } else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, c_cp_id)
+            }
+        }
+
+        // A.4 Inspect and verify all `pending_deletes/*.marker` files!
+        let pdel_dir = pending_deletes_dir(store.root_dir)
+        let pending_names = list_sorted_names(pdel_dir, "reconcile_pending_deletes")?
+        let valid_pending_deletes: Vec<(str, PendingDeleteMarker)> = []
+        for pname in pending_names {
+            if is_cp_marker_blood_tmp_name(pname) && is_regular_file_entry(pdel_dir, pname) {
+                continue
+            }
+            if !pname.ends_with(".marker") || pname.len() <= 7 {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_del" })
+                inspect_reasons.push("unexpected file '$pname' in pending_deletes directory")
+                continue
+            }
+            let child_stem = pname[0..(pname.len() - 7)].clone()
+            if !bdev.contract.is_valid_prefixed_id(child_stem, "cp_") {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_corrupt_del" })
+                inspect_reasons.push("invalid checkpoint ID in pending_deletes marker '$pname'")
+                continue
+            }
+            let child_cp_id = bdev.contract.CheckpointId { value: child_stem.clone() }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                child_stem,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "pending_deletes",
+            )
+            let raw_opt: Option<str> = try {
+                .Some(read_confined_regular_text(pending_deletes_dir(store.root_dir), pname)?)
+            } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => .None
+            }
+            let .Some(raw) = raw_opt else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, child_cp_id)
+                inspect_reasons.push("unreadable pending_deletes marker '$pname'")
+                continue
+            }
+            let .Ok(marker) = (try std.json.decode<PendingDeleteMarker>(raw)) else {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, child_cp_id)
+                inspect_reasons.push("malformed pending_deletes marker '$pname'")
+                continue
+            }
+            if marker.child_checkpoint_id.value != child_stem
+                || !bdev.contract.is_valid_prefixed_id(marker.parent_checkpoint_id.value, "cp_")
+                || marker.parent_checkpoint_id.value == child_stem
+                || marker.generation == 0
+                || marker.generation > meta.current_generation
+            {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, child_cp_id)
+                inspect_reasons.push("invalid fields or out-of-bounds generation in pending_deletes marker '$pname'")
+                continue
+            }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                marker.parent_checkpoint_id.value,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "pending_deletes parent",
+            )
+            if valid_records.lookup(child_stem) is .Some(child_rec) {
+                if child_rec.parent_checkpoint_id != .Some(marker.parent_checkpoint_id.clone()) {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, child_cp_id)
+                    inspect_reasons.push("pending_deletes marker '$child_stem' parent mismatch")
+                    continue
+                }
+            }
+            valid_pending_deletes.push((child_stem, marker))
+        }
+
+        // A.5 Determine topological promotion order for valid uncertain candidates (read-only).
+        let sorted_uncertain: Vec<str> = []
+        for k in uncertain_candidates.items_view() {
+            sorted_uncertain.push(k.clone())
+        }
+        sort_strings(mut sorted_uncertain)
+
+        let planned_promote_order: Vec<str> = []
+        let planned_promote_set: Set<str> = Set.new()
+        let remaining_unc = sorted_uncertain
+        let max_passes = remaining_unc.len() + 1
+        let pass: u64 = 0
+        while pass < max_passes && !remaining_unc.is_empty() {
+            let progress = false
+            let next_round: Vec<str> = []
+            for key in remaining_unc {
+                if inspect_seen.contains(key) {
+                    continue
+                }
+                let .Some(rec) = valid_records.lookup(key) else {
+                    continue
+                }
+                let parent_ready = if rec.parent_checkpoint_id is .Some(pid) {
+                    if inspect_seen.contains(pid.value) {
+                        false
+                    } else if valid_records.lookup(pid.value) is .Some(prec) {
+                        let parent_still_unc = uncertain_candidates.contains(pid.value)
+                            && !planned_promote_set.contains(pid.value)
+                        !prec.deleted && !prec.expired && !parent_still_unc
+                    } else {
+                        false
+                    }
+                } else {
+                    true
+                }
+                if !parent_ready {
+                    next_round.push(key.clone())
+                    continue
+                }
+                planned_promote_order.push(key.clone())
+                let _ = planned_promote_set.insert(key.clone())
+                progress = true
+            }
+            remaining_unc = next_round
+            if !progress {
+                break
+            }
+            pass += 1
+        }
+        for key in remaining_unc {
+            ambiguous_records = true
+            add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: key.clone() })
+            inspect_reasons.push("durability-uncertain checkpoint '$key' has missing, invalid, or corrupt parent checkpoint")
+        }
+
+        // A.6 Project post-reconcile graph in memory and validate ALL reciprocal parent/dependent
+        //     edges BEFORE any promotion, ack write, or marker removal!
+        let projected: Map<str, btm.core.HistoryRecord> = Map.new()
+        for k in valid_records.keys_view() {
+            if valid_records.lookup(k) is .Some(r) {
+                if planned_promote_set.contains(k) || stale_deleted_marker_set.contains(k) {
+                    projected.insert(k.clone(), btm.core.HistoryRecord { durability_uncertain: false, ..r })
+                } else {
+                    projected.insert(k.clone(), r)
+                }
+            }
+        }
+        // Apply projected pending deletes on parent dependent_checkpoints.
+        for item in valid_pending_deletes {
+            let (child_stem, marker) = item
+            if projected.lookup(child_stem) is .Some(child_rec) && child_rec.deleted {
+                if projected.lookup(marker.parent_checkpoint_id.value) is .Some(parent_rec) {
+                    projected.insert(
+                        marker.parent_checkpoint_id.value.clone(),
+                        remove_dep_in_memory(parent_rec, child_rec.manifest.checkpoint_id),
+                    )
+                }
+            }
+        }
+        // Apply projected uncertain child backrefs on parent dependent_checkpoints.
+        for key in planned_promote_order {
+            if projected.lookup(key) is .Some(rec) {
+                if rec.parent_checkpoint_id is .Some(pid) {
+                    if projected.lookup(pid.value) is .Some(parent_rec) {
+                        projected.insert(
+                            pid.value.clone(),
+                            add_dep_in_memory(parent_rec, rec.manifest.checkpoint_id),
+                        )
+                    }
+                }
+            }
+        }
+
+        // Verify reciprocal graph invariants across every non-uncertain projected record.
+        let projected_keys: Vec<str> = []
+        for k in projected.keys_view() {
+            projected_keys.push(k.clone())
+        }
+        sort_strings(mut projected_keys)
+        for key in projected_keys {
+            let .Some(rec) = projected.lookup(key) else { continue }
+            if rec.durability_uncertain {
+                continue
+            }
+            let cp_id = rec.manifest.checkpoint_id
+            if rec.parent_checkpoint_id is .Some(pid) {
+                if pid.value == key {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                    inspect_reasons.push("checkpoint '$key' is self-referential")
+                } else {
+                    match projected.lookup(pid.value) {
+                        .None => {
+                            ambiguous_records = true
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                            inspect_reasons.push("checkpoint '$key' references missing/corrupt parent '${pid.value}'")
+                        }
+                        .Some(parent_rec) => {
+                            if !rec.deleted {
+                                if parent_rec.deleted {
+                                    ambiguous_records = true
+                                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                                    inspect_reasons.push("active child '$key' references deleted parent '${pid.value}'")
+                                }
+                                let has_backref = for d in parent_rec.dependent_checkpoints {
+                                    if d.value == key {
+                                        break true
+                                    }
+                                } else {
+                                    false
+                                }
+                                if !has_backref {
+                                    ambiguous_records = true
+                                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                                    inspect_reasons.push("parent '${pid.value}' missing reciprocal dependent entry for child '$key'")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if rec.deleted && !rec.dependent_checkpoints.is_empty() {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                inspect_reasons.push("deleted checkpoint '$key' still lists active dependent_checkpoints")
+            }
+            let seen_deps: Set<str> = Set.new()
+            for dep in rec.dependent_checkpoints {
+                if dep.value == key || !seen_deps.insert(dep.value.clone()) {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                    inspect_reasons.push("invalid or duplicate dependent_checkpoints entry '${dep.value}' on '$key'")
+                    continue
+                }
+                match projected.lookup(dep.value) {
+                    .None => {
+                        ambiguous_records = true
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                        inspect_reasons.push("parent '$key' lists missing/corrupt dependent '${dep.value}'")
+                    }
+                    .Some(child_rec) => {
+                        let parent_matches = if child_rec.parent_checkpoint_id is .Some(cpid) {
+                            cpid.value == key
+                        } else {
+                            false
+                        }
+                        if child_rec.deleted || !parent_matches {
+                            ambiguous_records = true
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, cp_id)
+                            inspect_reasons.push("dependent '${dep.value}' does not reciprocally reference active parent '$key'")
+                        }
+                    }
+                }
+            }
+        }
+
+        // A.7 Inspect `checkpoints/blobs/` for foreign entries, ASCII case-insensitive
+        //     collisions, case-spelling ambiguity, and strictly BTM-owned interrupted-publish
+        //     orphan blob directories BEFORE filtering promotable records or cleaning anything!
+        let blobs_root = published_blobs_root(store.root_dir)
+        let blob_bucket_names = list_sorted_names(blobs_root, "reconcile_blobs")?
+        let seen_blob_dirs_lower: Set<str> = Set.new()
+        let removable_orphan_blob_dirs: Vec<str> = []
+        let removable_orphan_expected: Map<str, Vec<str>> = Map.new()
+        for bname in blob_bucket_names {
+            let bpath = published_blobs_dir(store.root_dir, bname)
+            let blower = ascii_to_lower(bname)
+            if referenced_blob_buckets_lower.lookup(blower) is .Some(exact_ref) && exact_ref != bname {
+                ambiguous_records = true
+                let cid = if bdev.contract.is_valid_prefixed_id(exact_ref, "cp_") {
+                    bdev.contract.CheckpointId { value: exact_ref.clone() }
+                } else {
+                    bdev.contract.CheckpointId { value: "cp_corrupt_blob" }
+                }
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, cid)
+                inspect_reasons.push("published blob directory '$bname' differs in ASCII case from referenced checkpoint '$exact_ref'")
+                continue
+            }
+            let is_real_cp_dir = bdev.contract.is_valid_prefixed_id(bname, "cp_")
+                && (try verify_real_dir(bpath)).is_ok()
+            if !is_real_cp_dir {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_blob" })
+                inspect_reasons.push("unrecognized entry '$bname' in checkpoints/blobs directory")
+                continue
+            }
+            if !seen_blob_dirs_lower.insert(blower.clone()) {
+                ambiguous_records = true
+                let _ = folded_case_conflicts.insert(blower.clone())
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: bname.clone() })
+                inspect_reasons.push("case-insensitive collision among published blob directories on '$bname'")
+                continue
+            }
+            register_folded_cp_id(
+                mut folded_exact_spelling,
+                mut folded_case_conflicts,
+                bname,
+                mut ambiguous_records,
+                mut inspect_ids,
+                mut inspect_seen,
+                mut inspect_reasons,
+                "checkpoints/blobs",
+            )
+            if folded_case_conflicts.contains(blower) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: bname.clone() })
+                continue
+            }
+            if !referenced_blob_buckets.contains(bname)
+                && (referenced_blob_buckets_lower.lookup(blower) is .None)
+            {
+                // ONLY classify an unreferenced `checkpoints/blobs/<cp_id>/` directory as a
+                // cleanable orphan when verified, non-conflicting publish ownership evidence
+                // (`claims/<cp_id>.claim` and/or `uncertain/<cp_id>.marker`) supplies an exact
+                // `declared_blobs` list AND every entry in the directory matches `declared_blobs`!
+                if !in_flight_conflict_ids.contains(bname)
+                    && !folded_case_conflicts.contains(blower)
+                    && in_flight_declared_blobs.lookup(bname) is .Some(expected_blobs)
+                    && blob_dir_matches_declared_blobs(bpath, expected_blobs)
+                {
+                    removable_orphan_blob_dirs.push(bname.clone())
+                    removable_orphan_expected.insert(bname.clone(), expected_blobs)
+                } else {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: bname.clone() })
+                    inspect_reasons.push("unreferenced directory '$bname' in checkpoints/blobs lacks verified declared_blobs ownership or contains undeclared/foreign files")
+                }
+            } else if valid_records.lookup(bname) is .Some(rec) {
+                if !blob_dir_matches_manifest(bpath, rec.manifest) {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: bname.clone() })
+                    inspect_reasons.push("published blob directory '$bname' contains undeclared, foreign, or non-regular entries")
+                }
+            } else if !is_strict_btm_blob_dir(bpath) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: bname.clone() })
+                inspect_reasons.push("published blob directory '$bname' contains unrecognized or non-blob entries")
+            }
+        }
+
+        // Filter final promotable set: refuse to promote any record (or child of a parent)
+        // that failed reciprocal graph validation or cross-directory case-spelling checks!
+        let safe_promote_order: Vec<str> = []
+        let safe_promote_set: Set<str> = Set.new()
+        for key in planned_promote_order {
+            if inspect_seen.contains(key) || folded_case_conflicts.contains(ascii_to_lower(key)) {
+                continue
+            }
+            let .Some(rec) = valid_records.lookup(key) else {
+                continue
+            }
+            let parent_blocked = if rec.parent_checkpoint_id is .Some(pid) {
+                inspect_seen.contains(pid.value)
+                    || folded_case_conflicts.contains(ascii_to_lower(pid.value))
+                    || (uncertain_candidates.contains(pid.value) && !safe_promote_set.contains(pid.value))
+            } else {
+                false
+            }
+            if parent_blocked {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, rec.manifest.checkpoint_id)
+                inspect_reasons.push("refusing to promote '$key' because parent checkpoint requires manual inspection")
+                continue
+            }
+            safe_promote_order.push(key.clone())
+            let _ = safe_promote_set.insert(key.clone())
+        }
+
+        // ====================================================================
+        // PHASE B: Safe Durable Mutations for Validated Candidates Only
+        // ====================================================================
+
+        // B.1 Complete validated pending child deletes, UNCONDITIONALLY syncing `checkpoints/`
+        //     BEFORE removing `pending_deletes/<child>.marker` (P1.2)!
+        for item in valid_pending_deletes {
+            let (child_stem, marker) = item
+            if inspect_seen.contains(child_stem)
+                || inspect_seen.contains(marker.parent_checkpoint_id.value)
+                || folded_case_conflicts.contains(ascii_to_lower(child_stem))
+                || folded_case_conflicts.contains(ascii_to_lower(marker.parent_checkpoint_id.value))
+            {
+                continue
+            }
+            let ppath = pending_delete_marker_file(store.root_dir, child_stem)
+            if valid_records.lookup(child_stem) is .Some(child_rec) && child_rec.deleted {
+                if valid_records.lookup(marker.parent_checkpoint_id.value) is .Some(_) {
+                    let _ = remove_dependent_from_parent(
+                        store.root_dir,
+                        marker.parent_checkpoint_id,
+                        child_rec.manifest.checkpoint_id,
+                        meta,
+                        "reconcile_pending_delete",
+                    )?
+                }
+                // Always sync `checkpoints/` even if parent edit was already visible before crash!
+                try {
+                    sync_dir(checkpoints_dir(store.root_dir))?
+                    remove_file_durable(pending_deletes_dir(store.root_dir), ppath)?
+                } catch {
+                    err => fail io_transient("reconcile_pending_delete_sync", err)
+                }
+                add_unique_cp_id(mut synced_ids, mut synced_seen, marker.parent_checkpoint_id)
+            } else {
+                // Child delete never landed on disk; ensure `checkpoints/` is synced then drop orphan intent.
+                try {
+                    sync_dir(checkpoints_dir(store.root_dir))?
+                    remove_file_durable(pending_deletes_dir(store.root_dir), ppath)?
+                } catch {
+                    err => fail io_transient("reconcile_pending_delete_clean", err)
+                }
+            }
+        }
+
+        // B.2 Promote ONLY validated uncertain checkpoints (blobs + manifest + marker + graph OK).
+        for key in safe_promote_order {
+            let .Some(rec) = valid_records.lookup(key) else {
+                continue
+            }
+            let blobs_dir_path = published_blobs_dir(store.root_dir, key)
+            try {
+                if std.sys.Fs.exists(blobs_dir_path)? {
+                    verify_real_dir(blobs_dir_path)?
+                    sync_dir(blobs_dir_path)?
+                }
+                sync_dir(published_blobs_root(store.root_dir))?
+                sync_dir(checkpoints_dir(store.root_dir))?
+            } catch {
+                err => fail io_transient("reconcile_sync_dir", err)
+            }
+
+            if raw_uncertain_in_json.contains(key) {
+                let clean_rec = btm.core.HistoryRecord {
+                    durability_uncertain: false
+                    ..rec.clone()
+                }
+                save_record_durable(store.root_dir, clean_rec, "reconcile_promote")?
+            }
+
+            if rec.parent_checkpoint_id is .Some(pid) {
+                add_dependent_to_parent(
+                    store.root_dir,
+                    pid,
+                    rec.manifest.checkpoint_id,
+                    meta,
+                    "reconcile_parent_dep",
+                )?
+                try {
+                    sync_dir(checkpoints_dir(store.root_dir))?
+                } catch {
+                    err => fail io_transient("reconcile_parent_sync", err)
+                }
+            }
+
+            // Guarantee an uncertainty marker is durably present on disk BEFORE committing
+            // `durable/<key>.ack` (P1.2), so a `/durable` `SyncDir` failure can NEVER leave
+            // an unsynced ack visible without a marker blocking reads/mutations!
+            let mpath = uncertain_marker_file(store.root_dir, key)
+            if !valid_markers_for_records.contains(key) {
+                let guard_marker_json = std.json.encode(UncertainPublishMarker {
+                    checkpoint_id: rec.manifest.checkpoint_id.clone()
+                    manifest_digest: rec.manifest.manifest_digest.clone()
+                    parent_checkpoint_id: rec.parent_checkpoint_id.clone()
+                    generation: rec.generation
+                    declared_blobs: declared_blob_filenames(rec.manifest)
+                })
+                try {
+                    atomic_write_durable_text(mpath, guard_marker_json)?
+                } catch {
+                    err => fail io_transient("reconcile_guard_marker", err)
+                }
+            }
+
+            // Step 1 of promotion finalization (P1.2): commit positive durability ack
+            // `durable/<key>.ack` (fsync + rename + sync_dir(durable/)) WHILE
+            // `uncertain/<key>.marker` STILL EXISTS DURABLY ON DISK!
+            let ack_json = std.json.encode(DurableAckRecord {
+                checkpoint_id: rec.manifest.checkpoint_id.clone()
+                manifest_digest: rec.manifest.manifest_digest.clone()
+                generation: rec.generation
+            })
+            try {
+                atomic_write_durable_text(durable_ack_file(store.root_dir, key), ack_json)?
+            } catch {
+                err => fail io_transient("reconcile_write_ack", err)
+            }
+
+            // Step 2 of promotion finalization: ONLY AFTER `durable/<key>.ack` is durably
+            // synced, unlink `uncertain/<key>.marker` and sync `uncertain/`.
+            try {
+                verify_real_dir(uncertain_dir(store.root_dir))?
+                std.sys.Fs.remove(mpath)?
+            } catch {
+                err => {
+                    if !(err.kind is .NotFound) {
+                        fail io_transient("reconcile_clear_marker", err)
+                    }
+                }
+            }
+            let _ = sync_dir_best_effort(uncertain_dir(store.root_dir))
+
+            add_unique_cp_id(mut synced_ids, mut synced_seen, rec.manifest.checkpoint_id)
+        }
+
+        // B.2b Clean verified stale uncertainty markers on tombstoned checkpoints that already
+        //      have a valid `durable/<key>.ack` and passed reciprocal graph validation (P1.1),
+        //      without EVER re-attaching the deleted child to its parent's `dependent_checkpoints`.
+        for key in stale_deleted_markers {
+            if inspect_seen.contains(key) || folded_case_conflicts.contains(ascii_to_lower(key)) {
+                continue
+            }
+            let .Some(rec) = valid_records.lookup(key) else {
+                continue
+            }
+            if rec.parent_checkpoint_id is .Some(pid) {
+                if inspect_seen.contains(pid.value) || folded_case_conflicts.contains(ascii_to_lower(pid.value)) {
+                    continue
+                }
+                let .Some(parent_rec) = load_verified_record(store.root_dir, pid, meta)? else {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, rec.manifest.checkpoint_id)
+                    inspect_reasons.push("deleted checkpoint '$key' parent '${pid.value}' missing during stale marker cleanup")
+                    continue
+                }
+                let still_listed = for dep in parent_rec.dependent_checkpoints {
+                    if dep == rec.manifest.checkpoint_id {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if still_listed {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, rec.manifest.checkpoint_id)
+                    inspect_reasons.push("parent '${pid.value}' still lists deleted checkpoint '$key' during stale marker cleanup")
+                    continue
+                }
+            }
+            let mpath = uncertain_marker_file(store.root_dir, key)
+            try {
+                sync_dir(checkpoints_dir(store.root_dir))?
+                sync_dir(durable_dir(store.root_dir))?
+                remove_file_durable(uncertain_dir(store.root_dir), mpath)?
+            } catch {
+                err => fail io_transient("reconcile_clear_stale_deleted_marker", err)
+            }
+            add_unique_cp_id(mut synced_ids, mut synced_seen, rec.manifest.checkpoint_id)
+        }
+
+        // B.3 Clean ONLY proven interrupted-publish orphan `checkpoints/blobs/<cp_id>` dirs
+        //     FIRST (and durably sync `checkpoints/blobs/`) BEFORE removing ANY `uncertain/`
+        //     or `claims/` ownership markers so a crash mid-cleanup can NEVER strand an
+        //     orphan blob directory without its final ownership marker!
+        //     Even when zero orphan blob directories are currently visible on the live FS
+        //     (for example, retrying after an earlier `sync_dir(checkpoints/blobs/)` failure
+        //     left an unsynced removal), unconditionally sync `checkpoints/blobs/` whenever it
+        //     exists before removing ANY orphan `uncertain/` marker or `claims/` sentinel.
+        if !ambiguous_records && inspect_ids.is_empty() && folded_case_conflicts.is_empty() {
+            for bname in removable_orphan_blob_dirs {
+                let bpath = published_blobs_dir(store.root_dir, bname)
+                let owned_ok = if !folded_case_conflicts.contains(ascii_to_lower(bname))
+                    && removable_orphan_expected.lookup(bname) is .Some(expected_blobs)
+                {
+                    blob_dir_matches_declared_blobs(bpath, expected_blobs)
+                } else {
+                    false
+                }
+                if !owned_ok {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: bname.clone()
+                        reason: "orphan blob directory '$bname' failed declared_blobs ownership verification before cleanup"
+                    }
+                }
+                try {
+                    remove_confined_child_tree(published_blobs_root(store.root_dir), bname)?
+                } catch {
+                    err => fail io_transient("reconcile_clean_orphan_blobs", err)
+                }
+            }
+            if !removable_orphan_blob_dirs.is_empty()
+                || !orphan_valid_markers.is_empty()
+                || !valid_claim_names.is_empty()
+            {
+                let blobs_root_path = published_blobs_root(store.root_dir)
+                let blobs_root_exists = try {
+                    std.sys.Fs.exists(blobs_root_path)?
+                } catch {
+                    err => fail io_transient("reconcile_check_blobs_root", err)
+                }
+                if blobs_root_exists {
+                    try {
+                        verify_real_dir(blobs_root_path)?
+                        sync_dir(blobs_root_path)?
+                    } catch {
+                        err => fail io_transient("reconcile_sync_orphan_blobs", err)
+                    }
+                }
+            }
+
+            // B.4 ONLY AFTER `checkpoints/blobs/` is durably synced, remove valid orphan
+            //     `uncertain/<cp_id>.marker` files and verified `claims/<cp_id>.claim` records!
+            for stem in orphan_valid_markers {
+                let mpath = uncertain_marker_file(store.root_dir, stem)
+                try {
+                    remove_file_durable(uncertain_dir(store.root_dir), mpath)?
+                } catch {
+                    err => fail io_transient("reconcile_uncertain_orphan", err)
+                }
+            }
+            for cname in valid_claim_names {
+                try {
+                    remove_file_durable(claims_dir(store.root_dir), join_path(claims_dir(store.root_dir), cname))?
+                } catch {
+                    err => fail io_transient("reconcile_clean_claims", err)
+                }
+            }
+        }
+
+        // B.5 Reconcile `staging/` (P1.6 + complete directory-content ownership verification):
+        //     - Preserve any non-directory, non-`stg_`-prefixed entry, OR ANY staging directory
+        //       containing foreign/non-owned files, unexpected subdirs, or symlinks completely
+        //       untouched in place and report `NeedsManualInspection`!
+        //     - Quarantine strictly BTM-owned corrupt/malformed/colliding/future-gen `stg_*` dirs.
+        //     - Clean ONLY strictly BTM-owned valid staging dirs from fenced older generations.
+        //     - PRESERVE live current-generation valid staging dirs (`staging_generation == current`) untouched!
+        let orphan_ids: Vec<str> = []
+        let corrupt_ids: Vec<str> = []
+        let seen_lower_staging: Set<str> = Set.new()
+        let stg_dir = staging_dir(store.root_dir)
+        let staging_names = list_sorted_names(stg_dir, "reconcile_staging")?
+        let cur_meta = meta
+        for sname in staging_names {
+            let sdir_path = staging_entry_dir(store.root_dir, sname)
+            let is_stg_dir = sname.starts_with("stg_")
+                && (try verify_real_dir(sdir_path)).is_ok()
+            if !is_stg_dir {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                inspect_reasons.push("unrecognized entry '$sname' in staging directory")
+                continue
+            }
+            if !is_strict_btm_staging_dir(sdir_path) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                inspect_reasons.push("staging directory '$sname' contains unexpected, symlinked, or non-owned entries")
+                continue
+            }
+            // If `entry.json` decodes, also verify `blobs/` contains NO stray foreign `.blob` files!
+            if (try load_staged_entry(store.root_dir, sname)) is .Ok(decoded_stg) {
+                if !staging_blobs_match_manifest(sdir_path, decoded_stg.manifest) {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                    inspect_reasons.push("staging directory '$sname' contains undeclared files inside blobs/")
+                    continue
+                }
+            }
+            let lower_ok = seen_lower_staging.insert(ascii_to_lower(sname))
+            if !lower_ok {
+                quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                corrupt_ids.push(sname.clone())
+                continue
+            }
+            match validate_staging_dir_for_reconcile(store.root_dir, sname, cur_meta.target_identity) {
+                .None => {
+                    quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                    corrupt_ids.push(sname.clone())
+                }
+                .Some(entry) => {
+                    if entry.handle.staging_generation < cur_meta.current_generation {
+                        try {
+                            remove_confined_child_tree(staging_dir(store.root_dir), sname)?
+                        } catch {
+                            err => fail io_transient("reconcile_clean_staging", err)
+                        }
+                        orphan_ids.push(sname.clone())
+                    } else if entry.handle.staging_generation > cur_meta.current_generation {
+                        quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                        corrupt_ids.push(sname.clone())
+                    }
+                    // Current-generation live staging entry (`== cur_meta.current_generation`): preserve untouched!
+                }
+            }
+        }
+
+        let outcomes: Vec<btm.core.ReconcileOutcome> = []
+        if !synced_ids.is_empty() {
+            outcomes.push(btm.core.ReconcileOutcome.DurabilitySynced { checkpoint_ids: synced_ids })
+        }
+        if !orphan_ids.is_empty() {
+            outcomes.push(btm.core.ReconcileOutcome.OrphanStagingCleaned { staging_ids: orphan_ids })
+        }
+        if !corrupt_ids.is_empty() {
+            outcomes.push(btm.core.ReconcileOutcome.CorruptStagingQuarantined {
+                staging_ids: corrupt_ids
+                reason: "corrupt or malformed staging directory quarantined without altering published checkpoints"
+            })
+        }
+        if !inspect_ids.is_empty() {
+            let reason = if inspect_reasons.is_empty() {
+                "published checkpoint failed integrity or identity verification"
+            } else {
+                std.text.join(inspect_reasons, "; ")
+            }
+            outcomes.push(btm.core.ReconcileOutcome.NeedsManualInspection {
+                checkpoint_ids: inspect_ids
+                reason
+            })
+        }
+        if outcomes.is_empty() {
+            outcomes.push(btm.core.ReconcileOutcome.Clean)
+        }
+        outcomes
+    }
+
+    fn materialize_published_artifact(
+        req: btm.core.ArtifactMaterializeRequest,
+    ) -> btm.core.MaterializedArtifact fails { btm.core.AdapterError } {
+        req.validate()?
+        verify_store_identity_before_lock(store, "materialize_published_artifact")?
+        let lock = acquire_store_lock(store.root_dir, "materialize_published_artifact")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        req.fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let .Some(rec) = load_verified_record(store.root_dir, req.checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: req.checkpoint_id.value.clone() }
+        }
+        if rec.durability_uncertain || rec.expired || rec.deleted {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "checkpoint '${req.checkpoint_id.value}' is not durable and active for materialization"
+            }
+        }
+        let lease_active = for l in rec.active_leases {
+            if l.lease_id == req.lease_id
+                && l.holder_id == req.holder_id
+                && l.checkpoint_id == req.checkpoint_id
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !lease_active {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "active lease '${req.lease_id}' held by '${req.holder_id}' is required to materialize published artifacts"
+            }
+        }
+        let found_art: Option<btm.core.ArtifactEntry> = for art in rec.manifest.all_artifacts() {
+            if art.artifact_id == req.artifact_id {
+                break .Some(art.clone())
+            }
+        } else {
+            .None
+        }
+        let .Some(art) = found_art else {
+            fail btm.core.AdapterError.NotFound { resource: req.artifact_id.clone() }
+        }
+
+        let source: btm.core.PublishedArtifactSource = match art.locator {
+            .StagedBlob { content_digest, size_bytes, .. } => {
+                let rel = "${req.checkpoint_id.value}/${art.artifact_id}.blob"
+                let bytes = try {
+                    read_confined_regular_bytes(published_blobs_root(store.root_dir), rel)?
+                } catch {
+                    err => fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: art.artifact_id.clone()
+                        reason: "published artifact bytes missing, symlinked, or unreadable on disk: ${err.kind}"
+                    }
+                }
+                if bytes.len() != size_bytes {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: art.artifact_id.clone()
+                        reason: "published byte length ${bytes.len()} does not match expected $size_bytes"
+                    }
+                }
+                let actual_digest = btm.core.sha256_hex_digest(bytes)
+                if actual_digest != art.digest || actual_digest != content_digest {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: art.artifact_id.clone()
+                        reason: "published bytes failed SHA-256 verification during materialization"
+                    }
+                }
+                btm.core.PublishedArtifactSource.PublishedBytes { bytes }
+            }
+            .PostgresImmutableTemplate {
+                cluster_identity,
+                database_name,
+                owner_role,
+                ownership_generation,
+                allow_connections_disabled,
+                is_template_flag_false,
+                verification_digest,
+            } => btm.core.PublishedArtifactSource.PostgresImmutableTemplate {
+                cluster_identity: cluster_identity.clone()
+                database_name: database_name.clone()
+                owner_role: owner_role.clone()
+                ownership_generation
+                allow_connections_disabled
+                is_template_flag_false
+                verification_digest: verification_digest.clone()
+            }
+        }
+        let mat = btm.core.MaterializedArtifact {
+            checkpoint_id: req.checkpoint_id.clone()
+            artifact: art
+            source
+            lease_id: req.lease_id.clone()
+            store_generation: meta.current_generation
+        }
+        mat.validate()?
+        mat
+    }
+
+    fn get(id: bdev.contract.CheckpointId) -> Option<btm.core.HistoryRecord> fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(id.value, "cp_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "checkpoint_id"
+                reason: "checkpoint_id must use canonical cp_ prefix"
+            }
+        }
+        verify_store_identity_before_lock(store, "get")?
+        let lock = acquire_store_lock(store.root_dir, "get")?
+        defer std.sys.Fs.Lock.release(move lock)
+        let meta = load_verified_store_meta(store)?
+        load_verified_record(store.root_dir, id, meta)?
+    }
+
+    fn list(filter: btm.core.HistoryFilter) -> Vec<btm.core.HistoryRecord> fails { btm.core.AdapterError } {
+        verify_store_identity_before_lock(store, "list")?
+        let lock = acquire_store_lock(store.root_dir, "list")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        let cp_dir = checkpoints_dir(store.root_dir)
+        let names = list_sorted_names(cp_dir, "list")?
+        let out: Vec<btm.core.HistoryRecord> = []
+        for fname in names {
+            if out.len() >= filter.limit {
+                break
+            }
+            if fname == "blobs"
+                || (is_checkpoint_record_blood_tmp_name(fname) && is_regular_file_entry(cp_dir, fname))
+            {
+                continue
+            }
+            if !fname.ends_with(".json") || fname.len() <= 5 {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "unexpected file in checkpoints directory"
+                }
+            }
+            let stem = fname[0..(fname.len() - 5)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "invalid checkpoint record filename in store"
+                }
+            }
+            let cp_id = bdev.contract.CheckpointId { value: stem }
+            if load_verified_record(store.root_dir, cp_id, meta)? is .Some(rec) {
+                if filter.pinned_only && !rec.pinned { continue }
+                if !filter.include_expired && rec.expired { continue }
+                if !filter.include_deleted && rec.deleted { continue }
+                if filter.scenario_id is .Some(want_sc) && rec.manifest.scenario_id != .Some(want_sc.clone()) {
+                    continue
+                }
+                if filter.target_identity is .Some(want_t) && rec.manifest.target.canonical_id != want_t {
+                    continue
+                }
+                out.push(rec)
+            }
+        }
+        out
+    }
+
+    fn acquire_lease(
+        lease: btm.core.CheckpointLease,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.CheckpointLease fails { btm.core.AdapterError } {
+        btm.core.validate_lease_acquire(lease, fencing)?
+        verify_store_identity_before_lock(store, "acquire_lease")?
+        let lock = acquire_store_lock(store.root_dir, "acquire_lease")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let key = lease.checkpoint_id.value
+        let .Some(rec) = load_verified_record(store.root_dir, lease.checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: key.clone() }
+        }
+        if rec.durability_uncertain {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot acquire lease on durability-uncertain checkpoint '$key' before reconciliation"
+            }
+        }
+        if !rec.is_restorable() {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot acquire lease on expired, deleted, or non-restorable checkpoint '$key'"
+            }
+        }
+        for existing in rec.active_leases {
+            if existing.lease_id == lease.lease_id || existing.holder_id == lease.holder_id {
+                fail btm.core.AdapterError.LeaseAlreadyHeld {
+                    checkpoint_id: lease.checkpoint_id.clone()
+                    lease_id: existing.lease_id.clone()
+                    holder_id: existing.holder_id.clone()
+                }
+            }
+        }
+        let leases = rec.active_leases.clone()
+        leases.push(lease.clone())
+        let updated = btm.core.HistoryRecord {
+            active_leases: leases
+            ..rec
+        }
+        save_record_durable(store.root_dir, updated, "acquire_lease")?
+        lease.clone()
+    }
+
+    fn release_lease(
+        checkpoint_id: bdev.contract.CheckpointId,
+        lease_id: str,
+        holder_id: str,
+        fencing: btm.core.FencingToken,
+    ) fails { btm.core.AdapterError } {
+        btm.core.validate_lease_release(checkpoint_id, lease_id, holder_id, fencing)?
+        verify_store_identity_before_lock(store, "release_lease")?
+        let lock = acquire_store_lock(store.root_dir, "release_lease")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let .Some(rec) = load_verified_record(store.root_dir, checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: checkpoint_id.value.clone() }
+        }
+        let remaining: Vec<btm.core.CheckpointLease> = []
+        let removed = false
+        for existing in rec.active_leases {
+            if existing.lease_id == lease_id && existing.holder_id == holder_id {
+                removed = true
+            } else {
+                remaining.push(existing.clone())
+            }
+        }
+        if !removed {
+            fail btm.core.AdapterError.NotFound { resource: lease_id.clone() }
+        }
+        let updated = btm.core.HistoryRecord {
+            active_leases: remaining
+            ..rec
+        }
+        save_record_durable(store.root_dir, updated, "release_lease")?
+    }
+
+    fn set_pinned(
+        checkpoint_id: bdev.contract.CheckpointId,
+        pinned: bool,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.HistoryRecord fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(checkpoint_id.value, "cp_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "checkpoint_id"
+                reason: "checkpoint_id must use canonical cp_ prefix"
+            }
+        }
+        verify_store_identity_before_lock(store, "set_pinned")?
+        let lock = acquire_store_lock(store.root_dir, "set_pinned")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let key = checkpoint_id.value
+        let .Some(rec) = load_verified_record(store.root_dir, checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: key.clone() }
+        }
+        if rec.durability_uncertain {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot pin durability-uncertain checkpoint '$key' before startup reconciliation"
+            }
+        }
+        if rec.expired || rec.deleted {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot update pin on expired or deleted checkpoint '$key'"
+            }
+        }
+        let updated = btm.core.HistoryRecord {
+            pinned
+            ..rec
+        }
+        save_record_durable(store.root_dir, updated, "set_pinned")?
+        updated
+    }
+
+    fn expire(
+        checkpoint_id: bdev.contract.CheckpointId,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.HistoryRecord fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(checkpoint_id.value, "cp_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "checkpoint_id"
+                reason: "checkpoint_id must use canonical cp_ prefix"
+            }
+        }
+        verify_store_identity_before_lock(store, "expire")?
+        let lock = acquire_store_lock(store.root_dir, "expire")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let key = checkpoint_id.value
+        let .Some(rec) = load_verified_record(store.root_dir, checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: key.clone() }
+        }
+        if rec.durability_uncertain {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot expire durability-uncertain checkpoint '$key' before startup reconciliation"
+            }
+        }
+        if rec.expired {
+            fail btm.core.AdapterError.PreconditionFailed { reason: "checkpoint '$key' is already expired" }
+        }
+        if rec.deleted {
+            fail btm.core.AdapterError.PreconditionFailed { reason: "checkpoint '$key' is already deleted" }
+        }
+        verify_retention_guard_and_dependencies(store.root_dir, checkpoint_id, rec, meta)?
+        let updated = btm.core.HistoryRecord {
+            expired: true
+            ..rec
+        }
+        save_record_durable(store.root_dir, updated, "expire")?
+        updated
+    }
+
+    fn delete(
+        checkpoint_id: bdev.contract.CheckpointId,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.HistoryRecord fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(checkpoint_id.value, "cp_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "checkpoint_id"
+                reason: "checkpoint_id must use canonical cp_ prefix"
+            }
+        }
+        verify_store_identity_before_lock(store, "delete")?
+        let lock = acquire_store_lock(store.root_dir, "delete")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        fencing.verify_against(meta.target_identity, meta.current_generation)?
+
+        let key = checkpoint_id.value
+        let .Some(rec) = load_verified_record(store.root_dir, checkpoint_id, meta)? else {
+            fail btm.core.AdapterError.NotFound { resource: key.clone() }
+        }
+        if rec.durability_uncertain {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "cannot delete durability-uncertain checkpoint '$key' before startup reconciliation"
+            }
+        }
+        if rec.deleted {
+            fail btm.core.AdapterError.PreconditionFailed { reason: "checkpoint '$key' is already deleted" }
+        }
+        verify_retention_guard_and_dependencies(store.root_dir, checkpoint_id, rec, meta)?
+
+        // Durably sync `uncertain/` BEFORE committing the delete tombstone (P1.1) so any
+        // previously unlinked uncertainty marker for this checkpoint cannot resurface from an
+        // unsynced unlink after a subsequent crash.
+        try {
+            verify_real_dir(uncertain_dir(store.root_dir))?
+            sync_dir(uncertain_dir(store.root_dir))?
+        } catch {
+            err => fail io_transient("delete_sync_uncertain", err)
+        }
+
+        // If child checkpoint, write a durable pending-delete intent marker BEFORE tombstoning
+        // so any crash between child tombstone and parent dependent removal rolls forward cleanly.
+        let pending_path = pending_delete_marker_file(store.root_dir, key)
+        if rec.parent_checkpoint_id is .Some(pid) {
+            let .Some(_) = load_verified_record(store.root_dir, pid, meta)? else {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: key.clone()
+                    reason: "parent checkpoint '${pid.value}' missing when deleting child '$key'"
+                }
+            }
+            let pending_json = std.json.encode(PendingDeleteMarker {
+                child_checkpoint_id: checkpoint_id.clone()
+                parent_checkpoint_id: pid.clone()
+                generation: fencing.generation
+            })
+            try {
+                atomic_write_durable_text(pending_path, pending_json)?
+            } catch {
+                err => fail io_transient("delete_intent", err)
+            }
+        }
+
+        let updated = btm.core.HistoryRecord {
+            deleted: true
+            ..rec.clone()
+        }
+        save_record_durable(store.root_dir, updated, "delete")?
+
+        if rec.parent_checkpoint_id is .Some(pid) {
+            let _ = remove_dependent_from_parent(store.root_dir, pid, checkpoint_id, meta, "delete_parent_dep")?
+            try {
+                remove_file_durable(pending_deletes_dir(store.root_dir), pending_path)?
+            } catch {
+                err => fail io_transient("delete_clear_intent", err)
+            }
+        }
+        updated
+    }
+}

@@ -1,0 +1,841 @@
+namespace btm.store
+
+/// Current on-disk metadata schema version for `btm.store`.
+pub const STORE_META_VERSION: u32 = 1
+
+/// Maximum single metadata JSON file size accepted when reading from disk (16 MiB).
+pub const MAX_META_JSON_BYTES: u64 = 16777216
+
+/// Maximum ancestor directory depth permitted for a store root path when walking to the
+/// filesystem root for durable ancestry synchronization (paths deeper than this fail closed).
+pub const MAX_ANCESTRY_DEPTH: u64 = 128
+
+/// Configuration for opening or creating a disk-backed `CheckpointStore`.
+///
+/// - `root_dir`: isolated directory owned exclusively by this store instance.
+/// - `target_identity`: canonical target identity bound to this store.
+/// - `generation`: monotonic fencing generation (`>= 1`). Reopening an existing store
+///   rejects `generation < persisted_generation` (`StaleGeneration`) and durably advances
+///   persisted generation when `generation > persisted_generation`.
+/// - `staging_sources`: explicit map from adapter `source_staging_root_id` to its on-disk
+///   directory path for `StagedArtifactTransfer` imports during `CheckpointStore.stage`.
+/// - `default_staging_sources_dir`: optional fallback root directory containing per-staging-root
+///   subdirectories named by `encode_staging_root_dir_name(root_id)`.
+@derive(Eq, Show)
+pub struct DiskStoreConfig {
+    pub root_dir: str
+    pub target_identity: str
+    pub generation: u64
+    pub staging_sources: Map<str, str> = Map.new()
+    pub default_staging_sources_dir: Option<str> = .None
+}
+
+/// Persisted store metadata stored atomically at `<root_dir>/meta/store_meta.json`.
+@derive(Eq, Show, std.Json)
+pub struct Meta {
+    pub meta_version: u32 = STORE_META_VERSION
+    pub target_identity: str
+    pub current_generation: u64
+    pub next_staging_seq: u64 = 1
+    pub next_quarantine_seq: u64 = 1
+}
+
+/// Persisted staging descriptor written durably to `<root_dir>/staging/<staging_id>/entry.json`.
+@derive(Eq, Show, std.Json)
+pub struct PersistedStagedEntry {
+    pub handle: btm.core.StagingHandle
+    pub manifest: btm.core.CheckpointManifest
+    pub transfers: Vec<btm.core.StagedArtifactTransfer>
+    @std.Json(omit_empty) pub parent_checkpoint_id: Option<bdev.contract.CheckpointId> = .None
+    pub validated: bool = false
+}
+
+/// Persisted publish claim written durably to `<root_dir>/claims/<checkpoint_id>.claim`
+/// BEFORE creating `checkpoints/blobs/<checkpoint_id>/`, recording the exact sorted list
+/// of `<artifact_id>.blob` filenames declared by the manifest being published so startup
+/// reconciliation shares strict manifest-membership ownership checks with rollback.
+@derive(Eq, Show, std.Json)
+pub struct PublishClaimRecord {
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub manifest_digest: str
+    pub generation: u64
+    pub declared_blobs: Vec<str>
+}
+
+/// Persisted marker written durably to `<root_dir>/uncertain/<checkpoint_id>.marker`
+/// BEFORE the canonical publication rename so any crash or post-rename `SyncDir` failure
+/// leaves the record explicitly flagged `durability_uncertain` until startup reconciliation,
+/// and records the exact sorted `declared_blobs` list for strict orphan blob ownership checks.
+@derive(Eq, Show, std.Json)
+pub struct UncertainPublishMarker {
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub manifest_digest: str
+    @std.Json(omit_empty) pub parent_checkpoint_id: Option<bdev.contract.CheckpointId> = .None
+    pub generation: u64
+    pub declared_blobs: Vec<str>
+}
+
+/// Positive durability acknowledgement persisted at `<root_dir>/durable/<checkpoint_id>.ack`
+/// AFTER the canonical checkpoint record, its artifact blobs, and any parent
+/// `dependent_checkpoints` update have all been durably synced, and WHILE
+/// `uncertain/<checkpoint_id>.marker` still exists durably on disk.
+///
+/// A visible checkpoint record is durable and restorable ONLY when a valid matching
+/// `DurableAckRecord` exists AND `uncertain/<checkpoint_id>.marker` does NOT exist.
+/// Because `durable/<checkpoint_id>.ack` is committed and dir-synced BEFORE unlinking
+/// `uncertain/<checkpoint_id>.marker`, any `/durable` `SyncDir` failure leaves the
+/// uncertainty marker on disk and keeps the checkpoint fail-closed across reopens.
+@derive(Eq, Show, std.Json)
+pub struct DurableAckRecord {
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub manifest_digest: str
+    pub generation: u64
+}
+
+/// Persisted intent marker written durably to `<root_dir>/pending_deletes/<child_id>.marker`
+/// BEFORE tombstoning a child checkpoint so startup reconciliation can complete parent
+/// `dependent_checkpoints` removal if a crash occurs between child and parent commits.
+@derive(Eq, Show, std.Json)
+pub struct PendingDeleteMarker {
+    pub child_checkpoint_id: bdev.contract.CheckpointId
+    pub parent_checkpoint_id: bdev.contract.CheckpointId
+    pub generation: u64
+}
+
+/// Persisted aborted-handle record stored at `<root_dir>/aborted/<staging_id>.json` so
+/// repeated `abort_staged` calls remain idempotent and reject forged or foreign handles
+/// even after a fresh process reopen.
+@derive(Eq, Show, std.Json)
+pub struct AbortedHandleRecord {
+    pub handle: btm.core.StagingHandle
+}
+
+/// Returns an ASCII-lowercased copy of `s` for case-insensitive filename collision checks.
+pub fn ascii_to_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? s.clone()
+}
+
+/// Deterministic, path-safe directory segment for a `source_staging_root_id`.
+/// Uses the canonical SHA-256 hex suffix (`root_<64-hex>`) so colons, slashes, and dots in
+/// `target_identity` values never create nested paths or traversal segments.
+pub fn encode_staging_root_dir_name(root_id: str) -> str {
+    let digest = btm.core.sha256_str_digest(root_id)
+    let hex_part: view str = digest[7..digest.len()]
+    "root_$hex_part"
+}
+
+pub fn join_path(base: str, rel: str) -> str {
+    if base.is_empty() {
+        return rel.clone()
+    }
+    if rel.is_empty() {
+        return base.clone()
+    }
+    if base.ends_with("/") {
+        "$base$rel"
+    } else {
+        "$base/$rel"
+    }
+}
+
+/// Returns true iff `seg` is a single safe filename segment (non-empty, not `.` or `..`,
+/// no `/`, `\`, or ASCII control bytes).
+pub fn is_safe_path_segment(seg: str) -> bool {
+    let n = seg.len()
+    if n == 0 || n > 255 || seg == "." || seg == ".." {
+        return false
+    }
+    for i in 0..n {
+        let b = seg.byte(i)
+        if b < 32u8 || b == 127u8 || b == '/' || b == '\\' {
+            return false
+        }
+    }
+    true
+}
+
+pub fn lock_target_path(root: str) -> str { join_path(root, "store") }
+pub fn meta_dir(root: str) -> str { join_path(root, "meta") }
+pub fn meta_file_path(root: str) -> str { join_path(meta_dir(root), "store_meta.json") }
+pub fn staging_dir(root: str) -> str { join_path(root, "staging") }
+pub fn staging_entry_dir(root: str, staging_id: str) -> str { join_path(staging_dir(root), staging_id) }
+pub fn staging_entry_file(root: str, staging_id: str) -> str { join_path(staging_entry_dir(root, staging_id), "entry.json") }
+pub fn staging_blobs_dir(root: str, staging_id: str) -> str { join_path(staging_entry_dir(root, staging_id), "blobs") }
+pub fn staging_blob_file(root: str, staging_id: str, artifact_id: str) -> str {
+    join_path(staging_blobs_dir(root, staging_id), "$artifact_id.blob")
+}
+pub fn aborted_dir(root: str) -> str { join_path(root, "aborted") }
+pub fn aborted_file(root: str, staging_id: str) -> str { join_path(aborted_dir(root), "$staging_id.json") }
+pub fn checkpoints_dir(root: str) -> str { join_path(root, "checkpoints") }
+pub fn checkpoint_record_file(root: str, cp_id: str) -> str { join_path(checkpoints_dir(root), "$cp_id.json") }
+pub fn published_blobs_root(root: str) -> str { join_path(checkpoints_dir(root), "blobs") }
+pub fn published_blobs_dir(root: str, cp_id: str) -> str { join_path(published_blobs_root(root), cp_id) }
+pub fn published_blob_file(root: str, cp_id: str, artifact_id: str) -> str {
+    join_path(published_blobs_dir(root, cp_id), "$artifact_id.blob")
+}
+pub fn durable_dir(root: str) -> str { join_path(root, "durable") }
+pub fn durable_ack_file(root: str, cp_id: str) -> str { join_path(durable_dir(root), "$cp_id.ack") }
+pub fn uncertain_dir(root: str) -> str { join_path(root, "uncertain") }
+pub fn uncertain_marker_file(root: str, cp_id: str) -> str { join_path(uncertain_dir(root), "$cp_id.marker") }
+pub fn pending_deletes_dir(root: str) -> str { join_path(root, "pending_deletes") }
+pub fn pending_delete_marker_file(root: str, cp_id: str) -> str {
+    join_path(pending_deletes_dir(root), "$cp_id.marker")
+}
+pub fn claims_dir(root: str) -> str { join_path(root, "claims") }
+pub fn claim_file(root: str, cp_id: str) -> str { join_path(claims_dir(root), "$cp_id.claim") }
+pub fn quarantine_dir(root: str) -> str { join_path(root, "quarantine") }
+
+/// Returns true iff every byte of `s` is strictly 7-bit ASCII (`< 128`).
+pub fn is_ascii_str(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) >= 128u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `s` is a non-empty run of ASCII decimal digits (`0`..`9`).
+priv fn is_ascii_digits(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true iff `id` matches the disk store's generated staging ID format `stg_disk_<digits>`.
+pub fn is_valid_disk_staging_id(id: str) -> bool {
+    let prefix = "stg_disk_"
+    if !is_ascii_str(id) || !id.starts_with(prefix) || id.len() <= prefix.len() {
+        return false
+    }
+    is_ascii_digits(id[prefix.len()..id.len()].clone())
+}
+
+/// Parses an exact `std.sys.AtomicFile` sibling temp filename
+/// `.<leaf>.blood-tmp-<pid>-<nonce>` where `<leaf>` is non-empty ASCII and `<pid>` /
+/// `<nonce>` are non-empty ASCII decimal digit runs. Rejects any non-ASCII input before
+/// slicing so multi-byte UTF-8 filenames can never hit a UTF-8 boundary trap.
+pub fn parse_atomic_blood_tmp_leaf(name: str) -> Option<str> {
+    if !is_ascii_str(name) || !name.starts_with(".") {
+        return .None
+    }
+    let marker = ".blood-tmp-"
+    let mlen = marker.len()
+    if name.len() <= 1 + mlen {
+        return .None
+    }
+    let marker_pos: Option<u64> = .None
+    let limit = name.len() - mlen
+    let i: u64 = 1
+    while i <= limit {
+        let matched = for k in 0..mlen {
+            if name.byte(i + k) != marker.byte(k) {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            marker_pos = .Some(i)
+        }
+        i += 1
+    }
+    let .Some(pos) = marker_pos else {
+        return .None
+    }
+    if pos <= 1 {
+        return .None
+    }
+    let idx = pos + mlen
+    let pid_digits: u64 = 0
+    while idx < name.len() {
+        let b = name.byte(idx)
+        if b >= '0' && b <= '9' {
+            pid_digits += 1
+            idx += 1
+        } else {
+            break
+        }
+    }
+    if pid_digits == 0 || idx >= name.len() || name.byte(idx) != '-' {
+        return .None
+    }
+    idx += 1
+    let nonce_digits: u64 = 0
+    while idx < name.len() {
+        let b = name.byte(idx)
+        if b >= '0' && b <= '9' {
+            nonce_digits += 1
+            idx += 1
+        } else {
+            return .None
+        }
+    }
+    if nonce_digits == 0 {
+        return .None
+    }
+    .Some(name[1..pos].clone())
+}
+
+/// Returns true iff `name` matches the exact sibling temp filename produced by
+/// `std.sys.AtomicFile` for `store_meta.json`: `.store_meta.json.blood-tmp-<pid>-<nonce>`.
+pub fn is_store_meta_blood_tmp_name(name: str) -> bool {
+    parse_atomic_blood_tmp_leaf(name) == .Some("store_meta.json")
+}
+
+/// Returns true iff `name` matches an exact `AtomicFile` sibling temp filename for
+/// `staging/<staging_id>/entry.json`: `.entry.json.blood-tmp-<pid>-<nonce>`.
+pub fn is_staging_entry_blood_tmp_name(name: str) -> bool {
+    parse_atomic_blood_tmp_leaf(name) == .Some("entry.json")
+}
+
+/// Returns true iff `name` matches an exact `AtomicFile` sibling temp filename for a
+/// checkpoint-ID-keyed store file `.<cp_id><suffix>.blood-tmp-<pid>-<nonce>`.
+priv fn is_cp_suffix_blood_tmp_name(name: str, suffix: str) -> bool {
+    let .Some(leaf) = parse_atomic_blood_tmp_leaf(name) else {
+        return false
+    }
+    if !leaf.ends_with(suffix) || leaf.len() <= suffix.len() {
+        return false
+    }
+    let stem = leaf[0..(leaf.len() - suffix.len())].clone()
+    bdev.contract.is_valid_prefixed_id(stem, "cp_")
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for `checkpoints/<cp_id>.json`.
+pub fn is_checkpoint_record_blood_tmp_name(name: str) -> bool {
+    is_cp_suffix_blood_tmp_name(name, ".json")
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for `durable/<cp_id>.ack`.
+pub fn is_durable_ack_blood_tmp_name(name: str) -> bool {
+    is_cp_suffix_blood_tmp_name(name, ".ack")
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for
+/// `uncertain/<cp_id>.marker` or `pending_deletes/<cp_id>.marker`.
+pub fn is_cp_marker_blood_tmp_name(name: str) -> bool {
+    is_cp_suffix_blood_tmp_name(name, ".marker")
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for `claims/<cp_id>.claim`.
+pub fn is_claim_blood_tmp_name(name: str) -> bool {
+    is_cp_suffix_blood_tmp_name(name, ".claim")
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for `aborted/stg_disk_<n>.json`.
+pub fn is_aborted_record_blood_tmp_name(name: str) -> bool {
+    let .Some(leaf) = parse_atomic_blood_tmp_leaf(name) else {
+        return false
+    }
+    if !leaf.ends_with(".json") || leaf.len() <= 5 {
+        return false
+    }
+    let stem = leaf[0..(leaf.len() - 5)].clone()
+    is_valid_disk_staging_id(stem)
+}
+
+/// Returns true iff `name` is an exact `AtomicFile` sibling temp for `<artifact_id>.blob`.
+pub fn is_blob_blood_tmp_name(name: str) -> bool {
+    let .Some(leaf) = parse_atomic_blood_tmp_leaf(name) else {
+        return false
+    }
+    if !leaf.ends_with(".blob") || leaf.len() <= 5 {
+        return false
+    }
+    let stem = leaf[0..(leaf.len() - 5)].clone()
+    bdev.contract.is_valid_opaque_id(stem)
+}
+
+/// Returns true iff `name` is a valid published or staged artifact blob filename (`<artifact_id>.blob`).
+pub fn is_valid_blob_filename(name: str) -> bool {
+    if !is_ascii_str(name) || !name.ends_with(".blob") || name.len() <= 5 {
+        return false
+    }
+    let stem = name[0..(name.len() - 5)].clone()
+    bdev.contract.is_valid_opaque_id(stem)
+}
+
+/// Returns the canonically sorted list of `<artifact_id>.blob` filenames declared by
+/// `manifest`'s `StagedBlob` artifacts.
+pub fn declared_blob_filenames(manifest: btm.core.CheckpointManifest) -> Vec<str> {
+    let names: Vec<str> = []
+    for art in manifest.all_artifacts() {
+        if art.locator is .StagedBlob { .. } {
+            names.push("${art.artifact_id}.blob")
+        }
+    }
+    sort_strings(mut names)
+    names
+}
+
+/// Returns true iff `blobs` is a canonically sorted list of valid, unique (exact and
+/// ASCII case-insensitive) `<artifact_id>.blob` filenames.
+pub fn is_valid_declared_blobs(blobs: Vec<str>) -> bool {
+    let seen_lower: Set<str> = Set.new()
+    let prev: Option<str> = .None
+    for name in blobs {
+        if !is_valid_blob_filename(name) {
+            return false
+        }
+        if prev is .Some(p) && name <= p {
+            return false
+        }
+        if !seen_lower.insert(ascii_to_lower(name)) {
+            return false
+        }
+        prev = .Some(name.clone())
+    }
+    true
+}
+
+/// Flushes a directory's metadata durably via `std.sys.Fs.sync_dir_os`.
+pub fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+/// Best-effort directory metadata sync for rollback/cleanup paths where a primary error
+/// is already being returned. Returns true on success.
+pub fn sync_dir_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        sync_dir(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Best-effort tree removal for rollback/cleanup paths. Returns true on success.
+pub fn remove_tree_best_effort(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Best-effort file removal + parent directory sync for rollback/cleanup paths.
+pub fn remove_file_best_effort(parent_dir: str, file_path: str) -> bool needs { std.sys.Fs } {
+    let removed = try {
+        std.sys.Fs.remove(file_path)?
+        true
+    } catch {
+        std.sys.IoError { kind, .. } => kind is .NotFound
+    }
+    let synced = sync_dir_best_effort(parent_dir)
+    removed && synced
+}
+
+/// Verifies `path` exists and is a real directory (`lstat` -> `.Dir`, refusing symlinks).
+pub fn verify_real_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .Dir) {
+        let kind: std.sys.IoKind = if st.kind is .Symlink { .Invalid } else { .NotDir }
+        fail std.sys.IoError { kind, path: path.clone() }
+    }
+}
+
+/// Verifies that `path`, if it already exists, is a real directory (not a symlink or file).
+pub fn verify_real_dir_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? {
+        verify_real_dir(path)?
+    }
+}
+
+/// Verifies that the store root and every existing top-level store subdirectory are real
+/// directories (`lstat` -> `.Dir`), preventing store directory substitution via symlinks.
+pub fn verify_store_layout_confined(root: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    verify_real_dir(root)?
+    let subdirs: [str; 10] = [
+        meta_dir(root),
+        staging_dir(root),
+        aborted_dir(root),
+        checkpoints_dir(root),
+        published_blobs_root(root),
+        durable_dir(root),
+        uncertain_dir(root),
+        pending_deletes_dir(root),
+        claims_dir(root),
+        quarantine_dir(root),
+    ]
+    for d in subdirs {
+        verify_real_dir_if_exists(d)?
+    }
+}
+
+/// Trims redundant trailing `/` separators (preserving root `"/"`).
+priv fn trim_trailing_slashes(path: str) -> str {
+    let end = path.len()
+    while end > 1 && path.byte(end - 1) == '/' {
+        end -= 1
+    }
+    path[0..end].clone()
+}
+
+/// Splits a normalized path into `(parent, leaf)` if it has a parent directory.
+priv fn split_parent_leaf(path: str) -> Option<(str, str)> {
+    let clean = trim_trailing_slashes(path)
+    if clean.is_empty() || clean == "/" || clean == "." {
+        return .None
+    }
+    let idx: Option<u64> = .None
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' {
+            idx = .Some(i)
+        }
+    }
+    match idx {
+        .None => .Some((".", clean))
+        .Some(pos) => {
+            let parent = if pos == 0 { "/" } else { clean[0..pos].clone() }
+            let leaf = clean[(pos + 1)..clean.len()].clone()
+            .Some((parent, leaf))
+        }
+    }
+}
+
+/// Creates `path` and every missing ancestor directory from the first pre-existing ancestor
+/// downward, refusing symlinks at any newly created or target leaf component and calling
+/// `sync_dir` on EVERY parent directory whose child was created so the full directory chain
+/// survives power loss.
+pub fn create_dir_all_durable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let clean = trim_trailing_slashes(path)
+    if clean.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let _ = collect_ancestry_chain(clean)?
+    if std.sys.Fs.exists(clean)? {
+        verify_real_dir(clean)?
+        return
+    }
+    // Walk upward until we locate the first pre-existing ancestor directory.
+    let missing_chain: Vec<(str, str)> = []
+    let cursor = clean
+    while !std.sys.Fs.exists(cursor)? {
+        let .Some((parent, leaf)) = split_parent_leaf(cursor) else {
+            fail std.sys.IoError { kind: .NotFound, path: cursor }
+        }
+        if !is_safe_path_segment(leaf) {
+            fail std.sys.IoError { kind: .Invalid, path: cursor }
+        }
+        missing_chain.push((parent.clone(), cursor.clone()))
+        cursor = parent
+    }
+    // Note: the pre-existing ancestor may sit behind an OS-level mount symlink (e.g. `/var` -> `/private/var`
+    // on macOS), so verify via `stat_follow_os` that the pre-existing ancestor resolves to a directory.
+    let anc_st = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(cursor))?
+    if !(anc_st.kind is .Dir) {
+        fail std.sys.IoError { kind: .NotDir, path: cursor }
+    }
+
+    // Create each missing component top-down and durably sync its parent directory!
+    missing_chain.reverse()
+    for pair in missing_chain {
+        let (parent_dir, target_dir) = pair
+        try {
+            std.sys.Fs.create_dir(target_dir)?
+        } catch {
+            err => {
+                if !(err.kind is .Exists) {
+                    fail err
+                }
+                verify_real_dir(target_dir)?
+            }
+        }
+        sync_dir(parent_dir)?
+    }
+}
+
+/// Collects every ancestor directory of `path` from the filesystem root (or `.` for relative
+/// paths) down to `parent(path)` in top-down order. Fails closed with `IoKind.Invalid` if
+/// `path` has no parent directory or exceeds `MAX_ANCESTRY_DEPTH` without reaching the root.
+pub fn collect_ancestry_chain(path: str) -> Vec<str> fails { std.sys.IoError } {
+    let clean = trim_trailing_slashes(path)
+    if clean.is_empty() || clean == "/" || clean == "." {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    let .Some((direct_parent, _)) = split_parent_leaf(clean) else {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+
+    let ancestors: Vec<str> = []
+    let cursor = direct_parent.clone()
+    let reached_root = false
+    let steps: u64 = 0
+    while steps < MAX_ANCESTRY_DEPTH {
+        ancestors.push(cursor.clone())
+        steps += 1
+        let .Some((next_parent, _)) = split_parent_leaf(cursor) else {
+            reached_root = true
+            break
+        }
+        if next_parent == cursor {
+            reached_root = true
+            break
+        }
+        cursor = next_parent
+    }
+    if !reached_root {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    ancestors.reverse()
+    ancestors
+}
+
+/// Durably syncs EVERY ancestor directory of `path` from the filesystem root down to
+/// `parent(path)` (top-down) without entry-count heuristics or silent truncation, so newly
+/// created or retried root/nested directories survive power loss even when an earlier
+/// `create_dir_all_durable` failed after `create_dir` and before `sync_dir`.
+///
+/// Fails closed with `IoKind.Invalid` if `path` exceeds `MAX_ANCESTRY_DEPTH` without
+/// reaching the filesystem root, and propagates every `sync_dir` error.
+pub fn sync_ancestry_chain_durable(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ancestors = collect_ancestry_chain(path)?
+    for anc_dir in ancestors {
+        sync_dir(anc_dir)?
+    }
+}
+
+/// Exclusively creates a brand-new child directory under `parent` (which must be a real
+/// directory, not a symlink) and syncs `parent`. Fails with `IoKind.Exists` if ANY file,
+/// symlink, or directory already occupies `<parent>/<child_name>`, leaving any pre-existing
+/// entry completely untouched.
+pub fn create_new_dir_durable(parent: str, child_name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_path_segment(child_name) {
+        fail std.sys.IoError { kind: .Invalid, path: child_name.clone() }
+    }
+    verify_real_dir(parent)?
+    let full = join_path(parent, child_name)
+    std.sys.Fs.create_dir(full)?
+    sync_dir(parent)?
+}
+
+/// Creates a direct child directory under `parent` (which must be a real directory, not a
+/// symlink) if absent and syncs `parent` for crash durability.
+pub fn ensure_dir_durable(parent: str, child_name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_path_segment(child_name) {
+        fail std.sys.IoError { kind: .Invalid, path: child_name.clone() }
+    }
+    verify_real_dir(parent)?
+    let full = join_path(parent, child_name)
+    if std.sys.Fs.exists(full)? {
+        verify_real_dir(full)?
+        return
+    }
+    try {
+        std.sys.Fs.create_dir(full)?
+    } catch {
+        err => {
+            if !(err.kind is .Exists) {
+                fail err
+            }
+            verify_real_dir(full)?
+        }
+    }
+    sync_dir(parent)?
+}
+
+/// Walks EVERY intermediate directory component from `base_dir` down to `rel_path`, verifying
+/// `base_dir` and each intermediate component is a real directory (`lstat` -> `.Dir`, never a
+/// symlink) and the final leaf is a regular file (`lstat` -> `.File`, never a symlink).
+/// Returns the resolved confined path string.
+pub fn verify_confined_regular_file(
+    base_dir: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !btm.core.is_safe_relative_artifact_path(rel_path) {
+        fail std.sys.IoError { kind: .Invalid, path: rel_path.clone() }
+    }
+    verify_real_dir(base_dir)?
+    let segments = rel_path.split("/")
+    if segments.is_empty() {
+        fail std.sys.IoError { kind: .Invalid, path: rel_path.clone() }
+    }
+    let cur = base_dir.clone()
+    let last_idx = segments.len() - 1
+    for i in 0..segments.len() {
+        let seg = segments[i]
+        if !is_safe_path_segment(seg) {
+            fail std.sys.IoError { kind: .Invalid, path: rel_path.clone() }
+        }
+        cur = join_path(cur, seg)
+        let st = std.sys.Fs.stat(cur)?
+        if i < last_idx {
+            if !(st.kind is .Dir) {
+                let kind: std.sys.IoKind = if st.kind is .Symlink { .Invalid } else { .NotDir }
+                fail std.sys.IoError { kind, path: cur }
+            }
+        } else {
+            if !(st.kind is .File) {
+                let kind: std.sys.IoKind = if st.kind is .Dir { .IsDir } else { .Invalid }
+                fail std.sys.IoError { kind, path: cur }
+            }
+        }
+    }
+    cur
+}
+
+/// Reads a regular file confined strictly beneath `base_dir` (refusing symlinks on `base_dir`,
+/// every intermediate directory, and the final leaf).
+pub fn read_confined_regular_bytes(
+    base_dir: str,
+    rel_path: str,
+) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let full = verify_confined_regular_file(base_dir, rel_path)?
+    std.sys.Fs.read(full)?
+}
+
+/// Reads a bounded regular UTF-8 text file confined strictly beneath `base_dir`.
+pub fn read_confined_regular_text(
+    base_dir: str,
+    rel_path: str,
+) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let full = verify_confined_regular_file(base_dir, rel_path)?
+    let st = std.sys.Fs.stat(full)?
+    if st.len > MAX_META_JSON_BYTES {
+        fail std.sys.IoError { kind: .Invalid, path: full }
+    }
+    std.sys.Fs.read_text(full)?
+}
+
+/// Removes a direct child file or directory tree under `parent_dir` after verifying
+/// `parent_dir` is a real directory (not a symlink) and `child_name` is a single safe segment,
+/// then durably syncs `parent_dir`. Never traverses a symlink at `parent_dir` or inside the tree.
+pub fn remove_confined_child_tree(
+    parent_dir: str,
+    child_name: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_path_segment(child_name) {
+        fail std.sys.IoError { kind: .Invalid, path: child_name.clone() }
+    }
+    verify_real_dir(parent_dir)?
+    let target = join_path(parent_dir, child_name)
+    if !std.sys.Fs.exists(target)? {
+        return
+    }
+    let st = std.sys.Fs.stat(target)?
+    if st.kind is .Symlink {
+        // Unlink only the symlink itself; never follow into an external target!
+        std.sys.Fs.remove(target)?
+    } else {
+        std.sys.Fs.remove_tree(target)?
+    }
+    sync_dir(parent_dir)?
+}
+
+/// Best-effort confined child removal for rollback/cleanup paths.
+pub fn remove_confined_child_tree_best_effort(
+    parent_dir: str,
+    child_name: str,
+) -> bool needs { std.sys.Fs } {
+    try {
+        remove_confined_child_tree(parent_dir, child_name)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+/// Atomically writes `bytes` to `path` using `std.sys.AtomicFile.commit_durable_staged`
+/// with `SyncMode.Stable`, preserving the exact pre-rename vs post-rename `AtomicCommitError`
+/// boundary.
+pub fn atomic_commit_bytes_staged(
+    path: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.AtomicCommitError } {
+    let af = try {
+        std.sys.AtomicFile.create(path, 384u32)?
+    } catch {
+        err => fail std.sys.AtomicCommitError.Sync { error: err }
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        af.write_all(bytes)?
+        .None
+    } catch {
+        err => .Some(err)
+    }
+    if write_err is .Some(err) {
+        std.sys.AtomicFile.abort(move af)
+        fail std.sys.AtomicCommitError.Sync { error: err }
+    }
+    std.sys.AtomicFile.commit_durable_staged(move af, .Stable)?
+}
+
+/// Atomically writes `bytes` to `path` durably, mapping any `AtomicCommitError` to `IoError`.
+pub fn atomic_write_durable_bytes(
+    path: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        atomic_commit_bytes_staged(path, bytes)?
+    } catch {
+        err => fail std.sys.AtomicCommitError.into_io_error(move err)
+    }
+}
+
+/// Atomically writes UTF-8 `text` to `path` durably.
+pub fn atomic_write_durable_text(
+    path: str,
+    text: str,
+) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    atomic_write_durable_bytes(path, bytes)?
+}
+
+/// Reads a regular file (refusing symlinks and directories) into a `Vec<u8>`.
+pub fn read_regular_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) {
+        let kind: std.sys.IoKind = if st.kind is .Dir { .IsDir } else { .Invalid }
+        fail std.sys.IoError { kind, path: path.clone() }
+    }
+    std.sys.Fs.read(path)?
+}
+
+/// Reads a bounded regular UTF-8 text file (refusing symlinks and directories).
+pub fn read_regular_text(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let st = std.sys.Fs.stat(path)?
+    if !(st.kind is .File) {
+        let kind: std.sys.IoKind = if st.kind is .Dir { .IsDir } else { .Invalid }
+        fail std.sys.IoError { kind, path: path.clone() }
+    }
+    if st.len > MAX_META_JSON_BYTES {
+        fail std.sys.IoError { kind: .Invalid, path: path.clone() }
+    }
+    std.sys.Fs.read_text(path)?
+}
+
+/// Sorts a `Vec<str>` in deterministic ascending lexicographical order.
+pub fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    if n <= 1 {
+        return
+    }
+    for i in 1..n {
+        let key = xs[i].clone()
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1].clone()
+            j -= 1
+        }
+        xs[j] = key
+    }
+}

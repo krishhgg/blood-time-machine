@@ -2294,6 +2294,7 @@ priv fn catalog_record_matches_marker(
 priv struct VerifiedRollbackPlan {
     work_at_canonical: bool
     work_exists_at_work_name: bool
+    work_exists_at_pending_drop_name: Option<str>
     work_live_marker: Option<DatabaseOwnershipMarker>
     work_catalog_record_to_rekey: Option<OwnedDatabaseRecord>
     old_at_retire: bool
@@ -2467,9 +2468,54 @@ priv fn verify_uncommitted_handoff_rollback_plan(
         }
     }
 
+    let work_exists_at_pending_drop_name: Option<str> = .None
+    if journal.pending_drop_db_name is .Some(pdb) {
+        let pdb_opt = match (try query_database_info(mut admin, pdb)) {
+            .Ok(v) => v
+            .Err(err) => return .Err("failed to query rollback private drop DB '$pdb': $err")
+        }
+        if pdb_opt is .Some(pi) {
+            if work_at_canonical || work_exists_at_work_name {
+                return .Err("both rollback replacement and private drop database '$pdb' exist simultaneously during rollback")
+            }
+            if pi.oid != journal.work_oid {
+                return .Err("rollback private drop database '$pdb' live OID ${pi.oid} != expected work_oid ${journal.work_oid}; preserving database and journal")
+            }
+            if live_db_matches_exact_clone_marker(config, pi, work_marker_expected) {
+                let has_cat_work = cat_work is .Some(cw)
+                    && catalog_record_matches_marker(cw, journal.work_db_name, work_marker_expected)
+                if !has_cat_work {
+                    return .Err("rollback private drop database '$pdb' (oid=${pi.oid}) lacks matching durable OwnedDatabaseCatalog record at '${journal.work_db_name}'; preserving database and journal")
+                }
+                work_exists_at_pending_drop_name = .Some(pdb.clone())
+                work_live_marker = .Some(work_marker_expected.clone())
+                work_catalog_record_to_rekey = .Some(work_marker_expected.to_catalog_record())
+            } else if live_db_matches_exact_clone_marker(config, pi, journal.new_marker) {
+                let has_cat_final = cat_canon is .Some(cc)
+                    && catalog_record_matches_marker(cc, journal.final_fork_db_name, journal.new_marker)
+                let has_cat_work_new = cat_work is .Some(cw)
+                    && catalog_record_matches_marker(cw, journal.work_db_name, journal.new_marker)
+                let has_cat_work_pre = cat_work is .Some(cw)
+                    && catalog_record_matches_marker(cw, journal.work_db_name, work_marker_expected)
+                if !has_cat_final && !has_cat_work_new && !has_cat_work_pre {
+                    return .Err("rollback private drop database '$pdb' (oid=${pi.oid}) lacks matching durable OwnedDatabaseCatalog proof; preserving database and journal")
+                }
+                work_exists_at_pending_drop_name = .Some(pdb.clone())
+                work_live_marker = .Some(journal.new_marker.clone())
+                work_catalog_record_to_rekey = .Some(OwnedDatabaseRecord {
+                    database_name: journal.work_db_name.clone()
+                    ..journal.new_marker.to_catalog_record()
+                })
+            } else {
+                return .Err("rollback private drop database '$pdb' (oid=${pi.oid}) has missing, corrupted, or divergent live COMMENT ON DATABASE; refusing to drop and preserving journal")
+            }
+        }
+    }
+
     .Ok(VerifiedRollbackPlan {
         work_at_canonical
         work_exists_at_work_name
+        work_exists_at_pending_drop_name
         work_live_marker
         work_catalog_record_to_rekey
         old_at_retire
@@ -2737,17 +2783,116 @@ priv fn rollback_verifying_canonical_handoff(
         }
     }
 
-    // 6. Checked disposal of verified staged replacement `work_db_name` + catalog & intent cleanup!
+    // 6. Checked disposal of verified staged replacement (`work_db_name` or pre-persisted
+    //    `pending_drop_db_name` `btm_drp_*`) + catalog & intent cleanup!
+    //    Always persist `pending_drop_db_name` + `pending_drop_expected_oid = Some(work_oid)` into
+    //    `pg_handoff_journal.json` BEFORE renaming `work_db_name -> btm_drp_*` so a crash right
+    //    after private rename is located and disposed by OID on startup recovery!
     let work_intent_key = IntentKey {
         intent_id: journal.work_intent_id.clone()
         database_name: journal.work_db_name.clone()
     }
-    if plan.work_at_canonical || plan.work_exists_at_work_name {
+    let work_cat_key = OwnedCatalogKey {
+        cluster_identity: journal.cluster_identity.clone()
+        database_name: journal.work_db_name.clone()
+    }
+    if plan.work_exists_at_pending_drop_name is .Some(existing_pdb) {
+        let .Some(verified_work_marker) = plan.work_live_marker else {
+            return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "missing verified live marker for rollback private drop DB '$existing_pdb'; journal retained"
+            }
+        }
+        let pdb_drop_spec = VerifiedDropSpec {
+            live_database_name: existing_pdb.clone()
+            expected_marker_database_name: verified_work_marker.database_name.clone()
+            expected_cluster_identity: journal.cluster_identity.clone()
+            expected_oid: journal.work_oid
+            expected_owner_role: verified_work_marker.owner_role.clone()
+            expected_checkpoint_id: verified_work_marker.checkpoint_id.clone()
+            expected_ownership: journal.new_ownership.clone()
+            require_admin_template_owner: false
+            allow_provisional: false
+        }
+        match (try verify_private_retired_and_drop(
+            config,
+            mut admin,
+            existing_pdb,
+            pdb_drop_spec,
+            .KeepConnectionPolicy,
+        )) {
+            .Ok(.Dropped | .DoesNotExist) => {
+                if (try remove_owned_catalog_record(config.state_dir, work_cat_key)) is .Err(err) {
+                    return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "dropped rollback replacement '$existing_pdb' but failed to remove its catalog record: $err; journal retained"
+                    }
+                }
+                if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
+                    return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "dropped rollback replacement '$existing_pdb' but failed to clear work_intent: $err; journal retained"
+                    }
+                }
+            }
+            .Ok(.ObjectInUse { sqlstate, message }) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to dispose rollback private drop DB '$existing_pdb' (SQLSTATE $sqlstate: $message); journal retained"
+            }
+            .Ok(.OwnershipLost { reason }) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "refused to dispose rollback private drop DB '$existing_pdb' ($reason); journal retained"
+            }
+            .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to dispose rollback private drop DB '$existing_pdb': $err; journal retained"
+            }
+        }
+    } else if plan.work_at_canonical || plan.work_exists_at_work_name {
         let .Some(verified_work_marker) = plan.work_live_marker else {
             return HandoffRollbackOutcome.RollbackFailed {
                 canonical_db_name: journal.final_fork_db_name.clone()
                 preserved_retire_db_name: journal.retire_db_name.clone()
                 detail: "missing verified live marker for '${journal.work_db_name}'; journal retained"
+            }
+        }
+        let target_pdb = match journal.pending_drop_db_name {
+            .Some(existing_pdb) => existing_pdb.clone()
+            .None => {
+                let tag = match (try random_short_hex()) {
+                    .Ok(t) => t
+                    .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "failed to allocate rollback private drop tag: $err; journal retained"
+                    }
+                }
+                let fresh_pdb = derive_handoff_temp_db_name(
+                    "btm_drp",
+                    config.source_database,
+                    journal.work_oid,
+                    tag,
+                )
+                let j_rb_drop = HandoffJournalEntry {
+                    phase: .RollingBackOldRestored
+                    pending_drop_db_name: .Some(fresh_pdb.clone())
+                    pending_drop_expected_oid: .Some(journal.work_oid)
+                    ..journal.clone()
+                }
+                if (try save_handoff_journal(config.state_dir, j_rb_drop)) is .Err(err) {
+                    return HandoffRollbackOutcome.RollbackFailed {
+                        canonical_db_name: journal.final_fork_db_name.clone()
+                        preserved_retire_db_name: journal.retire_db_name.clone()
+                        detail: "failed to persist rollback pending_drop_db_name '$fresh_pdb' before private rename: $err; journal retained"
+                    }
+                }
+                fresh_pdb
             }
         }
         let work_drop_spec = VerifiedDropSpec {
@@ -2761,15 +2906,14 @@ priv fn rollback_verifying_canonical_handoff(
             require_admin_template_owner: false
             allow_provisional: false
         }
-        match (try exec_verified_private_retire_and_drop(config, mut admin, work_drop_spec)) {
+        match (try exec_verified_private_retire_and_drop_with_name(
+            config,
+            mut admin,
+            work_drop_spec,
+            .Some(target_pdb),
+        )) {
             .Ok(.Dropped | .DoesNotExist) => {
-                if (try remove_owned_catalog_record(
-                    config.state_dir,
-                    OwnedCatalogKey {
-                        cluster_identity: journal.cluster_identity.clone()
-                        database_name: journal.work_db_name.clone()
-                    },
-                )) is .Err(err) {
+                if (try remove_owned_catalog_record(config.state_dir, work_cat_key)) is .Err(err) {
                     return HandoffRollbackOutcome.RollbackFailed {
                         canonical_db_name: journal.final_fork_db_name.clone()
                         preserved_retire_db_name: journal.retire_db_name.clone()
@@ -2800,11 +2944,34 @@ priv fn rollback_verifying_canonical_handoff(
                 detail: "failed to dispose staged replacement '${journal.work_db_name}': $err; journal retained"
             }
         }
-    } else if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
-        return HandoffRollbackOutcome.RollbackFailed {
-            canonical_db_name: journal.final_fork_db_name.clone()
-            preserved_retire_db_name: journal.retire_db_name.clone()
-            detail: "failed to clear residual work_intent during rollback: $err; journal retained"
+    } else {
+        // Replacement DB (and any pre-persisted private drop DB) is already absent: clear any
+        // residual work_db catalog record ONLY if it still points at `journal.work_oid`, plus work_intent.
+        match (try lookup_owned_catalog_record(config.state_dir, work_cat_key)) {
+            .Ok(.Some(wcat)) => {
+                if wcat.database_oid == journal.work_oid {
+                    if (try remove_owned_catalog_record(config.state_dir, work_cat_key)) is .Err(err) {
+                        return HandoffRollbackOutcome.RollbackFailed {
+                            canonical_db_name: journal.final_fork_db_name.clone()
+                            preserved_retire_db_name: journal.retire_db_name.clone()
+                            detail: "failed to clear residual catalog record for '${journal.work_db_name}': $err; journal retained"
+                        }
+                    }
+                }
+            }
+            .Ok(.None) => ()
+            .Err(err) => return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to inspect residual catalog record for '${journal.work_db_name}': $err; journal retained"
+            }
+        }
+        if (try remove_pending_create_intent_exact(config.state_dir, work_intent_key)) is .Err(err) {
+            return HandoffRollbackOutcome.RollbackFailed {
+                canonical_db_name: journal.final_fork_db_name.clone()
+                preserved_retire_db_name: journal.retire_db_name.clone()
+                detail: "failed to clear residual work_intent during rollback: $err; journal retained"
+            }
         }
     }
 
@@ -4432,6 +4599,56 @@ priv fn cleanup_with_admin(
     }
 
     let derived_name = derive_managed_db_name(req.ownership.resource_kind, config.source_database, rid)
+
+    // Reconcile or fail closed on any outstanding handoff journal binding this target BEFORE
+    // deleting the canonical fork! If a committed handoff journal exists (e.g. after a post-commit
+    // old-fork drop / catalog remove / journal clear fault), finalize it first; if reconciliation
+    // cannot complete cleanly (or an uncommitted journal binds the resource), defer/refuse cleanup
+    // without deleting the canonical fork so the journal is never stranded!
+    if load_handoff_journal(config.state_dir)? is .Some(journal) {
+        let journal_binds_target = journal.cluster_identity == live_cluster_id
+            && journal.source_identity == config.source_identity
+            && (journal.final_fork_db_name == derived_name
+                || journal.retire_db_name == derived_name
+                || journal.work_db_name == derived_name
+                || journal.pending_drop_db_name == .Some(derived_name.clone())
+                || journal.new_ownership.resource_identity == rid
+                || journal.old_ownership.resource_identity == rid)
+        if journal_binds_target {
+            if journal.phase is .CommittedReadyToDisposeOld {
+                match reconcile_handoff_journal_with_conn(config, mut admin, live_cluster_id, .Normal)? {
+                    .Clean | .CompletedCommittedDisposal { .. } => ()
+                    .NeedsManualInspection { reason, .. } => {
+                        if reason.contains("in use") {
+                            return btm.core.CleanupOutcome.TransientFailure {
+                                record: btm.core.UnresolvedCleanupRecord {
+                                    resource_kind: req.ownership.resource_kind
+                                    resource_identity: rid.clone()
+                                    owner: req.ownership.owner.clone()
+                                    generation: req.ownership.generation
+                                    reason: "deferring cleanup of '$rid' while committed handoff journal '${journal.handoff_id}' could not dispose retired fork ($reason); preserved canonical fork and journal"
+                                    cause: .TransientFailure {
+                                        retryable: true
+                                        retry_count: req.attempt_number
+                                    }
+                                }
+                            }
+                        }
+                        return mk_ownership_lost_cleanup(
+                            req,
+                            "refusing cleanup of '$rid' while committed handoff journal '${journal.handoff_id}' failed reconciliation ($reason); preserved canonical fork and journal",
+                        )
+                    }
+                    .RolledBackToPreviousFork { .. } => ()
+                }
+            } else {
+                return mk_ownership_lost_cleanup(
+                    req,
+                    "refusing cleanup of '$rid' while uncommitted handoff journal '${journal.handoff_id}' (phase ${journal.phase}) binds this resource; run reconcile_on_startup first — preserved canonical fork and journal",
+                )
+            }
+        }
+    }
 
     // Re-query LIVE pg_database + shobj_description before trusting any cache!
     let live_info_opt: Option<CatalogDbInfo> =

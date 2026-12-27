@@ -773,6 +773,30 @@ pub fn grant_fork_app_privileges(
         defer fork_admin.close()
         grant_pid = query_self_backend_pid(mut fork_admin)?
 
+        // Defense-in-depth: refuse to grant app privileges if the cloned fork contains any
+        // PostgreSQL foreign table (`relkind = 'f'`), since `ALL TABLES` includes foreign tables
+        // and would expose shared remote servers to fork mutations!
+        let ft_res = try {
+            fork_admin.query(
+                "SELECT count(*)::bigint::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'",
+                [],
+                0u64,
+                .None,
+            )?
+        } catch {
+            err => fail map_pg_err("check_fork_foreign_tables($fork_db)", err)
+        }
+        let ft_count: u64 = if ft_res.rows.is_empty() {
+            0u64
+        } else {
+            cell_req_u64(ft_res.rows[0].view_of(), 0u64, "foreign_table_count")?
+        }
+        if ft_count > 0u64 {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "refusing to grant app privileges on fork '$fork_db' containing $ft_count PostgreSQL foreign table(s) (relkind='f')"
+            }
+        }
+
         let schema_res = try {
             fork_admin.query(
                 "SELECT nspname::text FROM pg_catalog.pg_namespace WHERE nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND nspname NOT LIKE 'pg_toast%' AND nspname NOT LIKE 'pg_temp_%' ORDER BY nspname",
@@ -1082,14 +1106,16 @@ pub struct TableSnapshot {
     pub schema_digest: str
     pub has_primary_key: bool
     pub is_zero_column: bool
+    pub is_populated: bool = true
     pub pk_rows: Map<str, str>
     pub keyless_rows: Map<str, u64>
     pub row_count: u64
 }
 
-/// Full read-only snapshot of a PostgreSQL database's user schemas, partitions, sequences,
-/// schema fingerprint, deterministic content digest, per-relation write stats digest,
-/// large-object count, and per-table snapshots for exact `diff_state`.
+/// Full read-only snapshot of a PostgreSQL database's user schemas, partitions, triggers,
+/// materialized views, sequences, schema fingerprint, deterministic content digest,
+/// per-relation write stats digest, large-object count, foreign-table count, and per-relation
+/// snapshots for exact `diff_state`.
 pub struct DatabaseSnapshot {
     pub schema_fingerprint: str
     pub content_digest: str
@@ -1098,6 +1124,7 @@ pub struct DatabaseSnapshot {
     pub sequence_count: u64
     pub rel_stats_digest: str
     pub large_object_count: u64
+    pub foreign_table_count: u64
 }
 
 priv fn push_len_bytes(mut buf: std.bytes.Bytes, data: [u8]) {
@@ -1221,11 +1248,12 @@ priv fn inspect_database_snapshot_in_tx(
         schemas.push(cell_req_str(row.view_of(), 0u64, "nspname")?)
     }
 
-    // 2. User tables (ordinary + partitioned), including partition keys, partition bounds,
-    //    and per-relation cumulative tuple write counters.
+    // 2. User relations: ordinary tables ('r'), partitioned tables ('p'), and materialized views ('m'),
+    //    including partition keys/bounds, per-relation cumulative tuple write counters,
+    //    materialized-view population state (`relispopulated`), and materialized-view SQL definition.
     let tbl_res = try {
         conn.query(
-            "SELECT n.nspname::text, c.relname::text, c.relkind::text, COALESCE(pg_catalog.pg_get_partkeydef(c.oid), '')::text, COALESCE(pg_catalog.pg_get_expr(c.relpartbound, c.oid), '')::text, pg_catalog.pg_stat_get_tuples_inserted(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_updated(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_deleted(c.oid)::bigint::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
+            "SELECT n.nspname::text, c.relname::text, c.relkind::text, COALESCE(pg_catalog.pg_get_partkeydef(c.oid), '')::text, COALESCE(pg_catalog.pg_get_expr(c.relpartbound, c.oid), '')::text, pg_catalog.pg_stat_get_tuples_inserted(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_updated(c.oid)::bigint::text, pg_catalog.pg_stat_get_tuples_deleted(c.oid)::bigint::text, c.relispopulated, CASE WHEN c.relkind = 'm' THEN COALESCE(pg_catalog.pg_get_viewdef(c.oid, true), '') ELSE '' END::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
             [],
             0u64,
             .None,
@@ -1239,6 +1267,8 @@ priv fn inspect_database_snapshot_in_tx(
     let table_kind_map: Map<str, str> = Map.new()
     let table_partkey_map: Map<str, str> = Map.new()
     let table_partbound_map: Map<str, str> = Map.new()
+    let table_populated_map: Map<str, bool> = Map.new()
+    let table_viewdef_map: Map<str, str> = Map.new()
     let rel_stats_buf = std.bytes.Bytes.with_capacity(256)
     push_str_entry(mut rel_stats_buf, "btm.pg.relstats.v1")
     rel_stats_buf.push_u64_be(tbl_res.rows.len())
@@ -1252,6 +1282,8 @@ priv fn inspect_database_snapshot_in_tx(
         let t_ins = cell_req_str(rv, 5u64, "tup_ins")?
         let t_upd = cell_req_str(rv, 6u64, "tup_upd")?
         let t_del = cell_req_str(rv, 7u64, "tup_del")?
+        let is_pop = cell_req_bool(rv, 8u64, "relispopulated")?
+        let mview_def = cell_req_str(rv, 9u64, "mview_def")?
         let rkey = encode_qualified_rel_key(sn, rn)
         table_keys.push(rkey.clone())
         table_schema_map.insert(rkey.clone(), sn)
@@ -1259,6 +1291,8 @@ priv fn inspect_database_snapshot_in_tx(
         table_kind_map.insert(rkey.clone(), rk)
         table_partkey_map.insert(rkey.clone(), pkdef)
         table_partbound_map.insert(rkey.clone(), pbound)
+        table_populated_map.insert(rkey.clone(), is_pop)
+        table_viewdef_map.insert(rkey.clone(), mview_def)
         push_str_entry(mut rel_stats_buf, rkey)
         push_str_entry(mut rel_stats_buf, t_ins)
         push_str_entry(mut rel_stats_buf, t_upd)
@@ -1290,10 +1324,10 @@ priv fn inspect_database_snapshot_in_tx(
         append_str_map_list(mut inherits_by_tbl, child_key, "${seqno}:${parent_key}")
     }
 
-    // 3. Columns per table (ordered by attnum for schema fingerprint, plus names for row queries).
+    // 3. Columns per relation (tables + materialized views, ordered by attnum).
     let col_res = try {
         conn.query(
-            "SELECT n.nspname::text, c.relname::text, a.attnum::text, a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, a.attnotnull, COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '')::text, a.attidentity::text, a.attgenerated::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE c.relkind IN ('r', 'p') AND a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname, a.attnum",
+            "SELECT n.nspname::text, c.relname::text, a.attnum::text, a.attname::text, pg_catalog.format_type(a.atttypid, a.atttypmod)::text, a.attnotnull, COALESCE(pg_catalog.pg_get_expr(ad.adbin, ad.adrelid), '')::text, a.attidentity::text, a.attgenerated::text FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum WHERE c.relkind IN ('r', 'p', 'm') AND a.attnum > 0 AND NOT a.attisdropped AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname, a.attnum",
             [],
             0u64,
             .None,
@@ -1354,10 +1388,10 @@ priv fn inspect_database_snapshot_in_tx(
         append_str_map_list(mut cons_by_tbl, rkey, btm.core.sha256_hex_digest(cbuf.view_of()))
     }
 
-    // 5. Indexes per table.
+    // 5. Indexes per relation (tables + materialized views).
     let idx_res = try {
         conn.query(
-            "SELECT n.nspname::text, t.relname::text, ic.relname::text, i.indisunique, i.indisprimary, pg_catalog.pg_get_indexdef(i.indexrelid)::text FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid = i.indrelid JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE t.relkind IN ('r', 'p') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, t.relname, ic.relname",
+            "SELECT n.nspname::text, t.relname::text, ic.relname::text, i.indisunique, i.indisprimary, pg_catalog.pg_get_indexdef(i.indexrelid)::text FROM pg_catalog.pg_index i JOIN pg_catalog.pg_class t ON t.oid = i.indrelid JOIN pg_catalog.pg_class ic ON ic.oid = i.indexrelid JOIN pg_catalog.pg_namespace n ON n.oid = t.relnamespace WHERE t.relkind IN ('r', 'p', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, t.relname, ic.relname",
             [],
             0u64,
             .None,
@@ -1383,10 +1417,49 @@ priv fn inspect_database_snapshot_in_tx(
         append_str_map_list(mut idxs_by_tbl, rkey, btm.core.sha256_hex_digest(ibuf.view_of()))
     }
 
-    // 6. Views / materialized views, custom enums, user sequences, and large-object count.
+    // 5b. Non-internal user triggers (`pg_trigger WHERE NOT tgisinternal`) and their referenced
+    //     trigger function definitions (guarded by `pg_language` so built-in C/internal trigger
+    //     functions do not trip `pg_get_functiondef`).
+    let trig_res = try {
+        conn.query(
+            "SELECT n.nspname::text, c.relname::text, c.relkind::text, t.tgname::text, t.tgenabled::text, pg_catalog.pg_get_triggerdef(t.oid, true)::text, CASE WHEN l.lanname IN ('internal', 'c') THEN l.lanname || ':' || COALESCE(p.probin, '') || ':' || p.prosrc ELSE pg_catalog.pg_get_functiondef(t.tgfoid) END::text FROM pg_catalog.pg_trigger t JOIN pg_catalog.pg_class c ON c.oid = t.tgrelid JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace JOIN pg_catalog.pg_proc p ON p.oid = t.tgfoid JOIN pg_catalog.pg_language l ON l.oid = p.prolang WHERE NOT t.tgisinternal AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname, t.tgname",
+            [],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("inspect_triggers", err)
+    }
+    let trigs_by_tbl: Map<str, Vec<str>> = Map.new()
+    let other_trigs: Vec<str> = []
+    for row in trig_res.rows {
+        let rv = row.view_of()
+        let sn = cell_req_str(rv, 0u64, "nspname")?
+        let rn = cell_req_str(rv, 1u64, "relname")?
+        let rk = cell_req_str(rv, 2u64, "relkind")?
+        let tgname = cell_req_str(rv, 3u64, "tgname")?
+        let tgenabled = cell_req_str(rv, 4u64, "tgenabled")?
+        let tgdef = cell_req_str(rv, 5u64, "tgdef")?
+        let fn_def = cell_req_str(rv, 6u64, "tg_func_def")?
+        let rkey = encode_qualified_rel_key(sn, rn)
+        let tgbuf = std.bytes.Bytes.with_capacity(256)
+        push_str_entry(mut tgbuf, rkey)
+        push_str_entry(mut tgbuf, tgname)
+        push_str_entry(mut tgbuf, tgenabled)
+        push_str_entry(mut tgbuf, tgdef)
+        push_str_entry(mut tgbuf, fn_def)
+        let tg_digest = btm.core.sha256_hex_digest(tgbuf.view_of())
+        if rk == "r" || rk == "p" || rk == "m" {
+            append_str_map_list(mut trigs_by_tbl, rkey, tg_digest)
+        } else {
+            other_trigs.push(tg_digest)
+        }
+    }
+
+    // 6. Ordinary views ('v'), custom enums, user sequences, large objects, and foreign tables ('f').
     let view_res = try {
         conn.query(
-            "SELECT n.nspname::text, c.relname::text, c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, true)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN ('v', 'm') AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
+            "SELECT n.nspname::text, c.relname::text, c.relkind::text, pg_catalog.pg_get_viewdef(c.oid, true)::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'v' AND n.nspname NOT IN ('pg_catalog', 'information_schema', '_btm_internal') AND n.nspname NOT LIKE 'pg_toast%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname, c.relname",
             [],
             0u64,
             .None,
@@ -1424,6 +1497,21 @@ priv fn inspect_database_snapshot_in_tx(
     } else {
         cell_req_u64(lo_res.rows[0].view_of(), 0u64, "lo_count")?
     }
+    let ft_res = try {
+        conn.query(
+            "SELECT count(*)::bigint::text FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind = 'f' AND n.nspname NOT IN ('pg_catalog', 'information_schema') AND n.nspname NOT LIKE 'pg_toast%'",
+            [],
+            0u64,
+            .None,
+        )?
+    } catch {
+        err => fail map_pg_err("inspect_foreign_tables", err)
+    }
+    let foreign_table_count: u64 = if ft_res.rows.is_empty() {
+        0u64
+    } else {
+        cell_req_u64(ft_res.rows[0].view_of(), 0u64, "foreign_table_count")?
+    }
 
     // 7. Primary key columns in exact key ordinal order per table.
     let pk_res = try {
@@ -1445,16 +1533,16 @@ priv fn inspect_database_snapshot_in_tx(
         append_str_map_list(mut pk_cols_by_tbl, encode_qualified_rel_key(sn, rn), col)
     }
 
-    // 8. Assemble canonical whole-DB schema fingerprint and per-table schema + PK-ordered row digests.
+    // 8. Assemble canonical whole-DB schema fingerprint and per-relation schema + row digests.
     let db_schema_buf = std.bytes.Bytes.with_capacity(1024)
-    push_str_entry(mut db_schema_buf, "btm.pg.schema.v2")
+    push_str_entry(mut db_schema_buf, "btm.pg.schema.v3")
     db_schema_buf.push_u64_be(schemas.len())
     for s in schemas {
         push_str_entry(mut db_schema_buf, s)
     }
 
     let db_content_buf = std.bytes.Bytes.with_capacity(1024)
-    push_str_entry(mut db_content_buf, "btm.pg.content.v2")
+    push_str_entry(mut db_content_buf, "btm.pg.content.v3")
 
     let tables: Map<str, TableSnapshot> = Map.new()
     db_schema_buf.push_u64_be(table_keys.len())
@@ -1466,10 +1554,13 @@ priv fn inspect_database_snapshot_in_tx(
         let rk = table_kind_map.lookup(rkey) ?? "r"
         let pkdef = table_partkey_map.lookup(rkey) ?? ""
         let pbound = table_partbound_map.lookup(rkey) ?? ""
+        let is_populated = table_populated_map.lookup(rkey) ?? true
+        let viewdef = table_viewdef_map.lookup(rkey) ?? ""
         let inhs = inherits_by_tbl.lookup(rkey) ?? []
         let cdescs = cols_desc_by_tbl.lookup(rkey) ?? []
         let cons = cons_by_tbl.lookup(rkey) ?? []
         let idxs = idxs_by_tbl.lookup(rkey) ?? []
+        let trigs = trigs_by_tbl.lookup(rkey) ?? []
         let display_name = format_display_table_name(sn, rn)
 
         let tbuf = std.bytes.Bytes.with_capacity(256)
@@ -1477,6 +1568,7 @@ priv fn inspect_database_snapshot_in_tx(
         push_str_entry(mut tbuf, rk)
         push_str_entry(mut tbuf, pkdef)
         push_str_entry(mut tbuf, pbound)
+        push_str_entry(mut tbuf, viewdef)
         tbuf.push_u64_be(inhs.len())
         for inh in inhs { push_str_entry(mut tbuf, inh) }
         tbuf.push_u64_be(cdescs.len())
@@ -1485,12 +1577,18 @@ priv fn inspect_database_snapshot_in_tx(
         for d in cons { push_str_entry(mut tbuf, d) }
         tbuf.push_u64_be(idxs.len())
         for d in idxs { push_str_entry(mut tbuf, d) }
+        tbuf.push_u64_be(trigs.len())
+        for d in trigs { push_str_entry(mut tbuf, d) }
         let table_schema_digest = btm.core.sha256_hex_digest(tbuf.view_of())
 
         push_str_entry(mut db_schema_buf, rkey)
         push_str_entry(mut db_schema_buf, table_schema_digest)
 
         // Fetch PK-ordered rows (or explicit COUNT(*) for zero-column tables!).
+        // Use `FROM ONLY` for ordinary tables (`relkind = 'r'`) so inherited child rows do not
+        // collide on parent primary keys or get double-counted alongside child table snapshots.
+        // Skip querying unpopulated materialized views (`relkind = 'm' && !is_populated`) while
+        // still hashing `is_populated` into `db_content_buf` so population-state transitions diff!
         let sorted_cols = (col_names_by_tbl.lookup(rkey) ?? []).clone()
         sorted_cols.sort()
         let pk_cols = pk_cols_by_tbl.lookup(rkey) ?? []
@@ -1503,10 +1601,18 @@ priv fn inspect_database_snapshot_in_tx(
 
         push_str_entry(mut db_content_buf, rkey)
         push_str_entry(mut db_content_buf, table_schema_digest)
+        db_content_buf.push_byte(if is_populated { 1u8 } else { 0u8 })
 
         let q_sn = sql_quote_ident(sn)?
         let q_rn = sql_quote_ident(rn)?
-        if !is_zero_col {
+        let from_clause = if rk == "r" {
+            "FROM ONLY ${q_sn}.${q_rn}"
+        } else {
+            "FROM ${q_sn}.${q_rn}"
+        }
+        if rk == "m" && !is_populated {
+            push_str_entry(mut db_content_buf, "unpopulated")
+        } else if !is_zero_col {
             let select_exprs: Vec<str> = []
             if has_pk {
                 for pkc in pk_cols {
@@ -1530,7 +1636,7 @@ priv fn inspect_database_snapshot_in_tx(
                     order_exprs.push("${pos} ASC")
                 }
             }
-            let sel_sql = "SELECT ${std.text.join(select_exprs, ", ")} FROM ${q_sn}.${q_rn} ORDER BY ${std.text.join(order_exprs, ", ")}"
+            let sel_sql = "SELECT ${std.text.join(select_exprs, ", ")} ${from_clause} ORDER BY ${std.text.join(order_exprs, ", ")}"
             let row_res = try {
                 conn.query(sel_sql, [], 0u64, .None)?
             } catch {
@@ -1574,7 +1680,7 @@ priv fn inspect_database_snapshot_in_tx(
         } else {
             // P2.3: Zero-column tables (`CREATE TABLE t ()`) still store live row counts!
             let cnt_res = try {
-                conn.query("SELECT count(*)::bigint::text FROM ${q_sn}.${q_rn}", [], 0u64, .None)?
+                conn.query("SELECT count(*)::bigint::text ${from_clause}", [], 0u64, .None)?
             } catch {
                 err => fail map_pg_err("inspect_zero_col_table_count($display_name)", err)
             }
@@ -1600,6 +1706,7 @@ priv fn inspect_database_snapshot_in_tx(
                 schema_digest: table_schema_digest
                 has_primary_key: has_pk
                 is_zero_column: is_zero_col
+                is_populated
                 pk_rows
                 keyless_rows
                 row_count
@@ -1614,6 +1721,10 @@ priv fn inspect_database_snapshot_in_tx(
         push_str_entry(mut db_schema_buf, cell_req_str(rv, 1u64, "view_name")?)
         push_str_entry(mut db_schema_buf, cell_req_str(rv, 2u64, "view_kind")?)
         push_str_entry(mut db_schema_buf, cell_req_str(rv, 3u64, "view_def")?)
+    }
+    db_schema_buf.push_u64_be(other_trigs.len())
+    for d in other_trigs {
+        push_str_entry(mut db_schema_buf, d)
     }
     db_schema_buf.push_u64_be(enum_res.rows.len())
     for row in enum_res.rows {
@@ -1687,6 +1798,7 @@ priv fn inspect_database_snapshot_in_tx(
         sequence_count
         rel_stats_digest
         large_object_count
+        foreign_table_count
     }
 }
 
@@ -1740,6 +1852,7 @@ pub fn compute_diff_summary(
             }
             (.Some(lt), .Some(rt)) => {
                 let table_schema_changed = lt.schema_digest != rt.schema_digest
+                let population_changed = lt.is_populated != rt.is_populated
                 let added: u64 = 0u64
                 let updated: u64 = 0u64
                 let deleted: u64 = 0u64
@@ -1759,7 +1872,7 @@ pub fn compute_diff_summary(
                         }
                     }
                 } else {
-                    // Multiset fallback for keyless tables and zero-column tables.
+                    // Multiset fallback for keyless tables, materialized views, and zero-column tables.
                     let all_digests: Set<str> = Set.new()
                     for k in lt.keyless_rows.keys_view() { let _ = all_digests.insert(k.clone()) }
                     for k in rt.keyless_rows.keys_view() { let _ = all_digests.insert(k.clone()) }
@@ -1773,7 +1886,10 @@ pub fn compute_diff_summary(
                         }
                     }
                 }
-                if added > 0u64 || updated > 0u64 || deleted > 0u64 || table_schema_changed {
+                if population_changed && added == 0u64 && updated == 0u64 && deleted == 0u64 {
+                    updated = 1u64
+                }
+                if added > 0u64 || updated > 0u64 || deleted > 0u64 || table_schema_changed || population_changed {
                     entries.push(btm.core.DbDiffEntry {
                         table_name: lt.full_name.clone()
                         rows_added: added

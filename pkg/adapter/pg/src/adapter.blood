@@ -10,6 +10,7 @@ namespace btm.adapter.pg
 pub struct AdapterState {
     pub config: AdapterConfig
     pub current_generation: u64
+    pub disk_synced_generation: u64 = 0
     pub next_art_seq: u64
     pub next_intent_seq: u64
     pub next_token_seq: u64
@@ -83,6 +84,7 @@ pub fn AdapterState.open_from_persisted(
             ..config.clone()
         }
         current_generation: new_generation
+        disk_synced_generation: saved.persisted_generation
         next_art_seq: 1
         next_intent_seq: next_i_seq
         next_token_seq: saved.next_token_seq
@@ -883,6 +885,11 @@ priv fn reconcile_on_startup_with_conn_locked_hook(
             live_cluster_id,
             rollback_hook,
         )?
+        let cleanup_retirement_outcomes = reconcile_pending_cleanup_retirements_with_conn(
+            config,
+            mut conn,
+            live_cluster_id,
+        )?
         // If an unresolved handoff journal remains on disk, preserve its work_intent intact
         // until the journal is cleanly resolved rather than prematurely clearing pending intents.
         let intent_outcomes: Vec<IntentReconcileOutcome> =
@@ -898,6 +905,7 @@ priv fn reconcile_on_startup_with_conn_locked_hook(
         .Ok(StartupReconcileReport {
             handoff_outcome
             intent_outcomes
+            cleanup_retirement_outcomes
         })
     } catch {
         err => .Err(err)
@@ -928,8 +936,9 @@ pub fn reconcile_pending_creates(
 } fails { btm.core.AdapterError } {
     config.validate()?
     let has_journal = load_handoff_journal(config.state_dir)?.is_some()
+    let has_retirements = !load_cleanup_retirement_ledger(config.state_dir)?.retirements.is_empty()
     let ledger = load_intent_ledger(config.state_dir)?
-    if !has_journal && ledger.intents.is_empty() {
+    if !has_journal && !has_retirements && ledger.intents.is_empty() {
         return []
     }
     let report = reconcile_on_startup(config)?
@@ -1733,6 +1742,17 @@ priv fn finalize_captured_template(
             unsupported_item: "pg_largeobject"
             required: true
             reason: "source database contains ${snap.large_object_count} PostgreSQL large object(s) in pg_largeobject_metadata which are not supported for verifiable checkpointing"
+        }
+    }
+
+    // Reject foreign tables (`relkind = 'f'` / `pg_foreign_table`): cloning preserves FDW
+    // definitions & user mappings and grants on cloned forks could expose shared external servers!
+    if snap.foreign_table_count > 0u64 {
+        rollback_verified_owned_db_best_effort(config, mut admin, prov_drop_spec, intent_key)
+        return btm.core.CaptureOutcome.RefusedUnsupportedState {
+            unsupported_item: "pg_foreign_table"
+            required: true
+            reason: "source database contains ${snap.foreign_table_count} PostgreSQL foreign table(s) (relkind='f'); refusing capture because cloned foreign tables can leak writes to external servers"
         }
     }
 
@@ -3227,6 +3247,14 @@ priv fn finalize_restored_fork(
     let (fork_snap, inspect_pid) = inspect_database_snapshot_with_pid(config, spec.work_db_name, false)?
     wait_for_own_backends_exit(mut admin, [inspect_pid])
 
+    if fork_snap.foreign_table_count > 0u64 {
+        rollback_verified_owned_db_best_effort(config, mut admin, prov_work_drop_spec, work_intent_key)
+        return btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: spec.artifact_id.clone()
+            reason: "cloned fork contains ${fork_snap.foreign_table_count} PostgreSQL foreign table(s) (relkind='f'); refusing to grant app privileges or expose non-isolated foreign table(s)"
+        }
+    }
+
     if fork_snap.schema_fingerprint != spec.artifact_schema
         || fork_snap.content_digest != spec.expected_content_digest
     {
@@ -4094,8 +4122,13 @@ pub fn execute_restore_with_hook_on_state(
     if out_res is .Ok(.Restored { .. }) {
         std.sync.Shared.with_mutex(state) { mut st =>
             let _ = st.cleaned_history.remove(dest_id)
-            if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
-                st.current_generation = req.fencing.generation
+            if req.ownership_handoff is .Some(_) {
+                if req.fencing.generation > st.current_generation {
+                    st.current_generation = req.fencing.generation
+                }
+                if req.fencing.generation > st.disk_synced_generation {
+                    st.disk_synced_generation = req.fencing.generation
+                }
             }
         }
     }
@@ -4118,6 +4151,232 @@ priv fn mk_ownership_lost_cleanup(
     }
 }
 
+priv enum StandaloneRetirementResult {
+    CompletedDisposal { disposed_oid: u64 }
+    AlreadyGoneCleared
+    UnstartedOrReplacedCleared
+    ObjectInUse { sqlstate: str, message: str }
+    OwnershipLost { reason: str }
+}
+
+/// Recovers a single durable standalone-cleanup `PendingCleanupRetirement` entry under the
+/// operation-wide mutation lock + PG advisory lock.
+///
+/// Safety invariants:
+/// - NEVER fabricates or mutates `OwnedDatabaseCatalog` records!
+/// - Verifies existing durable catalog proof at `entry.original_database_name` + live OID,
+///   canonical `COMMENT ON DATABASE`, and `expected_verification_digest` on `private_drop_db_name`
+///   BEFORE executing plain `DROP DATABASE`.
+/// - On divergence, preserves BOTH the live database AND the retirement record for inspection.
+priv fn complete_pending_cleanup_retirement_with_conn(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    entry: PendingCleanupRetirement,
+) -> StandaloneRetirementResult needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let orig_cat_key = OwnedCatalogKey {
+        cluster_identity: entry.cluster_identity.clone()
+        database_name: entry.original_database_name.clone()
+    }
+    let ret_key = CleanupRetirementKey {
+        cluster_identity: entry.cluster_identity.clone()
+        original_database_name: entry.original_database_name.clone()
+        private_drop_db_name: entry.private_drop_db_name.clone()
+    }
+
+    if query_database_info(mut admin, entry.private_drop_db_name)? is .Some(priv_info) {
+        let cat_opt = lookup_owned_catalog_record(config.state_dir, orig_cat_key)?
+        let .Some(cat) = cat_opt else {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "durable OwnedDatabaseCatalog record missing at '${entry.original_database_name}' for retired database '${entry.private_drop_db_name}' (oid=${priv_info.oid}); preserving database and retirement record"
+            }
+        }
+        let cat_matches = !cat.provisional
+            && cat.database_oid == entry.expected_oid
+            && cat.owner_role == entry.expected_owner_role
+            && cat.checkpoint_id == entry.expected_checkpoint_id
+            && cat.generation == entry.expected_ownership.generation
+            && cat.owner_id == entry.expected_ownership.owner.owner_id
+            && cat.resource_kind == entry.expected_ownership.resource_kind
+            && cat.resource_identity == entry.expected_ownership.resource_identity
+            && cat.verification_digest == entry.expected_verification_digest
+        if !cat_matches {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "durable OwnedDatabaseCatalog record at '${entry.original_database_name}' diverged from pending retirement '${entry.retirement_id}'; preserving '${entry.private_drop_db_name}' and retirement record"
+            }
+        }
+        if priv_info.oid != entry.expected_oid {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "retired database '${entry.private_drop_db_name}' live OID ${priv_info.oid} != expected OID ${entry.expected_oid}; preserving database and retirement record"
+            }
+        }
+        let .Some(raw_comment) = priv_info.comment else {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "retired database '${entry.private_drop_db_name}' (oid=${priv_info.oid}) lost its canonical COMMENT ON DATABASE; preserving database and retirement record"
+            }
+        }
+        let .Ok(live_marker) = (try DatabaseOwnershipMarker.decode_json(raw_comment)) else {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "retired database '${entry.private_drop_db_name}' (oid=${priv_info.oid}) carries a corrupt COMMENT ON DATABASE; preserving database and retirement record"
+            }
+        }
+        if live_marker.verification_digest != entry.expected_verification_digest {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "retired database '${entry.private_drop_db_name}' verification_digest diverged from pending retirement record; preserving database and retirement record"
+            }
+        }
+
+        let drop_spec = VerifiedDropSpec {
+            live_database_name: entry.private_drop_db_name.clone()
+            expected_marker_database_name: entry.original_database_name.clone()
+            expected_cluster_identity: entry.cluster_identity.clone()
+            expected_oid: entry.expected_oid
+            expected_owner_role: entry.expected_owner_role.clone()
+            expected_checkpoint_id: entry.expected_checkpoint_id.clone()
+            expected_ownership: entry.expected_ownership.clone()
+            require_admin_template_owner: entry.expected_ownership.resource_kind is .PostgresTemplate
+            allow_provisional: false
+        }
+        return match verify_private_retired_and_drop(
+            config,
+            mut admin,
+            entry.private_drop_db_name,
+            drop_spec,
+            .KeepConnectionPolicy,
+        )? {
+            .Dropped => {
+                remove_owned_catalog_record(config.state_dir, orig_cat_key)?
+                remove_pending_cleanup_retirement(config.state_dir, ret_key)?
+                StandaloneRetirementResult.CompletedDisposal {
+                    disposed_oid: entry.expected_oid
+                }
+            }
+            .DoesNotExist => {
+                remove_owned_catalog_record(config.state_dir, orig_cat_key)?
+                remove_pending_cleanup_retirement(config.state_dir, ret_key)?
+                StandaloneRetirementResult.AlreadyGoneCleared
+            }
+            .ObjectInUse { sqlstate, message } => StandaloneRetirementResult.ObjectInUse {
+                sqlstate
+                message
+            }
+            .OwnershipLost { reason } => StandaloneRetirementResult.OwnershipLost { reason }
+        }
+    }
+
+    // `private_drop_db_name` does not exist in PostgreSQL.
+    match query_database_info(mut admin, entry.original_database_name)? {
+        .Some(orig_info) => {
+            if orig_info.oid == entry.expected_oid {
+                // Crash occurred strictly BEFORE `ALTER DATABASE ... RENAME TO btm_drp_*`:
+                // original DB is still live and untouched, so clear ONLY the unstarted record!
+                remove_pending_cleanup_retirement(config.state_dir, ret_key)?
+                return StandaloneRetirementResult.UnstartedOrReplacedCleared
+            }
+            // Original DB was dropped and a different OID now occupies the name: clear stale
+            // catalog ONLY if it still points at our dropped `expected_oid`, then clear record.
+            if lookup_owned_catalog_record(config.state_dir, orig_cat_key)? is .Some(cat)
+                && cat.database_oid == entry.expected_oid
+            {
+                remove_owned_catalog_record(config.state_dir, orig_cat_key)?
+            }
+            remove_pending_cleanup_retirement(config.state_dir, ret_key)?
+            StandaloneRetirementResult.UnstartedOrReplacedCleared
+        }
+        .None => {
+            // Neither `private_drop_db_name` nor `original_database_name` exists (crash occurred
+            // after `DROP DATABASE <btm_drp_*>` and before removing catalog/retirement records).
+            if lookup_owned_catalog_record(config.state_dir, orig_cat_key)? is .Some(cat)
+                && cat.database_oid == entry.expected_oid
+            {
+                remove_owned_catalog_record(config.state_dir, orig_cat_key)?
+            }
+            remove_pending_cleanup_retirement(config.state_dir, ret_key)?
+            StandaloneRetirementResult.AlreadyGoneCleared
+        }
+    }
+}
+
+/// Reconciles all persisted standalone cleanup retirements in `<state_dir>/pg_cleanup_retirements.json`
+/// for this `(live_cluster_id, config.source_identity)` while the caller holds `pg_mutation.lock`
+/// + PG advisory lock.
+priv fn reconcile_pending_cleanup_retirements_with_conn(
+    config: AdapterConfig,
+    mut conn: pg.Conn,
+    live_cluster_id: str,
+) -> Vec<CleanupRetirementReconcileOutcome> needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let ledger = load_cleanup_retirement_ledger(config.state_dir)?
+    if ledger.retirements.is_empty() {
+        return []
+    }
+    let outcomes: Vec<CleanupRetirementReconcileOutcome> = []
+    for entry in ledger.retirements {
+        if entry.cluster_identity != live_cluster_id
+            || entry.source_identity != config.source_identity
+        {
+            continue
+        }
+        match complete_pending_cleanup_retirement_with_conn(config, mut conn, entry)? {
+            .CompletedDisposal { disposed_oid } => outcomes.push(
+                CleanupRetirementReconcileOutcome.CompletedDisposal {
+                    retirement_id: entry.retirement_id.clone()
+                    original_database_name: entry.original_database_name.clone()
+                    private_drop_db_name: entry.private_drop_db_name.clone()
+                    disposed_oid
+                },
+            )
+            .AlreadyGoneCleared | .UnstartedOrReplacedCleared => outcomes.push(
+                CleanupRetirementReconcileOutcome.AbsentCleared {
+                    retirement_id: entry.retirement_id.clone()
+                    original_database_name: entry.original_database_name.clone()
+                    private_drop_db_name: entry.private_drop_db_name.clone()
+                },
+            )
+            .ObjectInUse { sqlstate, message } => {
+                let reason = "retired database '${entry.private_drop_db_name}' is in use (SQLSTATE $sqlstate: $message); preserved intact"
+                outcomes.push(CleanupRetirementReconcileOutcome.NeedsManualInspection {
+                    retirement_id: entry.retirement_id.clone()
+                    original_database_name: entry.original_database_name.clone()
+                    private_drop_db_name: entry.private_drop_db_name.clone()
+                    reason: reason.clone()
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: entry.expected_ownership.resource_kind
+                        resource_identity: entry.expected_ownership.resource_identity.clone()
+                        owner: entry.expected_ownership.owner.clone()
+                        generation: entry.expected_ownership.generation
+                        reason
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                })
+            }
+            .OwnershipLost { reason } => outcomes.push(
+                CleanupRetirementReconcileOutcome.NeedsManualInspection {
+                    retirement_id: entry.retirement_id.clone()
+                    original_database_name: entry.original_database_name.clone()
+                    private_drop_db_name: entry.private_drop_db_name.clone()
+                    reason: reason.clone()
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: entry.expected_ownership.resource_kind
+                        resource_identity: entry.expected_ownership.resource_identity.clone()
+                        owner: entry.expected_ownership.owner.clone()
+                        generation: entry.expected_ownership.generation
+                        reason
+                        cause: .OwnershipLost { requires_operator_reclaim: true }
+                    }
+                },
+            )
+        }
+    }
+    outcomes
+}
+
 priv fn cleanup_with_admin(
     config: AdapterConfig,
     mut admin: pg.Conn,
@@ -4131,6 +4390,47 @@ priv fn cleanup_with_admin(
 } fails { btm.core.AdapterError } {
     let rid = req.ownership.resource_identity
     let live_cluster_id = query_cluster_identity(mut admin)?
+
+    // Recover any interrupted standalone cleanup retirement persisted BEFORE rename!
+    if lookup_pending_cleanup_retirement_by_resource(
+        config.state_dir,
+        CleanupRetirementLookup {
+            cluster_identity: live_cluster_id.clone()
+            source_identity: config.source_identity.clone()
+            resource_identity: rid.clone()
+        },
+    )? is .Some(pending) {
+        if !pending.expected_ownership.matches(req.ownership) {
+            return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                resource_identity: rid.clone()
+                reason: "presented OwnershipMarker does not match persisted standalone cleanup retirement '${pending.retirement_id}'"
+            }
+        }
+        match complete_pending_cleanup_retirement_with_conn(config, mut admin, pending)? {
+            .CompletedDisposal { .. } => return btm.core.CleanupOutcome.Cleaned {
+                resource_identity: rid.clone()
+            }
+            .AlreadyGoneCleared => return btm.core.CleanupOutcome.AlreadyCleaned {
+                resource_identity: rid.clone()
+            }
+            .UnstartedOrReplacedCleared => ()
+            .ObjectInUse { sqlstate, message } => return btm.core.CleanupOutcome.TransientFailure {
+                record: btm.core.UnresolvedCleanupRecord {
+                    resource_kind: req.ownership.resource_kind
+                    resource_identity: rid.clone()
+                    owner: req.ownership.owner.clone()
+                    generation: req.ownership.generation
+                    reason: "retired database '${pending.private_drop_db_name}' is in use (SQLSTATE $sqlstate: $message); refusing to terminate sessions"
+                    cause: .TransientFailure {
+                        retryable: true
+                        retry_count: req.attempt_number
+                    }
+                }
+            }
+            .OwnershipLost { reason } => return mk_ownership_lost_cleanup(req, reason)
+        }
+    }
+
     let derived_name = derive_managed_db_name(req.ownership.resource_kind, config.source_database, rid)
 
     // Re-query LIVE pg_database + shobj_description before trusting any cache!
@@ -4249,6 +4549,39 @@ priv fn cleanup_with_admin(
         }
     }
 
+    // Persist standalone private-name/OID retirement recovery record BEFORE renaming so crash
+    // recovery (via retry `cleanup_owned` or `reconcile_on_startup`) can locate and verify the
+    // privately retired database without ever stranding `btm_drp_*` or fabricating catalog proof!
+    let drop_tag = random_short_hex()?
+    let private_drop_name = derive_handoff_temp_db_name(
+        "btm_drp",
+        config.source_database,
+        live_info.oid,
+        drop_tag,
+    )
+    let ret_nonce = random_intent_nonce()?
+    let retirement_id = "pg_cln_${live_info.oid}_${ret_nonce}"
+    let ret_key = CleanupRetirementKey {
+        cluster_identity: live_cluster_id.clone()
+        original_database_name: live_info.database_name.clone()
+        private_drop_db_name: private_drop_name.clone()
+    }
+    record_pending_cleanup_retirement(
+        config.state_dir,
+        PendingCleanupRetirement {
+            retirement_id
+            cluster_identity: live_cluster_id.clone()
+            source_identity: config.source_identity.clone()
+            original_database_name: live_info.database_name.clone()
+            private_drop_db_name: private_drop_name.clone()
+            expected_oid: live_info.oid
+            expected_owner_role: live_info.owner_role.clone()
+            expected_checkpoint_id: live_marker.checkpoint_id.clone()
+            expected_ownership: req.ownership.clone()
+            expected_verification_digest: live_marker.verification_digest.clone()
+        },
+    )?
+
     // P0.1: Execute full private-retire + post-rename OID verification + plain DROP DATABASE gate!
     let drop_spec = VerifiedDropSpec {
         live_database_name: live_info.database_name.clone()
@@ -4265,33 +4598,63 @@ priv fn cleanup_with_admin(
         cluster_identity: live_cluster_id
         database_name: live_info.database_name.clone()
     }
-    match exec_verified_private_retire_and_drop(config, mut admin, drop_spec)? {
-        .Dropped => {
+    let drop_res = try exec_verified_private_retire_and_drop_with_name(
+        config,
+        mut admin,
+        drop_spec,
+        .Some(private_drop_name.clone()),
+    )
+    match drop_res {
+        .Ok(.Dropped) => {
             remove_owned_catalog_record(config.state_dir, cat_key)?
+            remove_pending_cleanup_retirement(config.state_dir, ret_key)?
             btm.core.CleanupOutcome.Cleaned {
                 resource_identity: rid.clone()
             }
         }
-        .DoesNotExist => {
+        .Ok(.DoesNotExist) => {
             remove_owned_catalog_record(config.state_dir, cat_key)?
+            remove_pending_cleanup_retirement(config.state_dir, ret_key)?
             btm.core.CleanupOutcome.AlreadyCleaned {
                 resource_identity: rid.clone()
             }
         }
-        .ObjectInUse { sqlstate, message } => btm.core.CleanupOutcome.TransientFailure {
-            record: btm.core.UnresolvedCleanupRecord {
-                resource_kind: req.ownership.resource_kind
-                resource_identity: rid.clone()
-                owner: req.ownership.owner.clone()
-                generation: req.ownership.generation
-                reason: "database '${live_info.database_name}' is in use (SQLSTATE $sqlstate: $message); refusing to terminate sessions"
-                cause: .TransientFailure {
-                    retryable: true
-                    retry_count: req.attempt_number
+        .Ok(.ObjectInUse { sqlstate, message }) => {
+            if (try query_database_info(mut admin, private_drop_name)) is .Ok(.None) {
+                match (try remove_pending_cleanup_retirement(config.state_dir, ret_key)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            btm.core.CleanupOutcome.TransientFailure {
+                record: btm.core.UnresolvedCleanupRecord {
+                    resource_kind: req.ownership.resource_kind
+                    resource_identity: rid.clone()
+                    owner: req.ownership.owner.clone()
+                    generation: req.ownership.generation
+                    reason: "database '${live_info.database_name}' is in use (SQLSTATE $sqlstate: $message); refusing to terminate sessions"
+                    cause: .TransientFailure {
+                        retryable: true
+                        retry_count: req.attempt_number
+                    }
                 }
             }
         }
-        .OwnershipLost { reason } => mk_ownership_lost_cleanup(req, reason)
+        .Ok(.OwnershipLost { reason }) => {
+            if (try query_database_info(mut admin, private_drop_name)) is .Ok(.None) {
+                match (try remove_pending_cleanup_retirement(config.state_dir, ret_key)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            mk_ownership_lost_cleanup(req, reason)
+        }
+        .Err(err) => {
+            if (try query_database_info(mut admin, private_drop_name)) is .Ok(.None) {
+                match (try remove_pending_cleanup_retirement(config.state_dir, ret_key)) {
+                    .Ok(_) | .Err(_) => ()
+                }
+            }
+            fail err
+        }
     }
 }
 
@@ -4664,8 +5027,13 @@ pub layer DbAdapter.Postgres(
         if res is .Ok(.Restored { .. }) {
             std.sync.Shared.with_mutex(state) { mut st =>
                 let _ = st.cleaned_history.remove(dest_id)
-                if req.ownership_handoff is .Some(_) && req.fencing.generation > st.current_generation {
-                    st.current_generation = req.fencing.generation
+                if req.ownership_handoff is .Some(_) {
+                    if req.fencing.generation > st.current_generation {
+                        st.current_generation = req.fencing.generation
+                    }
+                    if req.fencing.generation > st.disk_synced_generation {
+                        st.disk_synced_generation = req.fencing.generation
+                    }
                 }
             }
         }
@@ -4981,8 +5349,11 @@ priv fn sync_quiescence_from_disk_locked(
             if p.next_token_seq > st.next_token_seq {
                 st.next_token_seq = p.next_token_seq
             }
-            if p.persisted_generation >= st.current_generation {
+            if p.persisted_generation > st.current_generation {
                 st.current_generation = p.persisted_generation
+            }
+            if p.persisted_generation >= st.disk_synced_generation {
+                st.disk_synced_generation = p.persisted_generation
                 st.frozen = p.frozen
                 st.active_token = p.active_token.clone()
                 st.last_resumed_token = p.last_resumed_token.clone()
@@ -5143,6 +5514,7 @@ pub layer QuiescenceParticipant.Postgres(
 
         std.sync.Shared.with_mutex(state) { mut st =>
             st.next_token_seq = persisted_snapshot.next_token_seq
+            st.disk_synced_generation = persisted_snapshot.persisted_generation
             st.frozen = true
             st.active_token = .Some(tok.clone())
         }
@@ -5238,6 +5610,7 @@ pub layer QuiescenceParticipant.Postgres(
             }
             save_persisted_quiescence_bundle(config.state_dir, bundle)?
             std.sync.Shared.with_mutex(state) { mut st =>
+                st.disk_synced_generation = persisted.persisted_generation
                 st.frozen = false
                 st.last_resumed_token = persisted.last_resumed_token.clone()
                 st.active_token = .None
@@ -5253,9 +5626,12 @@ pub layer QuiescenceParticipant.Postgres(
         token.validate()?
         let config_init = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
 
-        // P1.3: Hold cross-process pg_quiescence.lock across restart reconciliation!
+        // P1.3: Hold cross-process pg_quiescence.lock across restart reconciliation AND reload
+        // durable quiescence state under lock BEFORE checking fencing or selecting a transition!
         let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
         defer StateLock.release(move q_lock)
+
+        sync_quiescence_from_disk_locked(state, config_init.state_dir)?
 
         let (config, decision, next_persist) = std.sync.Shared.with_mutex(state) { st =>
             fencing.verify_against(st.config.source_identity, st.current_generation)?
@@ -5331,8 +5707,12 @@ pub layer QuiescenceParticipant.Postgres(
             )
         }
 
-        // Also run startup reconciliation (handoff journal + pending intents) under strict
-        // lock order: pg_quiescence.lock (already held) -> pg_mutation.lock -> PG advisory lock!
+        if decision is .StaleOrMismatchedToken { .. } | .OwnershipLost { .. } {
+            return decision
+        }
+
+        // Also run startup reconciliation (handoff journal + cleanup retirements + pending intents)
+        // under strict lock order: pg_quiescence.lock (already held) -> pg_mutation.lock -> PG advisory lock!
         {
             let mut_lock = StateLock.acquire_mutation(config.state_dir)?
             defer StateLock.release(move mut_lock)
@@ -5352,6 +5732,7 @@ pub layer QuiescenceParticipant.Postgres(
             }
             save_persisted_quiescence_bundle(config.state_dir, bundle)?
             std.sync.Shared.with_mutex(state) { mut st =>
+                st.disk_synced_generation = persisted.persisted_generation
                 st.frozen = false
                 st.last_resumed_token = persisted.last_resumed_token.clone()
                 st.active_token = .None

@@ -87,6 +87,34 @@ pub fn run_checkpoint_store_conformance(
         "stage must reject stale generation",
     )?
 
+    // Cross-target manifest with self-consistent foreign fence MUST be rejected on stage.
+    let foreign_target = if config.target_identity.len() <= 240 {
+        "${config.target_identity}_foreign"
+    } else {
+        "wt:main:foreign-store-target"
+    }
+    let foreign_manifest = CheckpointManifest {
+        target: TargetIdentity {
+            canonical_id: foreign_target.clone()
+            ..config.parent_manifest.target.clone()
+        }
+        manifest_digest: ""
+        ..config.parent_manifest.clone()
+    }.with_computed_digest()
+    let foreign_stage_dest = harness_dest(.StagingDir, "stage:harness:foreign01", foreign_target, config.owner, gen)
+    let foreign_fence = harness_fence(foreign_target, gen, config.holder_a)
+    check_conformance(
+        (try CheckpointStore.stage(StageRequest {
+            manifest: foreign_manifest
+            publisher_id: config.holder_a.clone()
+            staging_destination: foreign_stage_dest
+            fencing: foreign_fence
+            created_at_ms: config.created_at_ms
+            artifact_transfers: config.parent_transfers.clone()
+        })) is .Err(.PreconditionFailed { .. }),
+        "stage must reject cross-target manifest with PreconditionFailed",
+    )?
+
     // 2. Stage parent with explicit transfers; enforce writer binding, handle integrity, and fencing.
     let parent_stage = harness_dest(.StagingDir, "stage:harness:parent01", config.target_identity, config.owner, gen)
     let parent_handle = CheckpointStore.stage(StageRequest {
@@ -461,6 +489,54 @@ priv fn run_db_frozen_capture_phase(
     complete_proof
 }
 
+/// Combines a guarded frozen-capture phase result with its mandatory post-phase thaw outcome
+/// so a failed thaw (error or non-`Resumed`/`AlreadyResumed` outcome) is NEVER silently obscured
+/// by an earlier capture error, preserving BOTH diagnostics and the outstanding `recovery_token`
+/// identifier so callers can retry thaw cleanly.
+pub fn resolve_guarded_db_capture_and_thaw(
+    frozen_phase_res: Result<CompleteBarrierProof, AdapterError>,
+    resume_res: Result<ResumeOutcome, AdapterError>,
+    recovery_token: QuiescenceRecoveryToken,
+) -> (CompleteBarrierProof, ResumeOutcome) fails { AdapterError } {
+    let thaw_failure_detail: Option<str> = match resume_res {
+        .Ok(.Resumed { .. }) | .Ok(.AlreadyResumed { .. }) => .None
+        .Ok(.Failed { reason, recovery_token: failed_tok }) => {
+            .Some("thaw returned ResumeOutcome.Failed ($reason); recovery_token=${failed_tok.token_id}")
+        }
+        .Ok(.OwnershipLost { participant_id, reason }) => {
+            .Some("thaw returned ResumeOutcome.OwnershipLost on '$participant_id' ($reason); recovery_token=${recovery_token.token_id}")
+        }
+        .Ok(.StaleOrMismatchedToken { participant_id, reason }) => {
+            .Some("thaw returned ResumeOutcome.StaleOrMismatchedToken on '$participant_id' ($reason); recovery_token=${recovery_token.token_id}")
+        }
+        .Err(r_err) => {
+            .Some("thaw failed with error ($r_err); recovery_token=${recovery_token.token_id}")
+        }
+    }
+    match frozen_phase_res {
+        .Err(cap_err) => {
+            if thaw_failure_detail is .Some(thaw_msg) {
+                fail AdapterError.PreconditionFailed {
+                    reason: "guarded DB capture failed ($cap_err) AND mandatory thaw failed ($thaw_msg); participant may remain frozen until retried with recovery_token=${recovery_token.token_id}"
+                }
+            }
+            fail cap_err.clone()
+        }
+        .Ok(proof) => {
+            let db_resumed = match resume_res {
+                .Ok(out) => out.clone()
+                .Err(r_err) => fail r_err.clone()
+            }
+            if thaw_failure_detail is .Some(thaw_msg) {
+                fail AdapterError.PreconditionFailed {
+                    reason: "DB participant did not thaw cleanly after capture ($thaw_msg)"
+                }
+            }
+            (proof.clone(), db_resumed)
+        }
+    }
+}
+
 /// Reusable pure contract conformance runner for SQLite (`P4B`) and PostgreSQL (`P4C`) adapters.
 /// Separates read-only `DbAdapter.check_quiesce_readiness` from actual `QuiescenceParticipant`
 /// freeze/resume and `QuiescencePlan.evaluate_publish_gate`.
@@ -521,18 +597,47 @@ pub fn run_db_adapter_conformance(
             target_identity: config.source_identity.clone()
         }],
     )?
-    // Run post-freeze capture & validation inside a guarded phase so any failure ALWAYS resumes
-    // the frozen QuiescenceParticipant before propagating the error (never leaving DB frozen).
+    // Run post-freeze capture & validation inside a guarded phase so any failure ALWAYS attempts
+    // to resume the frozen QuiescenceParticipant before returning, and preserves BOTH the capture
+    // error and any thaw failure + recovery_token ID if thaw also fails.
     let frozen_phase_res = try run_db_frozen_capture_phase(config, fence, stale_fence, db_plan, db_tok)
     let resume_res = try QuiescenceParticipant.resume(db_tok, fence)
-    let complete_proof = match frozen_phase_res {
-        .Ok(proof) => proof
-        .Err(err) => fail err
-    }
-    let db_resumed = resume_res?
+    let (complete_proof, db_resumed) = resolve_guarded_db_capture_and_thaw(
+        frozen_phase_res,
+        resume_res,
+        db_tok,
+    )?
     check_conformance(db_resumed is .Resumed { .. }, "DB participant must resume cleanly after capture")?
     let gate = db_plan.evaluate_publish_gate(complete_proof, [db_resumed])?
     check_conformance(gate is .EligibleToPublish { .. }, "coordinator publish gate must approve after clean DB thaw")?
+
+    // Stale quiescence proof MUST be rejected after QuiescenceParticipant.resume has thawed the DB!
+    let thawed_stage_id = if config.staging_destination.destination_identity.len() <= 240 {
+        "${config.staging_destination.destination_identity}_post_thaw"
+    } else {
+        match config.staging_destination.resource_kind {
+            .PostgresTemplate => "pg:tpl:post_thaw_01"
+            _ => "stage:db:post_thaw_01"
+        }
+    }
+    let thawed_stage_dest = harness_dest(
+        config.staging_destination.resource_kind,
+        thawed_stage_id,
+        config.source_identity,
+        config.owner_a,
+        gen,
+    )
+    check_conformance(
+        (try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: config.checkpoint_id.clone()
+            source_identity: config.source_identity.clone()
+            staging_destination: thawed_stage_dest
+            fencing: fence.clone()
+            require_quiesced: true
+            quiescence_proof: .Some(complete_proof.clone())
+        })) is .Err(.PreconditionFailed { .. }),
+        "capture with require_quiesced=true must reject a thawed CompleteBarrierProof with PreconditionFailed",
+    )?
 
     // Restore tests exclusively consume store-materialized published_artifact.
     let mat = config.published_artifact

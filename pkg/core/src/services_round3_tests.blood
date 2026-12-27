@@ -1436,8 +1436,9 @@ test "conformance r5: P1.1 128-char participant bounded token IDs, P1.2 reciproc
     let db_l = std.sync.Shared.share(db_h)
     let b_db = std.sync.Shared.share(blobs)
     let db_q_l = std.sync.Shared.share(db_q_h)
+    let db_q_db = std.sync.Shared.share(db_q_h)
     let err_res = provide {
-        DbAdapter.InMemory(move db_l, move b_db),
+        DbAdapter.InMemoryQuiesced(move db_l, move b_db, move db_q_db),
         QuiescenceParticipant.InMemory(move db_q_l),
     } {
         try run_db_adapter_conformance(DbConformanceConfig {
@@ -1459,4 +1460,351 @@ test "conformance r5: P1.1 128-char participant bounded token IDs, P1.2 reciproc
     // Conformance failed during capture (source_corrupt=true), AND QuiescenceParticipant was cleanly thawed (frozen == false)!
     assert err_res.is_err()
     assert std.sync.Shared.with_mutex(db_q_h) { st => !st.frozen && st.active_token.is_none() }
+}
+
+// ============================================================================
+// Merge Check Regressions (4 P1 + 1 P2):
+//   1. P1: Stale quiescence proof rejected after participant resume/token rotation
+//   2. P1: Cross-target persisted checkpoint rejected on restart and delete
+//   3. P1: QuiescenceParticipant.freeze fails without mutating state after ownership_lost
+//   4. P1: Pre-existing source isolation sentinel refuses restore (SentinelMismatch, never sentinel_verified=true)
+//   5. P2: Failed thaw during guarded capture error preserves BOTH diagnostics + recovery_token ID
+// ============================================================================
+
+test "conformance merge-check: P1 stale quiescence proof, cross-target restart delete, freeze after ownership loss, source sentinel false positive, P2 failed thaw diagnostics" {
+    let owner_a = r3_owner("owner_mc_a", "run_mc_01", .Some("fk_mc_00001"))
+    let owner_b = r3_owner("owner_mc_b", "run_mc_02", .Some("fk_mc_00002"))
+    let blobs = std.sync.Shared.new_mutex(MemBlobStore.new())
+    defer std.sync.Shared.release_mutex(move blobs)
+
+    // --- 1. [P1] Stale quiescence proof rejected after resume AND after re-freeze token rotation ---
+    let db_target = "sqlite:local:mc_quiesce.db"
+    let db_h = std.sync.Shared.new_mutex(MemDbState.new(.Sqlite, db_target, 4))
+    defer std.sync.Shared.release_mutex(move db_h)
+    let q_h = std.sync.Shared.new_mutex(MemParticipantState.new("part_mc_db", .Database, db_target, 4))
+    defer std.sync.Shared.release_mutex(move q_h)
+
+    let db_fence = r3_fence(db_target, 4, "holder_mc")
+    let cp_q = bdev.contract.CheckpointId.from_str("cp_mc_quiesce_01")?
+    let plan_q = QuiescencePlan.build(
+        "bar_mc_01",
+        [BarrierParticipantDescriptor {
+            participant_id: "part_mc_db"
+            kind: .Database
+            target_identity: db_target.clone()
+        }],
+    )?
+    let intent_q1 = QuiescenceIntentRecord {
+        intent_id: "int_mc_q1", barrier_id: "bar_mc_01", participant_id: "part_mc_db",
+        participant_kind: .Database, target_identity: db_target.clone(),
+        fencing_generation: 4, holder_id: "holder_mc", created_at_ms: 1735206000001, intent_digest: ""
+    }.with_computed_digest()
+
+    let q_l1 = std.sync.Shared.share(q_h)
+    let q_db1 = std.sync.Shared.share(q_h)
+    let db_l1 = std.sync.Shared.share(db_h)
+    let b_l1 = std.sync.Shared.share(blobs)
+    let (proof_1, tok_1) = provide {
+        QuiescenceParticipant.InMemory(move q_l1),
+        DbAdapter.InMemoryQuiesced(move db_l1, move b_l1, move q_db1),
+    } {
+        let .Frozen { recovery_token: t1 } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_mc_01", participant_id: "part_mc_db", fencing: db_fence.clone(),
+            persisted_intent: intent_q1, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected Frozen t1"); return }
+        let p1 = plan_q.verify_complete_acquisition([t1.clone()])?
+        // Pure helper succeeds while frozen with matching active token.
+        p1.verify_active_participant_token(.Some(t1.clone()), db_target, .Database, 4)?
+        // Capture succeeds while actively frozen.
+        let cap_live = DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_q.clone(), source_identity: db_target.clone(),
+            staging_destination: r3_dest(.StagingDir, "stage:mc:live01", db_target, owner_a, 4),
+            fencing: db_fence.clone(), require_quiesced: true, quiescence_proof: .Some(p1.clone())
+        })?
+        assert cap_live is .Captured { .. }
+        // Thaw the DB participant cleanly.
+        assert QuiescenceParticipant.resume(t1, db_fence)? == .Resumed { token: t1.clone() }
+        // Pure helper rejects thawed (.None) state!
+        assert (try p1.verify_active_participant_token(.None, db_target, .Database, 4)) is .Err(.PreconditionFailed { .. })
+        // Capture with the now-thawed CompleteBarrierProof MUST fail with PreconditionFailed!
+        assert (try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_q.clone(), source_identity: db_target.clone(),
+            staging_destination: r3_dest(.StagingDir, "stage:mc:thawed01", db_target, owner_a, 4),
+            fencing: db_fence.clone(), require_quiesced: true, quiescence_proof: .Some(p1.clone())
+        })) is .Err(.PreconditionFailed { .. })
+        // Re-freeze with a NEW token t2: replaying old proof_1 while t2 is active MUST STILL fail!
+        let intent_q2 = QuiescenceIntentRecord {
+            intent_id: "int_mc_q2", barrier_id: "bar_mc_02", participant_id: "part_mc_db",
+            participant_kind: .Database, target_identity: db_target.clone(),
+            fencing_generation: 4, holder_id: "holder_mc", created_at_ms: 1735206000002, intent_digest: ""
+        }.with_computed_digest()
+        let .Frozen { recovery_token: t2 } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_mc_02", participant_id: "part_mc_db", fencing: db_fence.clone(),
+            persisted_intent: intent_q2, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected Frozen t2"); return }
+        assert (try p1.verify_active_participant_token(.Some(t2.clone()), db_target, .Database, 4))
+            is .Err(.PreconditionFailed { .. })
+        assert (try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_q.clone(), source_identity: db_target.clone(),
+            staging_destination: r3_dest(.StagingDir, "stage:mc:rotated01", db_target, owner_a, 4),
+            fencing: db_fence.clone(), require_quiesced: true, quiescence_proof: .Some(p1.clone())
+        })) is .Err(.PreconditionFailed { .. })
+        assert QuiescenceParticipant.resume(t2, db_fence)? == .Resumed { token: t2.clone() }
+        (p1, t1)
+    }
+    let _ = tok_1
+    // Unpaired DbAdapter.InMemory also fails closed when require_quiesced=true!
+    let db_l_unpaired = std.sync.Shared.share(db_h)
+    let b_l_unpaired = std.sync.Shared.share(blobs)
+    provide { DbAdapter.InMemory(move db_l_unpaired, move b_l_unpaired) } {
+        assert (try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_q.clone(), source_identity: db_target.clone(),
+            staging_destination: r3_dest(.StagingDir, "stage:mc:unpaired01", db_target, owner_a, 4),
+            fencing: db_fence.clone(), require_quiesced: true, quiescence_proof: .Some(proof_1)
+        })) is .Err(.PreconditionFailed { .. })
+    }
+
+    // --- 2. [P1] Cross-target checkpoint rejected on restart load AND on delete/get/expire ---
+    let target_receiving = "wt:main:mc-store-recv"
+    let target_foreign = "wt:main:mc-store-foreign"
+    let cp_foreign = bdev.contract.CheckpointId.from_str("cp_mc_foreign_01")?
+    let pay_bytes = std.bytes.of_str("mc_ws_bytes")
+    let pay_dig = sha256_hex_digest(pay_bytes)
+    let ws_art = ArtifactEntry {
+        artifact_id: "art_mc_ws", kind: .WorkspaceSnapshot, logical_name: "ws",
+        relative_path: "ws/f.tar", digest: pay_dig.clone(), size_bytes: pay_bytes.len(),
+        required: true, verified: true, redacted: true,
+        locator: .StagedBlob {
+            staging_root_id: "stage:mc:ws", relative_path: "ws/f.tar",
+            content_digest: pay_dig.clone(), size_bytes: pay_bytes.len()
+        }
+    }
+    let foreign_manifest = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_foreign.clone(),
+        label: "foreign-target-cp", created_at_ms: 1735206100000,
+        target: TargetIdentity { canonical_id: target_foreign.clone(), worktree_fingerprint: pay_dig.clone() },
+        workspace_artifact: .Some(ws_art), manifest_digest: ""
+    }.with_computed_digest()
+    foreign_manifest.validate()?
+    foreign_manifest.verify_store_target(target_foreign)?
+    assert (try foreign_manifest.verify_store_target(target_receiving)) is .Err(.PreconditionFailed { .. })
+
+    let foreign_recs: Map<str, HistoryRecord> = Map.new()
+    foreign_recs.insert(cp_foreign.value.clone(), HistoryRecord { manifest: foreign_manifest.clone(), generation: 3 })
+    let foreign_blobs_cp: Map<str, Vec<u8>> = Map.new()
+    foreign_blobs_cp.insert("art_mc_ws", pay_bytes.clone())
+    let foreign_blobs_all: Map<str, Map<str, Vec<u8>>> = Map.new()
+    foreign_blobs_all.insert(cp_foreign.value.clone(), foreign_blobs_cp)
+    let cross_target_snap = MemPersistedStoreSnapshot {
+        target_identity: target_receiving.clone()
+        persisted_generation: 3
+        records: foreign_recs.clone()
+        published_blobs: foreign_blobs_all.clone()
+    }
+    // Restart load MUST reject foreign-target record before admitting it into receiving store!
+    assert (try MemStoreState.from_persisted_published_json(std.json.encode(cross_target_snap), 4))
+        is .Err(.PreconditionFailed { .. })
+
+    // Defense in depth: even if directly injected into store state, receiving store's fence
+    // MUST refuse delete, expire, set_pinned, and get, preserving the foreign record untouched!
+    let injected_store = std.sync.Shared.new_mutex(MemStoreState {
+        records: foreign_recs
+        published_blobs: foreign_blobs_all
+        ..MemStoreState.new(target_receiving, 4)
+    })
+    defer std.sync.Shared.release_mutex(move injected_store)
+    let st_l = std.sync.Shared.share(injected_store)
+    let b_st = std.sync.Shared.share(blobs)
+    let recv_fence = r3_fence(target_receiving, 4, "holder_recv")
+    provide { CheckpointStore.InMemory(move st_l, move b_st) } {
+        assert (try CheckpointStore.delete(cp_foreign, recv_fence)) is .Err(.PreconditionFailed { .. })
+        assert (try CheckpointStore.expire(cp_foreign, recv_fence)) is .Err(.PreconditionFailed { .. })
+        assert (try CheckpointStore.set_pinned(cp_foreign, true, recv_fence)) is .Err(.PreconditionFailed { .. })
+        assert (try CheckpointStore.get(cp_foreign)) is .Err(.PreconditionFailed { .. })
+    }
+    assert std.sync.Shared.with_mutex(injected_store) { st =>
+        if st.records.lookup(cp_foreign.value) is .Some(r) { !r.deleted && !r.expired } else { false }
+    }
+
+    // --- 3. [P1] Freeze fails WITHOUT mutating state when ownership_lost == true ---
+    let q_lost_h = std.sync.Shared.new_mutex(MemParticipantState {
+        ownership_lost: true
+        ..MemParticipantState.new("part_mc_lost", .Database, "sqlite:local:mc_lost.db", 4)
+    })
+    defer std.sync.Shared.release_mutex(move q_lost_h)
+    let lost_fence = r3_fence("sqlite:local:mc_lost.db", 4, "holder_lost")
+    let lost_intent = QuiescenceIntentRecord {
+        intent_id: "int_mc_lost", barrier_id: "bar_mc_lost", participant_id: "part_mc_lost",
+        participant_kind: .Database, target_identity: "sqlite:local:mc_lost.db",
+        fencing_generation: 4, holder_id: "holder_lost", created_at_ms: 1735206200000, intent_digest: ""
+    }.with_computed_digest()
+    let q_lost_l = std.sync.Shared.share(q_lost_h)
+    provide { QuiescenceParticipant.InMemory(move q_lost_l) } {
+        assert (try QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_mc_lost", participant_id: "part_mc_lost", fencing: lost_fence,
+            persisted_intent: lost_intent, timeout_ms: 2000
+        })) is .Err(.OwnershipMismatch { .. })
+    }
+    assert std.sync.Shared.with_mutex(q_lost_h) { st =>
+        !st.frozen && st.active_token.is_none() && st.next_token_seq == 1
+    }
+
+    // --- 4. [P1] Pre-existing source isolation sentinel refuses restore (never sentinel_verified=true) ---
+    let iso_target = "sqlite:local:mc_iso.db"
+    let iso_db_h = std.sync.Shared.new_mutex(MemDbState.new(.Sqlite, iso_target, 4))
+    defer std.sync.Shared.release_mutex(move iso_db_h)
+    let iso_cp = bdev.contract.CheckpointId.from_str("cp_mc_iso_0001")?
+    let iso_fence = r3_fence(iso_target, 4, "holder_iso")
+
+    // Capture a clean SQLite artifact first, then seed the sentinel key into source_db BEFORE restore!
+    let iso_l1 = std.sync.Shared.share(iso_db_h)
+    let iso_b1 = std.sync.Shared.share(blobs)
+    let (iso_art, iso_schema) = provide { DbAdapter.InMemory(move iso_l1, move iso_b1) } {
+        let .Captured { artifact, schema_fingerprint } = DbAdapter.capture(CaptureRequest {
+            checkpoint_id: iso_cp.clone(), source_identity: iso_target.clone(),
+            staging_destination: r3_dest(.StagingDir, "stage:mc:iso_seed", iso_target, owner_a, 4),
+            fencing: iso_fence.clone(), require_quiesced: false
+        })? else { std.test.fail_msg("expected Captured"); return }
+        (artifact, schema_fingerprint)
+    }
+    let .StagedBlob { staging_root_id: iso_sroot, relative_path: iso_srel, .. } = iso_art.locator else {
+        std.test.fail_msg("expected StagedBlob"); return
+    }
+    let iso_bytes = std.sync.Shared.with_mutex(blobs) { bs => bs.get(iso_sroot, iso_srel) } ?? []
+    let iso_mat = MaterializedArtifact {
+        checkpoint_id: iso_cp.clone(), artifact: iso_art,
+        source: .PublishedBytes { bytes: iso_bytes },
+        lease_id: "lease_mc_iso", store_generation: 4
+    }
+    // Pre-populate the exact sentinel row into source_db (without even incrementing source_write_count!).
+    std.sync.Shared.with_mutex(iso_db_h) { mut st =>
+        let stbl = st.source_db.tables.lookup("_btm_sentinels") ?? Map.new()
+        stbl.insert("preexisting_sentinel", "already_in_source")
+        st.source_db.tables.insert("_btm_sentinels", stbl)
+    }
+    let bad_sentinel = IsolationSentinel {
+        sentinel_key: "preexisting_sentinel"
+        expected_value: "fork_marker_v1"
+        source_identity: iso_target.clone()
+        fork_identity: "sqlite:fork:mc_iso_01"
+    }
+    let iso_l2 = std.sync.Shared.share(iso_db_h)
+    let iso_b2 = std.sync.Shared.share(blobs)
+    provide { DbAdapter.InMemory(move iso_l2, move iso_b2) } {
+        let rest_out = DbAdapter.restore_to_disposable(RestoreRequest {
+            checkpoint_id: iso_cp.clone()
+            materialized: iso_mat
+            destination: r3_dest(.SqliteClone, "sqlite:fork:mc_iso_01", iso_target, owner_a, 4)
+            fencing: iso_fence.clone()
+            expected_source_identity: iso_target.clone()
+            expected_schema_fingerprint: .Some(iso_schema)
+            sentinel: .Some(bad_sentinel.clone())
+        })?
+        // MUST return SentinelMismatch (NEVER Restored { sentinel_verified: true })!
+        assert rest_out is .SentinelMismatch { sentinel_key: "preexisting_sentinel", .. }
+        // And verify_isolation_sentinel agrees completely: verified=false, source_untouched=false!
+        let check_out = DbAdapter.verify_isolation_sentinel(bad_sentinel, iso_fence)?
+        assert !check_out.verified && !check_out.source_untouched
+    }
+    // Unisolated clone was NEVER exposed in st.clones or st.resources!
+    assert std.sync.Shared.with_mutex(iso_db_h) { st =>
+        !st.clones.contains("sqlite:fork:mc_iso_01") && !st.resources.contains("sqlite:fork:mc_iso_01")
+    }
+
+    // --- 5. [P2] Corrupt-source capture + transient thaw failure preserves BOTH diagnostics + recovery_token ---
+    let p2_target = "sqlite:local:mc_thaw_err.db"
+    let p2_db_h = std.sync.Shared.new_mutex(MemDbState {
+        source_corrupt: true
+        ..MemDbState.new(.Sqlite, p2_target, 4)
+    })
+    defer std.sync.Shared.release_mutex(move p2_db_h)
+    let p2_q_h = std.sync.Shared.new_mutex(MemParticipantState {
+        fail_next_resume: true
+        ..MemParticipantState.new("part_mc_thaw", .Database, p2_target, 4)
+    })
+    defer std.sync.Shared.release_mutex(move p2_q_h)
+
+    let cp_p2 = bdev.contract.CheckpointId.from_str("cp_mc_thaw_001")?
+    let p2_dummy_mat = MaterializedArtifact {
+        checkpoint_id: cp_p2.clone()
+        artifact: ArtifactEntry {
+            artifact_id: "art_mc_p2", kind: .SqliteBackup, logical_name: "db",
+            relative_path: "db/p2.sqlite", digest: pay_dig.clone(), size_bytes: pay_bytes.len(),
+            required: true, verified: true, redacted: true,
+            locator: .StagedBlob {
+                staging_root_id: "stage:mc:p2", relative_path: "db/p2.sqlite",
+                content_digest: pay_dig.clone(), size_bytes: pay_bytes.len()
+            },
+            schema_fingerprint: .Some(pay_dig.clone())
+        }
+        source: .PublishedBytes { bytes: pay_bytes }
+        lease_id: "l_mc_p2", store_generation: 4
+    }
+    let p2_db_l = std.sync.Shared.share(p2_db_h)
+    let p2_b_l = std.sync.Shared.share(blobs)
+    let p2_q_l = std.sync.Shared.share(p2_q_h)
+    let p2_q_db = std.sync.Shared.share(p2_q_h)
+    let combined_res = provide {
+        DbAdapter.InMemoryQuiesced(move p2_db_l, move p2_b_l, move p2_q_db),
+        QuiescenceParticipant.InMemory(move p2_q_l),
+    } {
+        try run_db_adapter_conformance(DbConformanceConfig {
+            engine: .Sqlite
+            source_identity: p2_target.clone()
+            current_generation: 4
+            holder_id: "holder_p2"
+            owner_a: owner_a.clone()
+            owner_b
+            checkpoint_id: cp_p2
+            staging_destination: r3_dest(.StagingDir, "stage:mc:p2_err", p2_target, owner_a, 4)
+            fork_destination: r3_dest(.SqliteClone, "sqlite:fork:mc_p2", p2_target, owner_a, 4)
+            foreign_destination_identity: "sqlite:foreign:mc_p2"
+            published_artifact: p2_dummy_mat
+            published_schema_fingerprint: pay_dig
+            mismatched_schema_digest: sha256_str_digest("schema:other_p2")
+        })
+    }
+    let active_tok = std.sync.Shared.with_mutex(p2_q_h) { st =>
+        assert st.frozen
+        st.active_token.clone()
+    }
+    let .Some(outstanding_tok) = active_tok else {
+        std.test.fail_msg("expected participant to still hold outstanding active_token after transient thaw failure")
+        return
+    }
+    let .Err(.PreconditionFailed { reason: err_reason }) = combined_res else {
+        std.test.fail_msg("expected PreconditionFailed preserving BOTH capture error and thaw failure")
+        return
+    }
+    // Verify BOTH capture error AND thaw failure AND outstanding recovery_token ID are preserved!
+    assert err_reason.contains("db conformance expected Captured")
+    assert err_reason.contains("ResumeOutcome.Failed")
+    assert err_reason.contains("recovery_token=${outstanding_tok.token_id}")
+
+    // Retrying resume with the preserved outstanding token now cleanly thaws the participant!
+    let p2_q_retry = std.sync.Shared.share(p2_q_h)
+    let p2_fence = FencingToken {
+        target_identity: p2_target
+        generation: 4
+        lease_id: "harness_fence_01"
+        holder_id: "holder_p2"
+    }
+    provide { QuiescenceParticipant.InMemory(move p2_q_retry) } {
+        assert QuiescenceParticipant.resume(outstanding_tok, p2_fence)? == .Resumed { token: outstanding_tok.clone() }
+    }
+    assert std.sync.Shared.with_mutex(p2_q_h) { st => !st.frozen && st.active_token.is_none() }
+
+    // Also prove resolve_guarded_db_capture_and_thaw preserves Err(AdapterError) on thaw!
+    let direct_err = try resolve_guarded_db_capture_and_thaw(
+        .Err(AdapterError.PreconditionFailed { reason: "capture boom" }),
+        .Err(AdapterError.TransientFailure { operation: "resume", reason: "socket timeout" }),
+        outstanding_tok,
+    )
+    let .Err(.PreconditionFailed { reason: direct_msg }) = direct_err else {
+        std.test.fail_msg("expected PreconditionFailed on dual Err")
+        return
+    }
+    assert direct_msg.contains("capture boom")
+    assert direct_msg.contains("socket timeout")
+    assert direct_msg.contains("recovery_token=${outstanding_tok.token_id}")
 }

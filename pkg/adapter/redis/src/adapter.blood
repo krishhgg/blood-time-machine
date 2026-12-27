@@ -38,6 +38,9 @@ pub struct AdapterConfig {
     /// Optional `RedisQuiescenceParticipant` ID whose persisted Redis `freeze_watermark` is
     /// verified before and after scanning `source_namespace` during `capture_fixture`.
     pub quiescence_participant_id: Option<str> = .None
+    /// Maximum encoded byte length allowed for durable on-disk handoff journals (enforced
+    /// identically before claiming/modifying Redis and during startup recovery).
+    pub max_handoff_journal_bytes: u64 = DEFAULT_MAX_HANDOFF_JOURNAL_BYTES
 }
 
 /// Tracked metadata for a disposable Redis namespace managed by this adapter instance.
@@ -59,6 +62,7 @@ pub struct AdapterState {
     pub unsupported_types: Vec<str>
     pub require_quiesced: bool
     pub quiescence_participant_id: Option<str>
+    pub max_handoff_journal_bytes: u64
     pub restore_fault_inject: RestoreFaultInjection
     pub capture_fault_inject: CaptureFaultInjection
     pub source_write_count: u64
@@ -102,6 +106,12 @@ pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.
             }
         }
     }
+    if config.max_handoff_journal_bytes == 0 || config.max_handoff_journal_bytes > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "redis_adapter.max_handoff_journal_bytes"
+            reason: "max_handoff_journal_bytes must be in 1..=$DEFAULT_MAX_HANDOFF_JOURNAL_BYTES"
+        }
+    }
     AdapterState {
         service_name: config.service_name.clone()
         source_namespace: config.source_namespace.clone()
@@ -112,6 +122,7 @@ pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.
         unsupported_types: config.unsupported_types.clone()
         require_quiesced: config.require_quiesced
         quiescence_participant_id: config.quiescence_participant_id.clone()
+        max_handoff_journal_bytes: config.max_handoff_journal_bytes
         restore_fault_inject: .None
         capture_fault_inject: .None
         source_write_count: 0
@@ -164,7 +175,11 @@ pub fn AdapterState.reconcile_handoffs(
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { btm.core.AdapterError }
 {
-    let actions = reconcile_handoff_on_startup(st.staging_base_dir, st.connection)?
+    let actions = reconcile_handoff_on_startup_bounded(
+        st.staging_base_dir,
+        st.connection,
+        st.max_handoff_journal_bytes,
+    )?
     for act in actions {
         match act {
             .RolledBackToPrior { destination_identity, .. } => {
@@ -702,7 +717,7 @@ priv fn apply_restore_and_commit_marker(
                 }
             }
             .OwnershipLost => return .OwnershipLost
-            .OwnershipMismatch => return .OwnershipTakeover {
+            .OwnershipMismatch | .PendingCommitActive => return .OwnershipTakeover {
                 reason: "ownership marker changed concurrently during atomic Lua key write"
             }
             .NestedNamespaceConflict { detail } => return .OwnershipTakeover {
@@ -734,7 +749,7 @@ priv fn apply_restore_and_commit_marker(
         )? {
             .Ok { .. } => ()
             .OwnershipLost => return .OwnershipLost
-            .OwnershipMismatch => return .OwnershipTakeover {
+            .OwnershipMismatch | .PendingCommitActive => return .OwnershipTakeover {
                 reason: "ownership marker changed concurrently before writing isolation sentinel"
             }
             .NestedNamespaceConflict { detail } => return .OwnershipTakeover {
@@ -752,7 +767,7 @@ priv fn apply_restore_and_commit_marker(
             )? {
                 .Ok { .. } => ()
                 .OwnershipLost => return .OwnershipLost
-                .OwnershipMismatch => return .OwnershipTakeover {
+                .OwnershipMismatch | .PendingCommitActive => return .OwnershipTakeover {
                     reason: "ownership marker changed concurrently before sentinel readback"
                 }
                 .NestedNamespaceConflict { detail } => return .OwnershipTakeover {
@@ -792,7 +807,7 @@ priv fn apply_restore_and_commit_marker(
     )? {
         .Ok { .. } => .Committed { sentinel_verified: sentinel_ok }
         .OwnershipLost => .OwnershipLost
-        .OwnershipMismatch => .OwnershipTakeover {
+        .OwnershipMismatch | .PendingCommitActive => .OwnershipTakeover {
             reason: "ownership marker changed concurrently before atomic finalize commit"
         }
         .NestedNamespaceConflict { detail } => .OwnershipTakeover {
@@ -801,16 +816,33 @@ priv fn apply_restore_and_commit_marker(
     }
 }
 
+/// Complete immutable snapshot of an active persisted Redis quiescence freeze barrier binding,
+/// compared verbatim across pre-scan, post-scan, and final post-staging capture rechecks.
+@derive(Eq, Show)
+priv struct ActiveFreezeBinding {
+    token_id: str
+    barrier_id: str
+    participant_id: str
+    target_identity: str
+    persisted_intent_id: str
+    persisted_intent_digest: str
+    holder_id: str
+    lease_id: str
+    generation: u64
+    frozen_at_ms: u64
+    freeze_watermark: str
+}
+
 /// Verifies the live persisted Redis quiescence freeze barrier for `(source_namespace, participant_id)`
-/// including exact fencing generation, holder_id, target_identity, absence of ownership_lost, and
-/// canonical freeze_watermark.
+/// including exact participant, target_identity, fencing generation, holder_id, lease_id,
+/// absence of ownership_lost, complete token binding, and canonical freeze_watermark.
 priv fn verify_live_freeze_barrier(
     mut client: redis.Client,
     source_namespace: str,
     quiescence_participant_id: Option<str>,
     require_quiesced: bool,
     fencing: btm.core.FencingToken,
-) -> Result<Option<str>, btm.core.CaptureOutcome>
+) -> Result<Option<ActiveFreezeBinding>, btm.core.CaptureOutcome>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { btm.core.AdapterError }
 {
@@ -834,6 +866,12 @@ priv fn verify_live_freeze_barrier(
                 })
             }
             if qrec.frozen {
+                if qrec.participant_id != qid {
+                    return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
+                        active_writer_count: 1
+                        reason: "active quiescence freeze participant '${qrec.participant_id}' does not match '$qid'"
+                    })
+                }
                 if qrec.persisted_generation != fencing.generation {
                     return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
@@ -852,7 +890,13 @@ priv fn verify_live_freeze_barrier(
                         reason: "active freeze barrier for '$qid' is missing active_token"
                     })
                 }
-                if active_tok.target_identity != source_namespace {
+                if active_tok.participant_id != qid {
+                    return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
+                        active_writer_count: 1
+                        reason: "active freeze token participant '${active_tok.participant_id}' does not match '$qid'"
+                    })
+                }
+                if active_tok.target_identity != source_namespace || active_tok.fencing.target_identity != source_namespace {
                     return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
                         reason: "active freeze token target '${active_tok.target_identity}' does not match source namespace '$source_namespace'"
@@ -870,13 +914,31 @@ priv fn verify_live_freeze_barrier(
                         reason: "active freeze holder '${active_tok.fencing.holder_id}' does not match capture fencing holder '${fencing.holder_id}'"
                     })
                 }
+                if active_tok.fencing.lease_id != fencing.lease_id {
+                    return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
+                        active_writer_count: 1
+                        reason: "active freeze lease_id '${active_tok.fencing.lease_id}' does not match capture fencing lease_id '${fencing.lease_id}'"
+                    })
+                }
                 let .Some(fwm) = qrec.freeze_watermark else {
                     return .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
                         reason: "active freeze barrier for '$qid' is missing canonical freeze_watermark"
                     })
                 }
-                .Ok(.Some(fwm))
+                .Ok(.Some(ActiveFreezeBinding {
+                    token_id: active_tok.token_id
+                    barrier_id: active_tok.barrier_id
+                    participant_id: active_tok.participant_id
+                    target_identity: active_tok.target_identity
+                    persisted_intent_id: active_tok.persisted_intent_id
+                    persisted_intent_digest: active_tok.persisted_intent_digest
+                    holder_id: active_tok.fencing.holder_id
+                    lease_id: active_tok.fencing.lease_id
+                    generation: active_tok.fencing.generation
+                    frozen_at_ms: active_tok.frozen_at_ms
+                    freeze_watermark: fwm
+                }))
             } else if require_quiesced {
                 .Err(btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
@@ -1007,16 +1069,17 @@ pub layer RedisServiceAdapter(
 
             let src_prefix = namespace_key_prefix(st.source_namespace)
 
-            // Pre-scan persisted freeze barrier check (verifies generation, holder_id,
-            // target_identity, absence of ownership_lost, and canonical freeze_watermark).
-            let expected_freeze_watermark = match verify_live_freeze_barrier(
+            // Pre-scan persisted freeze barrier check capturing the COMPLETE immutable token binding
+            // (unique token_id, barrier_id, participant_id, target_identity, intent_id, intent_digest,
+            // holder_id, lease_id, generation, frozen_at_ms, and canonical freeze_watermark).
+            let expected_freeze_binding = match verify_live_freeze_barrier(
                 mut client,
                 st.source_namespace,
                 st.quiescence_participant_id,
                 st.require_quiesced,
                 req.fencing,
             )? {
-                .Ok(wm_opt) => wm_opt
+                .Ok(b_opt) => b_opt
                 .Err(refusal) => return refusal
             }
 
@@ -1029,7 +1092,7 @@ pub layer RedisServiceAdapter(
                 req.captured_at_ms,
                 st.unsupported_types.view_of(),
             )?
-            if expected_freeze_watermark is .Some(fwm) && scan1.watermark != fwm {
+            if expected_freeze_binding is .Some(fb) && scan1.watermark != fb.freeze_watermark {
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
                     reason: "intervening write detected in source namespace between quiescence freeze() and capture_fixture() (watermark mismatch)"
@@ -1050,22 +1113,22 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            // Re-verify persisted freeze barrier AND recompute canonical content watermark AFTER
-            // scanning and BEFORE staging to fail closed on any concurrent write or barrier thaw.
-            let post_barrier_wm = match verify_live_freeze_barrier(
+            // Re-verify FULL persisted freeze binding AND recompute canonical content watermark AFTER
+            // scanning and BEFORE staging to fail closed on any concurrent write, thaw, or replacement freeze.
+            let post_barrier_binding = match verify_live_freeze_barrier(
                 mut client,
                 st.source_namespace,
                 st.quiescence_participant_id,
                 st.require_quiesced,
                 req.fencing,
             )? {
-                .Ok(wm_opt) => wm_opt
+                .Ok(b_opt) => b_opt
                 .Err(refusal) => return refusal
             }
-            if post_barrier_wm != expected_freeze_watermark {
+            if post_barrier_binding != expected_freeze_binding {
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
-                    reason: "persisted quiescence freeze barrier changed during capture_fixture()"
+                    reason: "persisted quiescence freeze barrier binding changed during capture_fixture()"
                 }
             }
             let post_watermark = compute_namespace_content_watermark(
@@ -1074,7 +1137,7 @@ pub layer RedisServiceAdapter(
                 st.unsupported_types.view_of(),
             )?
             if post_watermark != scan1.watermark
-                || (expected_freeze_watermark is .Some(fwm) && post_watermark != fwm)
+                || (expected_freeze_binding is .Some(fb) && post_watermark != fb.freeze_watermark)
             {
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
@@ -1110,9 +1173,9 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            // Final persisted freeze-barrier + watermark recheck right before staging completion:
-            // if the barrier was thawed or source mutated while staging flushed to disk, remove the
-            // newly created staging files cleanly and refuse capture.
+            // Final FULL persisted freeze-barrier + watermark recheck right before staging completion:
+            // if the barrier was thawed, replaced by a different token, or source mutated while staging
+            // flushed to disk, remove the newly created staging files cleanly and refuse capture.
             if st.quiescence_participant_id.is_some() || st.require_quiesced {
                 let final_barrier_res = verify_live_freeze_barrier(
                     mut client,
@@ -1122,8 +1185,8 @@ pub layer RedisServiceAdapter(
                     req.fencing,
                 )?
                 let final_ok = match final_barrier_res {
-                    .Ok(final_wm_opt) => {
-                        if final_wm_opt != expected_freeze_watermark {
+                    .Ok(final_binding_opt) => {
+                        if final_binding_opt != expected_freeze_binding {
                             false
                         } else {
                             let final_content_wm = compute_namespace_content_watermark(
@@ -1131,9 +1194,11 @@ pub layer RedisServiceAdapter(
                                 src_prefix.view_of(),
                                 st.unsupported_types.view_of(),
                             )?
-                            final_content_wm == scan1.watermark
-                                && (expected_freeze_watermark is .None
-                                    || expected_freeze_watermark == .Some(final_content_wm))
+                            let matches_wm = match expected_freeze_binding {
+                                .Some(fb) => final_content_wm == fb.freeze_watermark
+                                .None => true
+                            }
+                            final_content_wm == scan1.watermark && matches_wm
                         }
                     }
                     .Err(_) => false
@@ -1142,7 +1207,7 @@ pub layer RedisServiceAdapter(
                     cleanup_created_staging_paths(created_root, root_dir, created_subdirs, .Some(full_path.clone()))
                     return btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
-                        reason: "freeze barrier or source namespace changed before staging completion; cleaned up staged file and refused capture"
+                        reason: "freeze barrier binding or source namespace changed before staging completion; cleaned up staged file and refused capture"
                     }
                 }
             }
@@ -1299,11 +1364,11 @@ pub layer RedisServiceAdapter(
                 let s_key_bs: [u8] = s.sentinel_key
                 if s.source_identity != st.source_namespace
                     || s.fork_identity != dest_id
-                    || is_reserved_internal_logical_key(s_key_bs)
+                    || is_disallowed_application_logical_key(s_key_bs)
                 {
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
-                        reason: "sentinel identities do not match source/fork namespaces or use reserved key"
+                        reason: "sentinel identities do not match source/fork namespaces or use reserved key or nested marker suffix"
                     }
                 }
             }
@@ -1384,7 +1449,12 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            let new_pending_bytes = encode_live_ownership_bytes(req.destination.ownership, true)?
+            let operation_id = generate_handoff_operation_id()?
+            let new_pending_bytes = encode_live_ownership_bytes_with_op(
+                req.destination.ownership,
+                true,
+                .Some(operation_id.clone()),
+            )?
             let is_occupied = !existing_keys.is_empty() || live_snap_opt.is_some() || st.resources.contains(dest_id)
             let sentinel_ok = false
 
@@ -1445,9 +1515,10 @@ pub layer RedisServiceAdapter(
                     }
                 }
 
-                // 1. Capture complete prior-namespace backup snapshot (all 6 types + remaining TTLs)
-                //    and durably persist `BackupPersisted` -> `InstallingReplacement` journal via
-                //    `AtomicFile.commit_durable_staged(.Stable)` BEFORE modifying a single Redis key.
+                // 1. Capture complete prior-namespace backup snapshot (all 6 types + remaining TTLs),
+                //    validate ALL three encoded journal phases against `st.max_handoff_journal_bytes`
+                //    through the strict recovery parser, and exclusively create + advance the locked
+                //    `operation_id`-bound durable journal BEFORE modifying a single Redis key.
                 let backup_wall_ms = wall_clock_ms_now()
                 let backup_snap = capture_namespace_backup_snapshot(
                     mut client,
@@ -1456,6 +1527,7 @@ pub layer RedisServiceAdapter(
                     backup_wall_ms,
                 )?
                 let journal = HandoffJournalRecord.from_backup_snapshot(
+                    operation_id,
                     dest_id,
                     st.source_namespace,
                     live_marker,
@@ -1463,12 +1535,31 @@ pub layer RedisServiceAdapter(
                     backup_snap,
                     backup_wall_ms,
                 )?
-                let _ = write_handoff_journal_durable(st.staging_base_dir, journal)?
+                preflight_validate_handoff_journal_phases(journal, st.max_handoff_journal_bytes)?
+                match create_handoff_journal_exclusive(
+                    st.staging_base_dir,
+                    journal,
+                    st.max_handoff_journal_bytes,
+                )? {
+                    .Created { .. } => ()
+                    .AlreadyExists { existing_operation_id } => {
+                        fail btm.core.AdapterError.PreconditionFailed {
+                            reason: "competing or unreconciled durable handoff journal '$existing_operation_id' already exists for '$dest_id'; refusing overwrite"
+                        }
+                    }
+                }
                 let installing_journal = HandoffJournalRecord { phase: .InstallingReplacement, ..journal.clone() }
-                let _ = write_handoff_journal_durable(st.staging_base_dir, installing_journal)?
+                advance_handoff_journal_owned(
+                    st.staging_base_dir,
+                    dest_id,
+                    operation_id,
+                    installing_journal,
+                    st.max_handoff_journal_bytes,
+                )?
 
                 // 2. Atomically transition `<dest_ns>:__btm_owner__` via Lua EVAL from
-                //    `live_raw_bytes` to `new_pending_bytes` (verifying registry & absence of lost).
+                //    `live_raw_bytes` to `new_pending_bytes` (with `pending_operation_id`).
+                //    On failure, clear ONLY our own `operation_id`-bound journal.
                 match eval_transition_owner_marker(
                     mut client,
                     dest_prefix.view_of(),
@@ -1477,14 +1568,14 @@ pub layer RedisServiceAdapter(
                 )? {
                     .Ok { .. } => ()
                     .OwnershipLost => {
-                        clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "ownership_lost detected atomically before starting handoff"
                         }
                     }
-                    .OwnershipMismatch => {
-                        clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                    .OwnershipMismatch | .PendingCommitActive => {
+                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "concurrent_owner_change"
@@ -1492,7 +1583,7 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     .NestedNamespaceConflict { detail } => {
-                        clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "prefix_conflict:$detail"
@@ -1507,6 +1598,7 @@ pub layer RedisServiceAdapter(
                         mut client,
                         dest_prefix.view_of(),
                         new_pending_bytes.view_of(),
+                        false,
                     )? {
                         .Ok { .. } => .Ok(apply_restore_and_commit_marker(
                             mut client,
@@ -1520,7 +1612,7 @@ pub layer RedisServiceAdapter(
                             fault,
                         )?)
                         .OwnershipLost => .Ok(.OwnershipLost)
-                        .OwnershipMismatch => .Ok(.OwnershipTakeover {
+                        .OwnershipMismatch | .PendingCommitActive => .Ok(.OwnershipTakeover {
                             reason: "ownership marker changed concurrently before clearing prior handoff keys"
                         })
                         .NestedNamespaceConflict { detail } => .Ok(.OwnershipTakeover {
@@ -1535,8 +1627,14 @@ pub layer RedisServiceAdapter(
                             phase: .CommittedReadyToClearJournal
                             ..installing_journal
                         }
-                        let _ = write_handoff_journal_durable(st.staging_base_dir, ready_journal)?
-                        clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                        advance_handoff_journal_owned(
+                            st.staging_base_dir,
+                            dest_id,
+                            operation_id,
+                            ready_journal,
+                            st.max_handoff_journal_bytes,
+                        )?
+                        let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                         sentinel_ok = sentinel_verified
                     }
                     .Ok(.SimulatedCrash { written_keys }) => {
@@ -1568,12 +1666,14 @@ pub layer RedisServiceAdapter(
                             new_pending_bytes.view_of(),
                             installing_journal,
                         )? {
-                            .Ok { .. } => clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                            .Ok { .. } => {
+                                let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
+                            }
                             .OwnershipLost => return btm.core.RestoreOutcome.RefusedOwnershipLost {
                                 destination_identity: dest_id.clone()
                                 reason: "ownership_lost detected during sentinel rollback"
                             }
-                            .OwnershipMismatch => return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            .OwnershipMismatch | .PendingCommitActive => return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                                 destination_identity: dest_id.clone()
                                 current_owner_id: "concurrent_owner_change"
                                 reason: "concurrent takeover detected during sentinel rollback; preserving taker namespace"
@@ -1596,9 +1696,9 @@ pub layer RedisServiceAdapter(
                         )
                         match rb_res {
                             .Ok(.Ok { .. }) => {
-                                clear_handoff_journal_durable(st.staging_base_dir, dest_id)?
+                                let _ = clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)?
                             }
-                            .Ok(.OwnershipLost) | .Ok(.OwnershipMismatch) | .Ok(.NestedNamespaceConflict { .. }) => ()
+                            .Ok(.OwnershipLost) | .Ok(.OwnershipMismatch) | .Ok(.PendingCommitActive) | .Ok(.NestedNamespaceConflict { .. }) => ()
                             .Err(_) => {
                                 if (try connect_redis(st.connection)) is .Ok(fresh_c) {
                                     defer fresh_c.close()
@@ -1608,7 +1708,7 @@ pub layer RedisServiceAdapter(
                                         new_pending_bytes.view_of(),
                                         installing_journal,
                                     )) is .Ok(.Ok { .. }) {
-                                        let _ = (try clear_handoff_journal_durable(st.staging_base_dir, dest_id)).is_ok()
+                                        let _ = (try clear_handoff_journal_owned(st.staging_base_dir, dest_id, operation_id)).is_ok()
                                     }
                                 }
                             }
@@ -1678,6 +1778,7 @@ pub layer RedisServiceAdapter(
                         dest_id,
                         new_pending_bytes.view_of(),
                         .None,
+                        false,
                     )?
                     return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                         destination_identity: dest_id.clone()
@@ -1729,6 +1830,7 @@ pub layer RedisServiceAdapter(
                             mut client,
                             dest_prefix.view_of(),
                             new_pending_bytes.view_of(),
+                            false,
                         )? is .Ok { .. } {
                             let _ = eval_checked_finalize_cleanup(
                                 mut client,
@@ -1736,6 +1838,7 @@ pub layer RedisServiceAdapter(
                                 dest_id,
                                 new_pending_bytes.view_of(),
                                 .None,
+                                false,
                             )?
                         }
                         return btm.core.RestoreOutcome.SentinelMismatch { sentinel_key, reason }
@@ -1746,6 +1849,7 @@ pub layer RedisServiceAdapter(
                                 mut client,
                                 dest_prefix.view_of(),
                                 new_pending_bytes.view_of(),
+                                false,
                             )? is .Ok { .. } {
                                 let _ = eval_checked_finalize_cleanup(
                                     mut client,
@@ -1753,6 +1857,7 @@ pub layer RedisServiceAdapter(
                                     dest_id,
                                     new_pending_bytes.view_of(),
                                     .None,
+                                    false,
                                 )?
                             }
                             .Ok(())
@@ -1951,6 +2056,12 @@ pub layer RedisServiceAdapter(
                     }
                 }
                 .Some(.Ok(live_snap)) => {
+                    if live_snap.record.pending_commit {
+                        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                            resource_identity: rid.clone()
+                            reason: "live Redis ownership marker has active pending_commit=true; refusing ordinary cleanup to preserve in-progress operation or crash recovery"
+                        }
+                    }
                     if !live_snap.record.to_ownership_marker().matches(req.ownership) {
                         return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                             resource_identity: rid.clone()
@@ -1961,12 +2072,13 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            // Atomically delete user keys FIRST (checking ownership + nested-namespace isolation
-            // inside Redis Lua EVAL on every batch) and finalize marker + registry + tombstone LAST.
+            // Atomically delete user keys FIRST (enforcing committed-only ownership + nested-namespace
+            // isolation inside Redis Lua EVAL on every batch) and finalize marker + registry + tombstone LAST.
             match unlink_owned_namespace_keys_checked(
                 mut client,
                 target_prefix.view_of(),
                 live_raw_bytes.view_of(),
+                true,
             )? {
                 .Ok { .. } => ()
                 .OwnershipLost => {
@@ -1987,6 +2099,12 @@ pub layer RedisServiceAdapter(
                         reason: "live ownership marker changed concurrently before Lua unlink batch; aborted with zero keys of new owner deleted"
                     }
                 }
+                .PendingCommitActive => {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "active pending_commit claim detected atomically inside Lua unlink batch; refusing ordinary cleanup"
+                    }
+                }
                 .NestedNamespaceConflict { detail } => {
                     return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                         resource_identity: rid.clone()
@@ -2001,6 +2119,7 @@ pub layer RedisServiceAdapter(
                 rid,
                 live_raw_bytes.view_of(),
                 .Some(req.ownership.clone()),
+                true,
             )? {
                 .Ok { .. } => ()
                 .OwnershipLost => {
@@ -2019,6 +2138,12 @@ pub layer RedisServiceAdapter(
                     return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                         resource_identity: rid.clone()
                         reason: "live ownership marker changed concurrently before Lua cleanup finalize"
+                    }
+                }
+                .PendingCommitActive => {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "active pending_commit claim detected atomically inside Lua cleanup finalize; refusing ordinary cleanup"
                     }
                 }
                 .NestedNamespaceConflict { detail } => {

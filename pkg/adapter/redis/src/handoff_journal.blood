@@ -6,7 +6,9 @@ pub const HANDOFF_JOURNAL_FORMAT_VERSION: u32 = 1
 /// Subdirectory under `staging_base_dir` storing crash-durable Redis handoff journals.
 pub const HANDOFF_JOURNAL_DIR_NAME: str = "redis_handoff_journal"
 
-priv const MAX_HANDOFF_JOURNAL_BYTES: u64 = 134_217_728u64
+/// Default maximum encoded journal size (128 MiB) enforced identically by BOTH the writer
+/// (before modifying Redis) and the startup recovery reader.
+pub const DEFAULT_MAX_HANDOFF_JOURNAL_BYTES: u64 = 134_217_728u64
 
 /// Explicit durable crash-recovery phase for a higher-generation Redis `OwnershipHandoff`.
 @derive(Copy, Eq, Show, std.Json)
@@ -14,7 +16,7 @@ pub enum HandoffJournalPhase {
     /// Complete prior-namespace backup has been durably persisted on disk; Redis is still untouched.
     BackupPersisted
     /// Replacement installation is in flight (owner marker may be flipped to `pending_commit: true`
-    /// and prior keys may be cleared or partially replaced).
+    /// with matching `pending_operation_id`, and prior keys may be cleared or partially replaced).
     InstallingReplacement
     /// Replacement keys, sentinel verification, and committed live owner marker (`pending_commit: false`)
     /// all succeeded; journal is ready to be removed.
@@ -22,10 +24,13 @@ pub enum HandoffJournalPhase {
 }
 
 /// Self-contained durable handoff journal persisted via `AtomicFile.commit_durable_staged(.Stable)`
-/// before mutating an occupied Redis namespace during higher-generation `OwnershipHandoff`.
+/// under a per-destination exclusive POSIX flock before mutating an occupied Redis namespace
+/// during higher-generation `OwnershipHandoff`. Every journal update and removal is strictly
+/// bound to `operation_id` so competing handoffs can never overwrite or delete each other's journal.
 @derive(Eq, Show, std.Json)
 pub struct HandoffJournalRecord {
     pub format_version: u32
+    pub operation_id: str
     pub destination_identity: str
     pub source_namespace: str
     pub phase: HandoffJournalPhase
@@ -36,8 +41,20 @@ pub struct HandoffJournalRecord {
     pub backup_captured_wall_ms: u64
 }
 
+/// Generates a globally unique, non-reusable cryptographic handoff `operation_id` (`hop_<32-hex>`).
+pub fn generate_handoff_operation_id() -> str needs { std.sys.Random } fails { btm.core.AdapterError } {
+    let rbytes = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_operation_id"
+            reason: "failed to read entropy for unique handoff operation_id"
+        }
+    }
+    "hop_${std.enc.hex_str(rbytes.view_of())}"
+}
+
 /// Constructs a validated `HandoffJournalRecord` from a captured prior-namespace `LogicalSnapshot`.
 pub fn HandoffJournalRecord.from_backup_snapshot(
+    operation_id: str,
     destination_identity: str,
     source_namespace: str,
     prior_ownership: btm.core.OwnershipMarker,
@@ -49,6 +66,7 @@ pub fn HandoffJournalRecord.from_backup_snapshot(
     let digest = btm.core.sha256_hex_digest(raw_bytes.view_of())
     let rec = HandoffJournalRecord {
         format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+        operation_id: operation_id.clone()
         destination_identity: destination_identity.clone()
         source_namespace: source_namespace.clone()
         phase: .BackupPersisted
@@ -71,6 +89,12 @@ pub fn HandoffJournalRecord.decode_and_validate_backup(
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_handoff_journal"
             reason: "unsupported handoff journal format_version ${rec.format_version}"
+        }
+    }
+    if !bdev.contract.is_valid_opaque_id(rec.operation_id) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "invalid handoff journal operation_id '${rec.operation_id}'"
         }
     }
     if !bdev.contract.is_valid_target_identity(rec.destination_identity)
@@ -140,6 +164,95 @@ pub fn HandoffJournalRecord.validate(rec: HandoffJournalRecord) fails { btm.core
     let _ = rec.decode_and_validate_backup()?
 }
 
+/// Strict recovery parser validating byte ceiling (`<= max_journal_bytes`), UTF-8, JSON schema,
+/// SHA-256 digest, and embedded `LogicalSnapshot` integrity.
+pub fn parse_and_validate_handoff_journal_bytes(
+    raw: [u8],
+    max_journal_bytes: u64,
+) -> HandoffJournalRecord fails { btm.core.AdapterError } {
+    if max_journal_bytes == 0 || max_journal_bytes > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "max_handoff_journal_bytes"
+            reason: "max_handoff_journal_bytes must be in 1..=$DEFAULT_MAX_HANDOFF_JOURNAL_BYTES"
+        }
+    }
+    if raw.is_empty() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal payload is empty"
+        }
+    }
+    if raw.len() > max_journal_bytes {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "encoded Redis handoff journal (${raw.len()} bytes) exceeds recovery ceiling ($max_journal_bytes bytes)"
+        }
+    }
+    let text = try { std.bytes.to_str(raw)? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal bytes are not valid UTF-8"
+        }
+    }
+    let rec = try { std.json.decode<HandoffJournalRecord>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "failed to decode handoff journal JSON: $err"
+        }
+    }
+    rec.validate()?
+    rec
+}
+
+/// Encodes `record`, enforces `encoded.len() <= max_journal_bytes`, and round-trip validates the
+/// exact encoded bytes through the strict recovery reader `parse_and_validate_handoff_journal_bytes`.
+pub fn encode_and_verify_handoff_journal_bytes(
+    record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) -> Vec<u8> fails { btm.core.AdapterError } {
+    if max_journal_bytes == 0 || max_journal_bytes > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "max_handoff_journal_bytes"
+            reason: "max_handoff_journal_bytes must be in 1..=$DEFAULT_MAX_HANDOFF_JOURNAL_BYTES"
+        }
+    }
+    record.validate()?
+    let encoded = std.bytes.of_str(std.json.encode(record))
+    if encoded.len() > max_journal_bytes {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "encoded Redis handoff journal (${encoded.len()} bytes) exceeds recovery ceiling ($max_journal_bytes bytes); refusing handoff before modifying Redis"
+        }
+    }
+    let reparsed = parse_and_validate_handoff_journal_bytes(encoded.view_of(), max_journal_bytes)?
+    if reparsed != record {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal strict recovery round-trip parse diverged from original record"
+        }
+    }
+    encoded
+}
+
+/// Verifies BEFORE creating a journal file or touching Redis that ALL three handoff journal
+/// phases (`BackupPersisted`, `InstallingReplacement`, and `CommittedReadyToClearJournal`) fit
+/// within `max_journal_bytes` and round-trip cleanly through the strict recovery reader.
+pub fn preflight_validate_handoff_journal_phases(
+    backup_record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) fails { btm.core.AdapterError } {
+    let _ = encode_and_verify_handoff_journal_bytes(
+        HandoffJournalRecord { phase: .BackupPersisted, ..backup_record.clone() },
+        max_journal_bytes,
+    )?
+    let _ = encode_and_verify_handoff_journal_bytes(
+        HandoffJournalRecord { phase: .InstallingReplacement, ..backup_record.clone() },
+        max_journal_bytes,
+    )?
+    let _ = encode_and_verify_handoff_journal_bytes(
+        HandoffJournalRecord { phase: .CommittedReadyToClearJournal, ..backup_record.clone() },
+        max_journal_bytes,
+    )?
+}
+
 /// Directory storing durable Redis handoff journals under `staging_base_dir`.
 pub fn handoff_journal_dir(staging_base_dir: str) -> str {
     std.path.join(staging_base_dir, HANDOFF_JOURNAL_DIR_NAME)
@@ -150,6 +263,14 @@ pub fn handoff_journal_path(staging_base_dir: str, destination_identity: str) ->
     let digest = btm.core.sha256_str_digest(destination_identity)
     let tag = digest[7..39]
     std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.json")
+}
+
+/// Per-destination advisory lockfile path serializing journal creation, phase transitions,
+/// startup reconciliation, and removal across processes.
+pub fn handoff_journal_lock_path(staging_base_dir: str, destination_identity: str) -> str {
+    let digest = btm.core.sha256_str_digest(destination_identity)
+    let tag = digest[7..39]
+    std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.lock")
 }
 
 priv fn ensure_handoff_journal_dir(staging_base_dir: str) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
@@ -217,16 +338,32 @@ priv fn ensure_handoff_journal_dir(staging_base_dir: str) -> str needs { std.sys
     jdir
 }
 
-/// Durably persists `record` to `<staging_base_dir>/redis_handoff_journal/handoff_<hash>.json`
-/// via `std.sys.AtomicFile.commit_durable_staged(.Stable)` (atomic temp write, fsync, atomic
-/// rename, and parent directory fsync), rejecting symlinks at every path component.
-pub fn write_handoff_journal_durable(
-    staging_base_dir: str,
-    record: HandoffJournalRecord,
-) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    record.validate()?
-    let _ = ensure_handoff_journal_dir(staging_base_dir)?
-    let jpath = handoff_journal_path(staging_base_dir, record.destination_identity)
+priv fn acquire_journal_file_lock(lock_path: str) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if (try std.sys.Fs.exists(lock_path)) is .Ok(true) {
+        let lst = try { std.sys.Fs.lstat(lock_path)? } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "handoff_journal_lstat_lock"
+                reason: "failed to lstat handoff journal lockfile: $err"
+            }
+        }
+        if lst.kind is .Symlink || !(lst.kind is .File) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "handoff journal lockfile path is a symbolic link or non-regular file"
+            }
+        }
+    }
+    try { std.sys.Fs.lock_path(lock_path, .Exclusive)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_flock"
+            reason: "failed to acquire exclusive handoff journal lock '$lock_path': $err"
+        }
+    }
+}
+
+priv fn write_journal_bytes_atomic_locked(
+    jpath: str,
+    bytes: [u8],
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let leaf_exists = try { std.sys.Fs.exists(jpath)? } catch {
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "handoff_journal_check_leaf"
@@ -246,8 +383,6 @@ pub fn write_handoff_journal_durable(
             }
         }
     }
-
-    let bytes = std.bytes.of_str(std.json.encode(record))
     let af = try { std.sys.AtomicFile.create(jpath, 0o600u32)? } catch {
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "handoff_journal_create"
@@ -255,7 +390,7 @@ pub fn write_handoff_journal_durable(
         }
     }
     let write_res: Result<(), std.sys.IoError> = try {
-        af.write_all(bytes.view_of())?
+        af.write_all(bytes)?
         .Ok(())
     } catch { err => .Err(err) }
     if write_res is .Err(err) {
@@ -266,7 +401,7 @@ pub fn write_handoff_journal_durable(
         }
     }
     match try af.commit_durable_staged(.Stable) {
-        .Ok(()) => jpath
+        .Ok(()) => ()
         .Err(ace) => {
             let stage_name = match ace {
                 .Sync { .. } => "sync"
@@ -283,65 +418,10 @@ pub fn write_handoff_journal_durable(
     }
 }
 
-/// Returns true iff a pending handoff journal file exists on disk for `destination_identity`.
-pub fn has_pending_handoff_journal(
-    staging_base_dir: str,
-    destination_identity: str,
-) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
-    try { std.sys.Fs.exists(jpath)? } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
-            operation: "handoff_journal_exists"
-            reason: "failed to check pending handoff journal: $err"
-        }
-    }
-}
-
-/// Reads and validates a handoff journal file from disk with no-symlink enforcement.
-pub fn read_handoff_journal_file(
+priv fn remove_journal_file_locked(
+    jdir: str,
     jpath: str,
-) -> HandoffJournalRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let leaf_stat = try { std.sys.Fs.lstat(jpath)? } catch {
-        err => fail btm.core.AdapterError.NotFound {
-            resource: "handoff journal '$jpath' unreadable: $err"
-        }
-    }
-    if leaf_stat.kind is .Symlink || !(leaf_stat.kind is .File) {
-        fail btm.core.AdapterError.CorruptArtifact {
-            artifact_id: "redis_handoff_journal"
-            reason: "handoff journal '$jpath' is a symbolic link or non-regular file"
-        }
-    }
-    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(jpath, MAX_HANDOFF_JOURNAL_BYTES)? } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
-            operation: "handoff_journal_read"
-            reason: "failed to read handoff journal '$jpath': $err"
-        }
-    }
-    let raw = buf.into_vec()
-    let text = try { std.bytes.to_str(raw.view_of())? } catch {
-        _ => fail btm.core.AdapterError.CorruptArtifact {
-            artifact_id: "redis_handoff_journal"
-            reason: "handoff journal '$jpath' is not valid UTF-8"
-        }
-    }
-    let rec = try { std.json.decode<HandoffJournalRecord>(text)? } catch {
-        err => fail btm.core.AdapterError.CorruptArtifact {
-            artifact_id: "redis_handoff_journal"
-            reason: "failed to decode handoff journal JSON '$jpath': $err"
-        }
-    }
-    rec.validate()?
-    rec
-}
-
-/// Durably deletes the handoff journal file for `destination_identity` and fsyncs its directory.
-pub fn clear_handoff_journal_durable(
-    staging_base_dir: str,
-    destination_identity: str,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let jdir = handoff_journal_dir(staging_base_dir)
-    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
     match try std.sys.Fs.remove(jpath) {
         .Ok(()) => ()
         .Err(err) => {
@@ -363,8 +443,200 @@ pub fn clear_handoff_journal_durable(
     }
 }
 
+/// Outcome of attempting to exclusively create a new durable handoff journal under per-target lock.
+@derive(Eq, Show)
+pub enum JournalCreateResult {
+    Created { path: str }
+    AlreadyExists { existing_operation_id: str }
+}
+
+/// Exclusively creates `<staging_base_dir>/redis_handoff_journal/handoff_<hash>.json` under a
+/// per-destination exclusive POSIX flock. Refuses with `.AlreadyExists` (leaving any existing
+/// competing handoff journal completely untouched!) if a journal file already exists.
+/// Enforces `max_journal_bytes` and strict recovery readback validation BEFORE returning `.Created`.
+pub fn create_handoff_journal_exclusive(
+    staging_base_dir: str,
+    record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) -> JournalCreateResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    preflight_validate_handoff_journal_phases(record, max_journal_bytes)?
+    let encoded = encode_and_verify_handoff_journal_bytes(record, max_journal_bytes)?
+    let jdir = ensure_handoff_journal_dir(staging_base_dir)?
+    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, record.destination_identity))?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let jpath = handoff_journal_path(staging_base_dir, record.destination_identity)
+    let already_exists = try { std.sys.Fs.exists(jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_exists_locked"
+            reason: "failed to check pending handoff journal under lock: $err"
+        }
+    }
+    if already_exists {
+        let existing_op = match try read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
+            .Ok(existing) => existing.operation_id
+            .Err(_) => "unreadable_existing_journal"
+        }
+        return .AlreadyExists { existing_operation_id: existing_op }
+    }
+
+    write_journal_bytes_atomic_locked(jpath, encoded.view_of())?
+    // Verify the exact on-disk file passes strict recovery readback BEFORE mutating Redis!
+    let verify_res = try read_handoff_journal_file_bounded(jpath, max_journal_bytes)
+    match verify_res {
+        .Ok(read_back) => {
+            if read_back != record {
+                let _ = (try remove_journal_file_locked(jdir, jpath)).is_ok()
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: "redis_handoff_journal"
+                    reason: "handoff journal on-disk readback verification diverged before Redis mutation"
+                }
+            }
+            .Created { path: jpath }
+        }
+        .Err(err) => {
+            let _ = (try remove_journal_file_locked(jdir, jpath)).is_ok()
+            fail err
+        }
+    }
+}
+
+/// Durably advances an existing handoff journal under exclusive POSIX flock ONLY IF the on-disk
+/// journal's `operation_id` strictly matches `expected_operation_id`.
+pub fn advance_handoff_journal_owned(
+    staging_base_dir: str,
+    destination_identity: str,
+    expected_operation_id: str,
+    updated_record: HandoffJournalRecord,
+    max_journal_bytes: u64,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if updated_record.operation_id != expected_operation_id {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "handoff_journal.operation_id"
+            reason: "updated handoff journal operation_id does not match expected_operation_id"
+        }
+    }
+    let encoded = encode_and_verify_handoff_journal_bytes(updated_record, max_journal_bytes)?
+    let _ = ensure_handoff_journal_dir(staging_base_dir)?
+    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, destination_identity))?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
+    let existing = read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
+    if existing.operation_id != expected_operation_id {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to overwrite handoff journal owned by competing operation '${existing.operation_id}' (caller='$expected_operation_id')"
+        }
+    }
+    write_journal_bytes_atomic_locked(jpath, encoded.view_of())?
+    let read_back = read_handoff_journal_file_bounded(jpath, max_journal_bytes)?
+    if read_back != updated_record {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "advanced handoff journal readback verification diverged"
+        }
+    }
+}
+
+/// Durably deletes the handoff journal for `destination_identity` under exclusive POSIX flock
+/// ONLY IF the on-disk journal's `operation_id` strictly matches `expected_operation_id`.
+/// Returns `true` if our journal was deleted, or `false` if absent or owned by another operation
+/// (leaving any competing operation's journal completely intact!).
+pub fn clear_handoff_journal_owned(
+    staging_base_dir: str,
+    destination_identity: str,
+    expected_operation_id: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let jdir = handoff_journal_dir(staging_base_dir)
+    if (try std.sys.Fs.exists(jdir)) is .Ok(false) {
+        return false
+    }
+    let lock = acquire_journal_file_lock(handoff_journal_lock_path(staging_base_dir, destination_identity))?
+    defer std.sys.Fs.Lock.release(move lock)
+
+    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
+    let exists_now = try { std.sys.Fs.exists(jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_clear_check"
+            reason: "failed to inspect handoff journal under lock: $err"
+        }
+    }
+    if !exists_now {
+        return false
+    }
+    let existing = match try read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
+        .Ok(rec) => rec
+        .Err(_) => return false
+    }
+    if existing.operation_id != expected_operation_id {
+        return false
+    }
+    remove_journal_file_locked(jdir, jpath)?
+    true
+}
+
+/// Returns true iff a pending handoff journal file exists on disk for `destination_identity`.
+pub fn has_pending_handoff_journal(
+    staging_base_dir: str,
+    destination_identity: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let jpath = handoff_journal_path(staging_base_dir, destination_identity)
+    try { std.sys.Fs.exists(jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_exists"
+            reason: "failed to check pending handoff journal: $err"
+        }
+    }
+}
+
+/// Reads and strictly validates a handoff journal file from disk with no-symlink enforcement
+/// and explicit byte ceiling `max_journal_bytes`.
+pub fn read_handoff_journal_file_bounded(
+    jpath: str,
+    max_journal_bytes: u64,
+) -> HandoffJournalRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if max_journal_bytes == 0 || max_journal_bytes > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "max_handoff_journal_bytes"
+            reason: "max_handoff_journal_bytes must be in 1..=$DEFAULT_MAX_HANDOFF_JOURNAL_BYTES"
+        }
+    }
+    let leaf_stat = try { std.sys.Fs.lstat(jpath)? } catch {
+        err => fail btm.core.AdapterError.NotFound {
+            resource: "handoff journal '$jpath' unreadable: $err"
+        }
+    }
+    if leaf_stat.kind is .Symlink || !(leaf_stat.kind is .File) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal '$jpath' is a symbolic link or non-regular file"
+        }
+    }
+    if leaf_stat.len > max_journal_bytes {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "handoff journal '$jpath' (${leaf_stat.len} bytes) exceeds recovery ceiling ($max_journal_bytes bytes)"
+        }
+    }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(jpath, max_journal_bytes)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "handoff_journal_read"
+            reason: "failed to read handoff journal '$jpath': $err"
+        }
+    }
+    let raw = buf.into_vec()
+    parse_and_validate_handoff_journal_bytes(raw.view_of(), max_journal_bytes)?
+}
+
+/// Reads and strictly validates a handoff journal file using `DEFAULT_MAX_HANDOFF_JOURNAL_BYTES`.
+pub fn read_handoff_journal_file(
+    jpath: str,
+) -> HandoffJournalRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
+}
+
 /// Atomically rolls back `dest_prefix` to the prior namespace captured in `journal` while
-/// guarding every unlink, key write, and marker restoration with `expected_guard_bytes`.
+/// guarding every unlink, key write, and marker restoration with `expected_guard_bytes`
+/// (which carries `pending_commit: true` and `pending_operation_id == .Some(journal.operation_id)`).
 pub fn rollback_namespace_from_journal_checked(
     mut client: redis.Client,
     dest_prefix: [u8],
@@ -375,10 +647,11 @@ pub fn rollback_namespace_from_journal_checked(
     fails { btm.core.AdapterError }
 {
     let backup_snap = journal.decode_and_validate_backup()?
-    match unlink_owned_namespace_keys_checked(mut client, dest_prefix, expected_guard_bytes)? {
+    match unlink_owned_namespace_keys_checked(mut client, dest_prefix, expected_guard_bytes, false)? {
         .Ok { .. } => ()
         .OwnershipLost => return .OwnershipLost
         .OwnershipMismatch => return .OwnershipMismatch
+        .PendingCommitActive => return .PendingCommitActive
         .NestedNamespaceConflict { detail } => return .NestedNamespaceConflict { detail }
     }
     let now_wall_ms = wall_clock_ms_now()
@@ -398,6 +671,7 @@ pub fn rollback_namespace_from_journal_checked(
             .Ok { .. } => ()
             .OwnershipLost => return .OwnershipLost
             .OwnershipMismatch => return .OwnershipMismatch
+            .PendingCommitActive => return .PendingCommitActive
             .NestedNamespaceConflict { detail } => return .NestedNamespaceConflict { detail }
         }
     }
@@ -425,11 +699,12 @@ pub enum HandoffReconcileAction {
 }
 
 /// Recovers any interrupted Redis higher-generation handoffs found under
-/// `<staging_base_dir>/redis_handoff_journal/` using a fresh Redis connection after process death
-/// or connection loss.
-pub fn reconcile_handoff_on_startup(
+/// `<staging_base_dir>/redis_handoff_journal/` using a fresh Redis connection and per-target
+/// exclusive POSIX flock, enforcing `max_journal_bytes` and `operation_id` matching.
+pub fn reconcile_handoff_on_startup_bounded(
     staging_base_dir: str,
     connection: ConnectionConfig,
+    max_journal_bytes: u64,
 ) -> Vec<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { btm.core.AdapterError }
@@ -478,8 +753,16 @@ pub fn reconcile_handoff_on_startup(
 
     let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len())
     for fname in journal_names {
+        let stem = fname[0..fname.len() - 5]
+        let lock_path = std.path.join(jdir, "${stem}.lock")
+        let lock = acquire_journal_file_lock(lock_path)?
+        defer std.sys.Fs.Lock.release(move lock)
+
         let jpath = std.path.join(jdir, fname)
-        let journal = read_handoff_journal_file(jpath)?
+        if (try std.sys.Fs.exists(jpath)) is .Ok(false) {
+            continue
+        }
+        let journal = read_handoff_journal_file_bounded(jpath, max_journal_bytes)?
         let dest_id = journal.destination_identity
         let dest_prefix = namespace_key_prefix(dest_id)
 
@@ -500,11 +783,15 @@ pub fn reconcile_handoff_on_startup(
             continue
         }
         let live_marker = live_snap.record.to_ownership_marker()
+        let pending_op_matches = match live_snap.record.pending_operation_id {
+            .Some(op_id) => op_id == journal.operation_id
+            .None => true
+        }
 
         match journal.phase {
             .CommittedReadyToClearJournal => {
                 if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
-                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    remove_journal_file_locked(jdir, jpath)?
                     actions.push(.CompletedCommittedCleanup {
                         destination_identity: dest_id.clone()
                         committed_generation: journal.target_ownership.generation
@@ -518,9 +805,12 @@ pub fn reconcile_handoff_on_startup(
             }
             .BackupPersisted => {
                 if !live_snap.record.pending_commit && live_marker.matches(journal.prior_ownership) {
-                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    remove_journal_file_locked(jdir, jpath)?
                     actions.push(.ClearedUnstartedBackup { destination_identity: dest_id.clone() })
-                } else if live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
+                } else if live_snap.record.pending_commit
+                    && live_marker.matches(journal.target_ownership)
+                    && pending_op_matches
+                {
                     match rollback_namespace_from_journal_checked(
                         mut client,
                         dest_prefix.view_of(),
@@ -528,7 +818,7 @@ pub fn reconcile_handoff_on_startup(
                         journal,
                     )? {
                         .Ok { .. } => {
-                            clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                            remove_journal_file_locked(jdir, jpath)?
                             actions.push(.RolledBackToPrior {
                                 destination_identity: dest_id.clone()
                                 restored_generation: journal.prior_ownership.generation
@@ -538,7 +828,7 @@ pub fn reconcile_handoff_on_startup(
                             destination_identity: dest_id.clone()
                             reason: "ownership_lost detected atomically during startup handoff rollback"
                         })
-                        .OwnershipMismatch => actions.push(.RefusedOwnershipConflict {
+                        .OwnershipMismatch | .PendingCommitActive => actions.push(.RefusedOwnershipConflict {
                             destination_identity: dest_id.clone()
                             reason: "concurrent ownership change detected atomically during startup handoff rollback"
                         })
@@ -550,24 +840,24 @@ pub fn reconcile_handoff_on_startup(
                 } else {
                     actions.push(.RefusedOwnershipConflict {
                         destination_identity: dest_id.clone()
-                        reason: "live ownership marker diverged from BackupPersisted prior ownership"
+                        reason: "live ownership marker or operation_id diverged from BackupPersisted handoff journal"
                     })
                 }
             }
             .InstallingReplacement => {
                 if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
-                    // Process crashed after Redis marker finalized and before clearing journal.
-                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    remove_journal_file_locked(jdir, jpath)?
                     actions.push(.CompletedCommittedCleanup {
                         destination_identity: dest_id.clone()
                         committed_generation: journal.target_ownership.generation
                     })
                 } else if !live_snap.record.pending_commit && live_marker.matches(journal.prior_ownership) {
-                    // Process crashed after writing InstallingReplacement journal and before modifying Redis.
-                    clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                    remove_journal_file_locked(jdir, jpath)?
                     actions.push(.ClearedUnstartedBackup { destination_identity: dest_id.clone() })
-                } else if live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
-                    // Process crashed mid-install: roll back partial replacement and restore prior namespace!
+                } else if live_snap.record.pending_commit
+                    && live_marker.matches(journal.target_ownership)
+                    && pending_op_matches
+                {
                     match rollback_namespace_from_journal_checked(
                         mut client,
                         dest_prefix.view_of(),
@@ -575,7 +865,7 @@ pub fn reconcile_handoff_on_startup(
                         journal,
                     )? {
                         .Ok { .. } => {
-                            clear_handoff_journal_durable(staging_base_dir, dest_id)?
+                            remove_journal_file_locked(jdir, jpath)?
                             actions.push(.RolledBackToPrior {
                                 destination_identity: dest_id.clone()
                                 restored_generation: journal.prior_ownership.generation
@@ -585,7 +875,7 @@ pub fn reconcile_handoff_on_startup(
                             destination_identity: dest_id.clone()
                             reason: "ownership_lost detected atomically during startup handoff rollback"
                         })
-                        .OwnershipMismatch => actions.push(.RefusedOwnershipConflict {
+                        .OwnershipMismatch | .PendingCommitActive => actions.push(.RefusedOwnershipConflict {
                             destination_identity: dest_id.clone()
                             reason: "concurrent ownership change detected atomically during startup handoff rollback"
                         })
@@ -597,11 +887,22 @@ pub fn reconcile_handoff_on_startup(
                 } else {
                     actions.push(.RefusedOwnershipConflict {
                         destination_identity: dest_id.clone()
-                        reason: "live ownership marker does not match InstallingReplacement prior or target ownership"
+                        reason: "live ownership marker or operation_id does not match InstallingReplacement handoff journal"
                     })
                 }
             }
         }
     }
     actions
+}
+
+/// Recovers interrupted Redis higher-generation handoffs using `DEFAULT_MAX_HANDOFF_JOURNAL_BYTES`.
+pub fn reconcile_handoff_on_startup(
+    staging_base_dir: str,
+    connection: ConnectionConfig,
+) -> Vec<HandoffReconcileAction>
+    needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
+    fails { btm.core.AdapterError }
+{
+    reconcile_handoff_on_startup_bounded(staging_base_dir, connection, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
 }

@@ -353,9 +353,10 @@ pub layer CheckpointStore.InMemory(
                 }
             }
 
-            // Validate parent checkpoint reference strictly before staging.
+            // Validate parent checkpoint reference strictly through lookup_verified_record
+            // (enforcing store target identity + manifest identity) before staging.
             if req.parent_checkpoint_id is .Some(pid) {
-                let .Some(parent_rec) = st.records.lookup(pid.value) else {
+                let .Some(parent_rec) = lookup_verified_record(st.records, pid, st.target_identity)? else {
                     fail AdapterError.NotFound {
                         resource: pid.value.clone()
                     }
@@ -441,6 +442,17 @@ pub layer CheckpointStore.InMemory(
             if entry.manifest.checkpoint_id != handle.checkpoint_id {
                 errors.push("manifest checkpoint_id does not match StagingHandle.checkpoint_id")
             }
+            if entry.parent_checkpoint_id is .Some(pid) {
+                match try lookup_verified_record(st.records, pid, st.target_identity) {
+                    .Ok(.Some(parent_rec)) => {
+                        if parent_rec.durability_uncertain || parent_rec.expired || parent_rec.deleted {
+                            errors.push("parent checkpoint '${pid.value}' is not durable and active")
+                        }
+                    }
+                    .Ok(.None) => errors.push("parent checkpoint '${pid.value}' does not exist")
+                    .Err(_) => errors.push("parent checkpoint '${pid.value}' failed store target or manifest verification")
+                }
+            }
             if !errors.is_empty() {
                 return ValidationReport {
                     staging_id: handle.staging_id.clone()
@@ -518,15 +530,17 @@ pub layer CheckpointStore.InMemory(
                 }
             }
             let cp_key = entry.manifest.checkpoint_id.value
-            if st.records.contains(cp_key) {
+            if lookup_verified_record(st.records, entry.manifest.checkpoint_id, st.target_identity)?.is_some() {
                 return PublicationOutcome.Unpublished {
                     error: .CompetingPublisher {
                         checkpoint_id: entry.manifest.checkpoint_id.clone()
                     }
                 }
             }
-            if entry.parent_checkpoint_id is .Some(pid) {
-                let .Some(parent_rec) = st.records.lookup(pid.value) else {
+            // Validate parent checkpoint strictly through lookup_verified_record BEFORE
+            // mutating any store state so foreign-target or corrupt parents fail closed.
+            let verified_parent: Option<(str, HistoryRecord)> = if entry.parent_checkpoint_id is .Some(pid) {
+                let .Some(parent_rec) = lookup_verified_record(st.records, pid, st.target_identity)? else {
                     return PublicationOutcome.Unpublished {
                         error: .InvalidParentCheckpoint {
                             parent_checkpoint_id: pid.clone()
@@ -542,6 +556,9 @@ pub layer CheckpointStore.InMemory(
                         }
                     }
                 }
+                .Some((pid.value.clone(), parent_rec))
+            } else {
+                .None
             }
             if st.simulate_fail_before_publish {
                 st.simulate_fail_before_publish = false
@@ -567,15 +584,13 @@ pub layer CheckpointStore.InMemory(
             }
             st.records.insert(cp_key.clone(), rec)
             st.published_blobs.insert(cp_key.clone(), entry.stored_blobs.clone())
-            if entry.parent_checkpoint_id is .Some(parent_id) {
-                if st.records.lookup(parent_id.value) is .Some(parent_rec) {
-                    let deps = parent_rec.dependent_checkpoints.clone()
-                    deps.push(entry.manifest.checkpoint_id.clone())
-                    st.records.insert(
-                        parent_id.value.clone(),
-                        HistoryRecord { dependent_checkpoints: deps, ..parent_rec.clone() },
-                    )
-                }
+            if verified_parent is .Some((parent_key, parent_rec)) {
+                let deps = parent_rec.dependent_checkpoints.clone()
+                deps.push(entry.manifest.checkpoint_id.clone())
+                st.records.insert(
+                    parent_key,
+                    HistoryRecord { dependent_checkpoints: deps, ..parent_rec.clone() },
+                )
             }
             let _ = st.staged.remove(handle.staging_id)
             if uncertain {
@@ -638,10 +653,21 @@ pub layer CheckpointStore.InMemory(
             }
             for k in rec_keys {
                 if st.records.lookup(k) is .Some(rec) && rec.durability_uncertain {
-                    // MUST recompute canonical manifest digest, verify store target identity,
-                    // AND verify real SHA-256 over stored artifact bytes before promoting.
-                    let manifest_ok = (try rec.manifest.validate()).is_ok()
+                    // MUST verify map-key identity, store target identity, parent target identity,
+                    // canonical manifest digest, AND real SHA-256 over stored artifact bytes
+                    // before promoting any uncertain record.
+                    let parent_ok = if rec.parent_checkpoint_id is .Some(pid) {
+                        match try lookup_verified_record(st.records, pid, st.target_identity) {
+                            .Ok(.Some(p)) => !p.deleted
+                            _ => false
+                        }
+                    } else {
+                        true
+                    }
+                    let manifest_ok = rec.manifest.checkpoint_id.value == k
+                        && (try rec.manifest.validate()).is_ok()
                         && (try rec.manifest.verify_store_target(st.target_identity)).is_ok()
+                        && parent_ok
                     let blobs = st.published_blobs.lookup(k) ?? Map.new()
                     let blob_errs = verify_stored_blobs_match_manifest(rec.manifest, blobs)
                     if manifest_ok && blob_errs.is_empty() {
@@ -804,7 +830,8 @@ pub layer CheckpointStore.InMemory(
                 if out.len() >= filter.limit {
                     break
                 }
-                if st.records.lookup(k) is .Some(rec) {
+                let cp_id = bdev.contract.CheckpointId { value: k.clone() }
+                if lookup_verified_record(st.records, cp_id, st.target_identity)? is .Some(rec) {
                     if filter.pinned_only && !rec.pinned { continue }
                     if !filter.include_expired && rec.expired { continue }
                     if !filter.include_deleted && rec.deleted { continue }
@@ -940,6 +967,9 @@ pub layer CheckpointStore.InMemory(
                     reason: "cannot expire checkpoint '$key' while pinned, leased, or referenced by dependent checkpoints"
                 }
             }
+            if rec.parent_checkpoint_id is .Some(pid) {
+                let _ = lookup_verified_record(st.records, pid, st.target_identity)?
+            }
             let updated = HistoryRecord { expired: true, ..rec.clone() }
             st.records.insert(key.clone(), updated.clone())
             updated
@@ -969,23 +999,34 @@ pub layer CheckpointStore.InMemory(
                     reason: "cannot delete checkpoint '$key' while pinned, leased, or referenced by dependent checkpoints"
                 }
             }
+            // Verify any referenced parent record strictly through lookup_verified_record BEFORE
+            // mutating either the child or the parent so foreign-target parents fail closed
+            // atomically with zero mutation to either record.
+            let verified_parent: Option<(str, HistoryRecord)> = if rec.parent_checkpoint_id is .Some(pid) {
+                if lookup_verified_record(st.records, pid, st.target_identity)? is .Some(parent_rec) {
+                    .Some((pid.value.clone(), parent_rec))
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+
             let updated = HistoryRecord { deleted: true, ..rec.clone() }
             st.records.insert(key.clone(), updated.clone())
 
-            // Transactionally release this child's retention reference from its parent checkpoint.
-            if rec.parent_checkpoint_id is .Some(pid) {
-                if st.records.lookup(pid.value) is .Some(parent_rec) {
-                    let remaining_deps: Vec<bdev.contract.CheckpointId> = []
-                    for dep in parent_rec.dependent_checkpoints {
-                        if dep != checkpoint_id {
-                            remaining_deps.push(dep.clone())
-                        }
+            // Transactionally release this child's retention reference from its verified parent checkpoint.
+            if verified_parent is .Some((pid_key, parent_rec)) {
+                let remaining_deps: Vec<bdev.contract.CheckpointId> = []
+                for dep in parent_rec.dependent_checkpoints {
+                    if dep != checkpoint_id {
+                        remaining_deps.push(dep.clone())
                     }
-                    st.records.insert(
-                        pid.value.clone(),
-                        HistoryRecord { dependent_checkpoints: remaining_deps, ..parent_rec.clone() },
-                    )
                 }
+                st.records.insert(
+                    pid_key,
+                    HistoryRecord { dependent_checkpoints: remaining_deps, ..parent_rec.clone() },
+                )
             }
             updated
         }
@@ -2092,14 +2133,43 @@ pub layer DbAdapter.InMemoryQuiesced(
     }
 
     fn capture(req: CaptureRequest) -> CaptureOutcome fails { AdapterError } {
-        let live_tok: Option<QuiescenceRecoveryToken> = std.sync.Shared.with_mutex(participant) { qst =>
-            if qst.frozen && !qst.ownership_lost {
-                qst.active_token.clone()
+        req.validate()?
+        // Strict acyclic lock order: participant -> db_state -> blob_store.
+        // Holding `participant` mutex across both live quiescence verification AND
+        // `mem_db_capture` prevents any concurrent `resume`, `reconcile_after_restart`,
+        // or ownership-loss transition from interleaving before the snapshot is taken,
+        // and rejects superseded pre-restart recovery tokens from authorizing capture.
+        std.sync.Shared.with_mutex(participant) { qst =>
+            let live_tok: Option<QuiescenceRecoveryToken> = if req.require_quiesced {
+                if qst.current_generation != req.fencing.generation {
+                    fail AdapterError.StaleGeneration {
+                        target_identity: req.source_identity.clone()
+                        expected: qst.current_generation
+                        actual: req.fencing.generation
+                    }
+                }
+                if qst.frozen && !qst.ownership_lost {
+                    if qst.active_token is .Some(tok) {
+                        if tok.fencing.generation != qst.current_generation {
+                            fail AdapterError.PreconditionFailed {
+                                reason: "pre-restart recovery token '${tok.token_id}' (generation ${tok.fencing.generation}) cannot authorize capture at participant generation ${qst.current_generation}"
+                            }
+                        }
+                        Option.Some(tok.clone())
+                    } else {
+                        Option.None
+                    }
+                } else {
+                    Option.None
+                }
             } else {
                 Option.None
             }
+            if req.require_quiesced {
+                req.validate_with_active_quiescence(live_tok)?
+            }
+            mem_db_capture(state, blob_store, req, live_tok)?
         }
-        mem_db_capture(state, blob_store, req, live_tok)?
     }
 
     fn validate_artifact(artifact: ArtifactEntry) -> ArtifactValidation fails { AdapterError } {

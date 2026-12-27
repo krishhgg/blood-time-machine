@@ -1808,3 +1808,267 @@ test "conformance merge-check: P1 stale quiescence proof, cross-target restart d
     assert direct_msg.contains("socket timeout")
     assert direct_msg.contains("recovery_token=${outstanding_tok.token_id}")
 }
+
+// ============================================================================
+// Merge Check Round 2 Regressions (3 P1s):
+//   1. P1: Atomic participant -> db_state lock ordering during quiesced capture
+//   2. P1: Pre-restart recovery token (gen 3) retained at participant gen 4 MUST NOT
+//          authorize gen-3 or gen-4 capture, while reconcile_after_restart at gen 4 succeeds
+//   3. P1: Foreign-target parent lookup rejected through lookup_verified_record across
+//          stage, validate_staged, publish_atomic, expire, and delete without mutating
+//          the foreign parent's dependent_checkpoints
+// ============================================================================
+
+test "conformance merge-check r2: pre-restart token refused for capture and foreign-target parent guarded across stage/publish/delete" {
+    let owner = r3_owner("owner_mc2", "run_mc2_01", .Some("fk_mc2_0001"))
+    let blobs = std.sync.Shared.new_mutex(MemBlobStore.new())
+    defer std.sync.Shared.release_mutex(move blobs)
+
+    // --- 1 & 2. Pre-restart gen-3 recovery token retained across restart at gen 4 ---
+    let db_target = "sqlite:local:mc2_restart.db"
+    let q_pre_h = std.sync.Shared.new_mutex(MemParticipantState.new("part_mc2_db", .Database, db_target, 3))
+    defer std.sync.Shared.release_mutex(move q_pre_h)
+
+    let fence_g3 = r3_fence(db_target, 3, "holder_g3")
+    let plan_g3 = QuiescencePlan.build(
+        "bar_mc2_g3",
+        [BarrierParticipantDescriptor {
+            participant_id: "part_mc2_db"
+            kind: .Database
+            target_identity: db_target.clone()
+        }],
+    )?
+    let intent_g3 = QuiescenceIntentRecord {
+        intent_id: "int_mc2_g3", barrier_id: "bar_mc2_g3", participant_id: "part_mc2_db",
+        participant_kind: .Database, target_identity: db_target.clone(),
+        fencing_generation: 3, holder_id: "holder_g3", created_at_ms: 1735207000001, intent_digest: ""
+    }.with_computed_digest()
+
+    let q_pre_l = std.sync.Shared.share(q_pre_h)
+    let tok_g3 = provide { QuiescenceParticipant.InMemory(move q_pre_l) } {
+        let .Frozen { recovery_token } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_mc2_g3", participant_id: "part_mc2_db", fencing: fence_g3.clone(),
+            persisted_intent: intent_g3, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected Frozen gen 3"); return }
+        recovery_token
+    }
+    let proof_g3 = plan_g3.verify_complete_acquisition([tok_g3.clone()])?
+
+    // Crash & restart participant solely from persisted JSON at strictly higher generation 4.
+    // Participant stays `frozen: true` with retained gen-3 `active_token` awaiting reconciliation!
+    let persisted_q_json = std.sync.Shared.with_mutex(q_pre_h) { st => st.to_persisted_json() }
+    let q_post_h = std.sync.Shared.new_mutex(MemParticipantState.from_persisted_json(persisted_q_json, 4)?)
+    defer std.sync.Shared.release_mutex(move q_post_h)
+
+    // Case A: Gen-3 DB adapter paired with restarted gen-4 participant MUST refuse gen-3 capture!
+    let db_g3_h = std.sync.Shared.new_mutex(MemDbState.new(.Sqlite, db_target, 3))
+    defer std.sync.Shared.release_mutex(move db_g3_h)
+    let cp_mc2 = bdev.contract.CheckpointId.from_str("cp_mc2_pre_0001")?
+    let db_g3_l = std.sync.Shared.share(db_g3_h)
+    let b_g3_l = std.sync.Shared.share(blobs)
+    let q_post_db3 = std.sync.Shared.share(q_post_h)
+    provide { DbAdapter.InMemoryQuiesced(move db_g3_l, move b_g3_l, move q_post_db3) } {
+        let res_g3 = try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_mc2.clone()
+            source_identity: db_target.clone()
+            staging_destination: r3_dest(.StagingDir, "stage:mc2:g3_stale", db_target, owner, 3)
+            fencing: fence_g3.clone()
+            require_quiesced: true
+            quiescence_proof: .Some(proof_g3.clone())
+        })
+        assert (res_g3 is .Err(.StaleGeneration { .. })) || (res_g3 is .Err(.PreconditionFailed { .. }))
+    }
+
+    // Case B: Gen-4 DB adapter paired with restarted gen-4 participant holding pre-restart gen-3
+    // token MUST also refuse gen-4 capture (pre-restart token cannot authorize capture at gen 4)!
+    let db_g4_h = std.sync.Shared.new_mutex(MemDbState.new(.Sqlite, db_target, 4))
+    defer std.sync.Shared.release_mutex(move db_g4_h)
+    let fence_g4 = r3_fence(db_target, 4, "holder_g4")
+    let forged_g4_tok = QuiescenceRecoveryToken {
+        fencing: fence_g4.clone()
+        ..tok_g3.clone()
+    }
+    let proof_g4_fake = plan_g3.verify_complete_acquisition([forged_g4_tok])?
+    let db_g4_l = std.sync.Shared.share(db_g4_h)
+    let b_g4_l = std.sync.Shared.share(blobs)
+    let q_post_db4 = std.sync.Shared.share(q_post_h)
+    provide { DbAdapter.InMemoryQuiesced(move db_g4_l, move b_g4_l, move q_post_db4) } {
+        assert (try DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_mc2.clone()
+            source_identity: db_target.clone()
+            staging_destination: r3_dest(.StagingDir, "stage:mc2:g4_pre", db_target, owner, 4)
+            fencing: fence_g4.clone()
+            require_quiesced: true
+            quiescence_proof: .Some(proof_g4_fake)
+        })) is .Err(.PreconditionFailed { .. })
+    }
+
+    // Retained gen-3 token STILL works cleanly for `reconcile_after_restart` at gen 4,
+    // and a fresh gen-4 freeze then authorizes a legitimate gen-4 capture!
+    let q_rec_l = std.sync.Shared.share(q_post_h)
+    let q_cap4_l = std.sync.Shared.share(q_post_h)
+    let db_g4_l2 = std.sync.Shared.share(db_g4_h)
+    let b_g4_l2 = std.sync.Shared.share(blobs)
+    provide {
+        QuiescenceParticipant.InMemory(move q_rec_l),
+        DbAdapter.InMemoryQuiesced(move db_g4_l2, move b_g4_l2, move q_cap4_l),
+    } {
+        assert QuiescenceParticipant.reconcile_after_restart(tok_g3, fence_g4)? == .Resumed { token: tok_g3.clone() }
+        let intent_g4 = QuiescenceIntentRecord {
+            intent_id: "int_mc2_g4", barrier_id: "bar_mc2_g4", participant_id: "part_mc2_db",
+            participant_kind: .Database, target_identity: db_target.clone(),
+            fencing_generation: 4, holder_id: "holder_g4", created_at_ms: 1735207000002, intent_digest: ""
+        }.with_computed_digest()
+        let plan_g4 = QuiescencePlan.build(
+            "bar_mc2_g4",
+            [BarrierParticipantDescriptor {
+                participant_id: "part_mc2_db"
+                kind: .Database
+                target_identity: db_target.clone()
+            }],
+        )?
+        let .Frozen { recovery_token: tok_g4 } = QuiescenceParticipant.freeze(QuiescenceRequest {
+            barrier_id: "bar_mc2_g4", participant_id: "part_mc2_db", fencing: fence_g4.clone(),
+            persisted_intent: intent_g4, timeout_ms: 2000
+        })? else { std.test.fail_msg("expected Frozen gen 4"); return }
+        let proof_g4 = plan_g4.verify_complete_acquisition([tok_g4.clone()])?
+        let cap4 = DbAdapter.capture(CaptureRequest {
+            checkpoint_id: cp_mc2
+            source_identity: db_target.clone()
+            staging_destination: r3_dest(.StagingDir, "stage:mc2:g4_live", db_target, owner, 4)
+            fencing: fence_g4.clone()
+            require_quiesced: true
+            quiescence_proof: .Some(proof_g4)
+        })?
+        assert cap4 is .Captured { .. }
+        assert QuiescenceParticipant.resume(tok_g4, fence_g4)? == .Resumed { token: tok_g4.clone() }
+    }
+
+    // --- 3. Foreign-target parent lookup rejected across stage, publish_atomic, expire, and delete ---
+    let target_local = "wt:main:mc2-local"
+    let target_foreign = "wt:main:mc2-foreign"
+    let cp_foreign_p = bdev.contract.CheckpointId.from_str("cp_mc2_fparent1")?
+    let cp_local_c1 = bdev.contract.CheckpointId.from_str("cp_mc2_lchild01")?
+    let cp_local_c2 = bdev.contract.CheckpointId.from_str("cp_mc2_lchild02")?
+    let cp_local_c3 = bdev.contract.CheckpointId.from_str("cp_mc2_lchild03")?
+    let existing_foreign_dep = bdev.contract.CheckpointId.from_str("cp_mc2_fdep0001")?
+
+    let ws_bytes = std.bytes.of_str("mc2_ws_payload")
+    let ws_dig = std.sync.Shared.with_mutex(blobs) { mut bs =>
+        bs.put("stage:mc2:ws_src", "ws/data.tar", ws_bytes.clone())
+    }
+    let ws_art = ArtifactEntry {
+        artifact_id: "art_mc2_ws", kind: .WorkspaceSnapshot, logical_name: "ws",
+        relative_path: "ws/data.tar", digest: ws_dig.clone(), size_bytes: ws_bytes.len(),
+        required: true, verified: true, redacted: true,
+        locator: .StagedBlob {
+            staging_root_id: "stage:mc2:ws_src", relative_path: "ws/data.tar",
+            content_digest: ws_dig.clone(), size_bytes: ws_bytes.len()
+        }
+    }
+    let tr_ws: Vec<StagedArtifactTransfer> = [r3_transfer(ws_art)]
+
+    let foreign_parent_man = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_foreign_p.clone(),
+        label: "foreign-parent", created_at_ms: 1735207100000,
+        target: TargetIdentity { canonical_id: target_foreign, worktree_fingerprint: ws_dig.clone() },
+        workspace_artifact: .Some(ws_art.clone()), manifest_digest: ""
+    }.with_computed_digest()
+    let local_c1_man = CheckpointManifest {
+        manifest_version: CHECKPOINT_MANIFEST_VERSION, checkpoint_id: cp_local_c1.clone(),
+        label: "local-child-1", created_at_ms: 1735207100001,
+        target: TargetIdentity { canonical_id: target_local.clone(), worktree_fingerprint: ws_dig.clone() },
+        workspace_artifact: .Some(ws_art.clone()), manifest_digest: ""
+    }.with_computed_digest()
+    let local_c2_man = CheckpointManifest {
+        checkpoint_id: cp_local_c2.clone(), label: "local-child-2", ..local_c1_man.clone()
+    }.with_computed_digest()
+    let local_c3_man = CheckpointManifest {
+        checkpoint_id: cp_local_c3.clone(), label: "local-child-3", ..local_c1_man.clone()
+    }.with_computed_digest()
+
+    let seeded_recs: Map<str, HistoryRecord> = Map.new()
+    seeded_recs.insert(
+        cp_foreign_p.value.clone(),
+        HistoryRecord {
+            manifest: foreign_parent_man
+            dependent_checkpoints: [existing_foreign_dep.clone(), cp_local_c3.clone()]
+            generation: 4
+        },
+    )
+    // Directly present local child c3 pointing to the foreign parent (to test delete + expire fail closed!).
+    seeded_recs.insert(
+        cp_local_c3.value.clone(),
+        HistoryRecord {
+            manifest: local_c3_man
+            parent_checkpoint_id: .Some(cp_foreign_p.clone())
+            generation: 4
+        },
+    )
+    let store_h = std.sync.Shared.new_mutex(MemStoreState {
+        records: seeded_recs
+        ..MemStoreState.new(target_local, 4)
+    })
+    defer std.sync.Shared.release_mutex(move store_h)
+
+    let local_fence = r3_fence(target_local, 4, "holder_local")
+    let st_l = std.sync.Shared.share(store_h)
+    let b_st = std.sync.Shared.share(blobs)
+    provide { CheckpointStore.InMemory(move st_l, move b_st) } {
+        // (a) Staging a local child naming the foreign parent MUST fail closed!
+        assert (try CheckpointStore.stage(StageRequest {
+            manifest: local_c1_man
+            publisher_id: "holder_local"
+            staging_destination: r3_dest(.StagingDir, "stage:mc2:c1", target_local, owner, 4)
+            fencing: local_fence.clone()
+            created_at_ms: 1735207100001
+            artifact_transfers: tr_ws.clone()
+            parent_checkpoint_id: .Some(cp_foreign_p.clone())
+        })) is .Err(.PreconditionFailed { .. })
+
+        // (b) Stage and validate a clean local child c2 without parent, then tamper its staged
+        //     parent_checkpoint_id to point to the foreign parent: publish_atomic MUST fail closed
+        //     WITHOUT inserting c2 OR mutating the foreign parent's dependent_checkpoints!
+        let c2_h = CheckpointStore.stage(StageRequest {
+            manifest: local_c2_man
+            publisher_id: "holder_local"
+            staging_destination: r3_dest(.StagingDir, "stage:mc2:c2", target_local, owner, 4)
+            fencing: local_fence.clone()
+            created_at_ms: 1735207100002
+            artifact_transfers: tr_ws
+        })?
+        assert CheckpointStore.validate_staged(c2_h, local_fence)?.valid
+        std.sync.Shared.with_mutex(store_h) { mut st =>
+            if st.staged.lookup(c2_h.staging_id) is .Some(ent) {
+                st.staged.insert(
+                    c2_h.staging_id.clone(),
+                    MemStagedEntry { parent_checkpoint_id: .Some(cp_foreign_p.clone()), ..ent.clone() },
+                )
+            }
+        }
+        assert (try CheckpointStore.publish_atomic(c2_h, local_fence)) is .Err(.PreconditionFailed { .. })
+        // Re-validating the tampered staged entry also fails!
+        assert !CheckpointStore.validate_staged(c2_h, local_fence)?.valid
+
+        // (c) Directly present local child c3 referencing foreign parent: expire AND delete MUST
+        //     fail closed WITHOUT tombstoning c3 OR modifying foreign parent's dependent_checkpoints!
+        assert (try CheckpointStore.expire(cp_local_c3, local_fence)) is .Err(.PreconditionFailed { .. })
+        assert (try CheckpointStore.delete(cp_local_c3, local_fence)) is .Err(.PreconditionFailed { .. })
+    }
+
+    // Confirm ZERO mutation to store state: c2 never published, c3 never deleted/expired,
+    // and foreign parent's dependent_checkpoints remained completely identical!
+    std.sync.Shared.with_mutex(store_h) { st =>
+        assert !st.records.contains(cp_local_c2.value)
+        let .Some(c3_after) = st.records.lookup(cp_local_c3.value) else {
+            std.test.fail_msg("c3 missing")
+            return
+        }
+        assert !c3_after.deleted && !c3_after.expired
+        let .Some(fp_after) = st.records.lookup(cp_foreign_p.value) else {
+            std.test.fail_msg("foreign parent missing")
+            return
+        }
+        assert fp_after.dependent_checkpoints == [existing_foreign_dep, cp_local_c3]
+    }
+}

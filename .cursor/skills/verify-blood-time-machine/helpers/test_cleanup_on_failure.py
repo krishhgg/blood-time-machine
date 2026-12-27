@@ -917,6 +917,195 @@ def test_p1_5_binding_cleanup_failure_head_drift_and_timeout(ctx: TestContext) -
     assert not run_dir.exists()
 
 
+def test_p1_duplicate_exec_case_id_preserves_failure(ctx: TestContext) -> None:
+    """Reproduce full drive -> failing exec X -> duplicate passing exec X -> cleanup; failure must survive."""
+    base = ctx.base
+    run_dir = base / "run-dup-exec"
+    ev_dir = base / "ev-dup-exec"
+
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert run_helper(["--mode", "doctor", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert (
+        run_helper(
+            ["--mode", "drive", "--feature", "all", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]
+        ).returncode
+        == 0
+    )
+
+    try:
+        # 1. Failing exec --case-id dup-case (save exits 2, asserting exit 0 fails and records passed=False).
+        proc_fail = run_helper(
+            [
+                "--mode",
+                "exec",
+                "--run-dir",
+                str(run_dir),
+                "--evidence-dir",
+                str(ev_dir),
+                "--feature",
+                "cli-unsupported-commands",
+                "--case-id",
+                "dup-case",
+                "--expect-json",
+                "--expect-exit",
+                "0",
+                "--",
+                "save",
+                "--json",
+            ]
+        )
+        assert proc_fail.returncode != 0, "first failing exec unexpectedly exited 0"
+        dup_path = ev_dir / "exec" / "dup-case.json"
+        assert dup_path.is_file()
+        first_doc = json.loads(dup_path.read_text(encoding="utf-8"))
+        assert first_doc["passed"] is False and first_doc["exit_code"] == 2
+        first_sha = sha256_file(dup_path)
+
+        # 2. Second passing exec with the same --case-id dup-case must be rejected BEFORE running/overwriting.
+        proc_dup = run_helper(
+            [
+                "--mode",
+                "exec",
+                "--run-dir",
+                str(run_dir),
+                "--evidence-dir",
+                str(ev_dir),
+                "--feature",
+                "cli-version-help-json",
+                "--case-id",
+                "dup-case",
+                "--expect-json",
+                "--expect-exit",
+                "0",
+                "--",
+                "--version",
+                "--json",
+            ]
+        )
+        assert proc_dup.returncode != 0, "duplicate --case-id exec was not rejected"
+        assert "Duplicate --case" in proc_dup.stderr and "already exists" in proc_dup.stderr
+        assert sha256_file(dup_path) == first_sha, "duplicate exec modified existing failed evidence"
+
+        # 3. Direct low-level exclusive O_CREAT|O_EXCL no-clobber check in persist_sanitized_json.
+        launch_doc = json.loads((ev_dir / "launch.json").read_text(encoding="utf-8"))
+        raised_excl = False
+        try:
+            verify_cli.persist_sanitized_json(
+                ev_dir,
+                ("exec", "dup-case.json"),
+                {"passed": True, "run_id": launch_doc["run_id"]},
+                run_dir=run_dir,
+                run_id=launch_doc["run_id"],
+                git_revision=launch_doc["git_revision"],
+                binary_sha256=launch_doc["binary_sha256"],
+                exclusive=True,
+            )
+        except verify_cli.VerificationError:
+            raised_excl = True
+        assert raised_excl, "exclusive=True persist_sanitized_json did not refuse existing exec file"
+        assert sha256_file(dup_path) == first_sha
+    finally:
+        proc_clean = run_helper(["--mode", "cleanup", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)])
+    assert proc_clean.returncode == 0, proc_clean.stderr
+    assert not run_dir.exists()
+
+    still_doc = json.loads((ev_dir / "exec" / "dup-case.json").read_text(encoding="utf-8"))
+    assert still_doc["passed"] is False and still_doc["exit_code"] == 2
+
+    summary_json = json.loads((ev_dir / "summary.json").read_text(encoding="utf-8"))
+    summary_md = (ev_dir / "summary.md").read_text(encoding="utf-8")
+    assert summary_json["overall_passed"] is False and summary_json["passed"] is False
+    assert summary_json["exec_count"] == 1
+    assert "one or more exec reports failed" in summary_json["incomplete_reasons"]
+    assert summary_json["hygiene"]["passed"] is True and summary_json["hygiene"]["findings_count"] == 0
+    assert "- Result: FAIL" in summary_md
+    assert "one or more exec reports failed" in summary_md
+
+
+def test_p2_manual_cleanup_without_drive_generates_summary(ctx: TestContext) -> None:
+    """Exercise launch -> doctor -> exec -> cleanup (without drive) and verify summaries + fail-closed checks."""
+    base = ctx.base
+    run_dir = base / "run-no-drive"
+    ev_dir = base / "ev-no-drive"
+
+    assert run_helper(["--mode", "launch", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert run_helper(["--mode", "doctor", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)]).returncode == 0
+    assert (
+        run_helper(
+            [
+                "--mode",
+                "exec",
+                "--run-dir",
+                str(run_dir),
+                "--evidence-dir",
+                str(ev_dir),
+                "--feature",
+                "cli-version-help-json",
+                "--case",
+                "solo-version",
+                "--expect-json",
+                "--expect-exit",
+                "0",
+                "--",
+                "--version",
+                "--json",
+            ]
+        ).returncode
+        == 0
+    )
+    assert not (ev_dir / "summary.json").exists()
+    assert not (ev_dir / "summary.md").exists()
+
+    proc_clean = run_helper(["--mode", "cleanup", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)])
+    assert proc_clean.returncode == 0, proc_clean.stderr
+    assert not run_dir.exists()
+    assert (ev_dir / "summary.json").is_file(), "cleanup without drive failed to create summary.json"
+    assert (ev_dir / "summary.md").is_file(), "cleanup without drive failed to create summary.md"
+
+    summary_json = json.loads((ev_dir / "summary.json").read_text(encoding="utf-8"))
+    summary_md = (ev_dir / "summary.md").read_text(encoding="utf-8")
+    assert summary_json["launch_passed"] is True
+    assert summary_json["doctor_passed"] is True
+    assert summary_json["cleanup_passed"] is True
+    assert summary_json["exec_count"] == 1
+    assert summary_json["missing_features"] == sorted(verify_cli.FEATURE_IDS)
+    assert len(summary_json["missing_features"]) == 4
+    assert "contract-linkage-parity" in summary_json["missing_features"]
+    assert summary_json["overall_passed"] is False and summary_json["passed"] is False
+    assert any("missing feature report(s)" in reason for reason in summary_json["incomplete_reasons"])
+    assert summary_json["hygiene"]["passed"] is True and summary_json["hygiene"]["findings_count"] == 0
+    assert "- Result: FAIL" in summary_md
+    assert "missing feature report(s)" in summary_md
+
+    # Subsequent idempotent cleanup succeeds and preserves summary.json and summary.md byte-for-byte.
+    ev_hashes_before = snapshot_dir_hashes(ev_dir)
+    proc_idem = run_helper(["--mode", "cleanup", "--run-dir", str(run_dir), "--evidence-dir", str(ev_dir)])
+    assert proc_idem.returncode == 0, proc_idem.stderr
+    assert snapshot_dir_hashes(ev_dir) == ev_hashes_before
+
+    # Existing malformed or symlinked summary.json must cause cleanup to fail closed before deleting <run-dir>.
+    bad_run = base / "run-bad-summary"
+    bad_ev = base / "ev-bad-summary"
+    assert run_helper(["--mode", "launch", "--run-dir", str(bad_run), "--evidence-dir", str(bad_ev)]).returncode == 0
+    try:
+        (bad_ev / "summary.json").write_text("{corrupt json", encoding="utf-8")
+        proc_corrupt = run_helper(["--mode", "cleanup", "--run-dir", str(bad_run), "--evidence-dir", str(bad_ev)])
+        assert proc_corrupt.returncode != 0, "cleanup did not fail closed on malformed summary.json"
+        assert bad_run.is_dir(), "cleanup deleted <run-dir> despite malformed summary.json"
+
+        (bad_ev / "summary.json").unlink()
+        victim_sum = base / "victim-summary.json"
+        victim_sum.write_text("{}\n", encoding="utf-8")
+        os.symlink(victim_sum, bad_ev / "summary.json")
+        proc_sym = run_helper(["--mode", "cleanup", "--run-dir", str(bad_run), "--evidence-dir", str(bad_ev)])
+        assert proc_sym.returncode != 0, "cleanup did not fail closed on symlinked summary.json"
+        assert bad_run.is_dir(), "cleanup deleted <run-dir> despite symlinked summary.json"
+        (bad_ev / "summary.json").unlink()
+    finally:
+        assert run_helper(["--mode", "cleanup", "--run-dir", str(bad_run), "--evidence-dir", str(bad_ev)]).returncode == 0
+    assert not bad_run.exists()
+
+
 def test_contract_parity_duplicate_key_and_explicit_null(_ctx: TestContext) -> None:
     """Prove verify_cli.validate_json_envelope rejects duplicate keys (both orders) and explicit nulls."""
     root_schema = verify_cli.validate_contracts.load_schema()
@@ -977,6 +1166,8 @@ SUITES: list[tuple[str, Callable[[TestContext], None]]] = [
     ("p1-3-pre-write-leaf-credential-and-storage-hygiene", test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage),
     ("p1-hygiene-block-fails-summary-through-cleanup", test_p1_hygiene_block_fails_final_summary_through_cleanup),
     ("p1-5-binding-cleanup-failure-head-drift-timeout", test_p1_5_binding_cleanup_failure_head_drift_and_timeout),
+    ("p1-duplicate-exec-case-id-no-clobber", test_p1_duplicate_exec_case_id_preserves_failure),
+    ("p2-manual-cleanup-without-drive-generates-summary", test_p2_manual_cleanup_without_drive_generates_summary),
     ("contract-parity-duplicate-key-and-explicit-null", test_contract_parity_duplicate_key_and_explicit_null),
 ]
 
@@ -1007,7 +1198,8 @@ def main() -> int:
         "working-tree dirty/untracked fingerprinting, atomic ownership/pairing/symlink guards, "
         "--case escape guards, pre-write leaf/credential/storage hygiene canaries, "
         "hygiene-block summary failure through cleanup, standalone launch failure cleanup, "
-        "stale-report/cleanup/HEAD-drift binding, timeout preservation, and duplicate-key/explicit-null parity)"
+        "stale-report/cleanup/HEAD-drift binding, timeout preservation, duplicate-exec no-clobber, "
+        "unconditional cleanup summary generation, and duplicate-key/explicit-null parity)"
     )
     return 0
 

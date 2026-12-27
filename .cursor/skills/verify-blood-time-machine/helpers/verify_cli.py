@@ -397,12 +397,21 @@ def _read_regular_json_in_dir(dir_fd: int, filename: str, label: str) -> Any:
     except (
         json.JSONDecodeError,
         validate_contracts.DuplicateKeyError,
-        validate_contracts.NonStandardJsonConstantError,
+        validate_contracts.NonFiniteJsonConstantError,
     ) as exc:
         raise VerificationError(f"Malformed JSON in {label}") from exc
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _write_all(fd: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(fd, view)
+        if written <= 0:
+            raise OSError("short write while persisting evidence file")
+        view = view[written:]
 
 
 def _atomic_write_in_dir(
@@ -422,10 +431,19 @@ def _atomic_write_in_dir(
     if exclusive:
         fd = os.open(filename, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, dir_fd=dir_fd)
         try:
-            os.write(fd, data)
+            _write_all(fd, data)
             os.fsync(fd)
-        finally:
+        except Exception:
             os.close(fd)
+            fd = -1
+            try:
+                os.unlink(filename, dir_fd=dir_fd)
+            except OSError:
+                pass
+            raise
+        finally:
+            if fd >= 0:
+                os.close(fd)
         return
 
     try:
@@ -440,7 +458,7 @@ def _atomic_write_in_dir(
     tmp_name = f".tmp-{os.getpid()}-{uuid.uuid4().hex[:12]}"
     fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | nofollow, mode, dir_fd=dir_fd)
     try:
-        os.write(fd, data)
+        _write_all(fd, data)
         os.fsync(fd)
         os.close(fd)
         fd = -1
@@ -658,6 +676,7 @@ def _safe_write_under_evidence(
     text: str,
     *,
     expected_run_id: str | None = None,
+    exclusive: bool = False,
 ) -> None:
     """Write text strictly inside owned --evidence-dir using dir_fd + O_NOFOLLOW at every level."""
     if not rel_parts:
@@ -685,9 +704,51 @@ def _safe_write_under_evidence(
                 raise VerificationError(f"Refusing symlink or non-directory component {subdir!r} inside --evidence-dir") from exc
             os.close(cur_fd)
             cur_fd = next_fd
-        _atomic_write_in_dir(cur_fd, rel_parts[-1], text, exclusive=False, mode=0o644)
+        try:
+            _atomic_write_in_dir(cur_fd, rel_parts[-1], text, exclusive=exclusive, mode=0o644)
+        except FileExistsError as exc:
+            raise VerificationError(
+                f"Refusing to overwrite existing evidence file {'/'.join(rel_parts)}"
+            ) from exc
     finally:
         os.close(cur_fd)
+
+
+def _assert_exec_case_absent(
+    evidence_dir: Path,
+    validated_case: str,
+    expected_run_id: str,
+) -> None:
+    """Fail closed without following symlinks if exec/<validated_case>.json already exists."""
+    _, expected_identity = load_verified_evidence_marker(evidence_dir, expected_run_id=expected_run_id)
+    checked = _assert_no_symlink_in_path(evidence_dir, "--evidence-dir")
+    ev_fd, root_st = _open_dir_nofollow(checked, "--evidence-dir")
+    try:
+        if (root_st.st_dev, root_st.st_ino) != expected_identity:
+            raise VerificationError("--evidence-dir identity changed before exec check")
+        try:
+            exec_st = os.lstat("exec", dir_fd=ev_fd)
+        except FileNotFoundError:
+            return
+        if stat.S_ISLNK(exec_st.st_mode) or not stat.S_ISDIR(exec_st.st_mode):
+            raise VerificationError("Refusing symlink or non-directory 'exec' inside --evidence-dir")
+        nofollow = getattr(os, "O_NOFOLLOW", 0)
+        o_dir = getattr(os, "O_DIRECTORY", 0)
+        exec_fd = os.open("exec", os.O_RDONLY | o_dir | nofollow, dir_fd=ev_fd)
+        try:
+            filename = f"{validated_case}.json"
+            try:
+                os.lstat(filename, dir_fd=exec_fd)
+            except FileNotFoundError:
+                return
+            raise VerificationError(
+                f"Duplicate --case identifier {validated_case!r}: exec/{filename} already exists; "
+                "refusing to overwrite prior exec evidence"
+            )
+        finally:
+            os.close(exec_fd)
+    finally:
+        os.close(ev_fd)
 
 
 def scan_serialized_in_memory(
@@ -817,6 +878,7 @@ def persist_sanitized_json(
     run_id: str | None,
     git_revision: str | None,
     binary_sha256: str | None,
+    exclusive: bool = False,
     repo_root: Path = REPO_ROOT,
 ) -> None:
     """Sanitize and hygiene-scan raw string leaves AND serialized JSON IN MEMORY before disk write."""
@@ -853,12 +915,24 @@ def persist_sanitized_json(
             }
             minimal_serialized = json.dumps(minimal_record, indent=2, sort_keys=True, ensure_ascii=True) + "\n"
             if not scan_serialized_in_memory(rel_path, minimal_serialized, run_dir, evidence_dir, repo_root):
-                _safe_write_under_evidence(evidence_dir, rel_parts, minimal_serialized, expected_run_id=run_id)
+                _safe_write_under_evidence(
+                    evidence_dir,
+                    rel_parts,
+                    minimal_serialized,
+                    expected_run_id=run_id,
+                    exclusive=exclusive,
+                )
         raise HygieneBlockError(
             f"Pre-write hygiene gate blocked raw leak before persisting {safe_artifact_label} (rules: {matched_rules})"
         )
 
-    _safe_write_under_evidence(evidence_dir, rel_parts, serialized, expected_run_id=run_id)
+    _safe_write_under_evidence(
+        evidence_dir,
+        rel_parts,
+        serialized,
+        expected_run_id=run_id,
+        exclusive=exclusive,
+    )
 
 
 def persist_sanitized_markdown(
@@ -1270,14 +1344,7 @@ def validate_json_envelope(raw_stdout: str, root_schema: dict[str, Any]) -> tupl
             "jsonschema_cross_checked": False,
             "errors": [f"duplicate JSON key: {exc}"],
         }
-    except validate_contracts.NonStandardJsonConstantError as exc:
-        return None, {
-            "checked": True,
-            "valid": False,
-            "jsonschema_cross_checked": False,
-            "errors": [f"non-standard JSON constant: {exc}"],
-        }
-    except json.JSONDecodeError as exc:
+    except (json.JSONDecodeError, validate_contracts.NonFiniteJsonConstantError) as exc:
         return None, {
             "checked": True,
             "valid": False,
@@ -3183,6 +3250,7 @@ def mode_exec(
         expected_run_identity=run_identity,
     )
     assert_tree_has_no_symlinks(run_dir, "--run-dir")
+    _assert_exec_case_absent(evidence_dir, validated_case, run_id)
 
     binary_path = run_dir / marker["binary_rel_path"]
     if not binary_path.is_file() or binary_path.is_symlink() or not os.access(binary_path, os.X_OK):
@@ -3266,6 +3334,7 @@ def mode_exec(
         run_id=run_id,
         git_revision=git_revision,
         binary_sha256=binary_sha,
+        exclusive=True,
         repo_root=repo_root,
     )
 
@@ -3326,6 +3395,25 @@ def mode_cleanup(
     )
     paired_run_id = ev_marker["run_id"]
     paired_run_identity = (ev_marker["run_dir_dev"], ev_marker["run_dir_ino"])
+
+    # If summary.json already exists, validate it safely (non-symlink regular JSON object) BEFORE deletion.
+    prev_simulated_failure: str | None = None
+    prev_fatal_error: str | None = None
+    ev_fd_pre, _ = _open_dir_nofollow(checked_evidence, "--evidence-dir")
+    try:
+        try:
+            os.lstat("summary.json", dir_fd=ev_fd_pre)
+            summary_existed = True
+        except FileNotFoundError:
+            summary_existed = False
+        if summary_existed:
+            prev_summary = _read_regular_json_in_dir(ev_fd_pre, "summary.json", "summary.json")
+            if not isinstance(prev_summary, dict):
+                raise VerificationError("Existing summary.json is not a JSON object")
+            prev_simulated_failure = prev_summary.get("simulated_failure")
+            prev_fatal_error = prev_summary.get("fatal_error")
+    finally:
+        os.close(ev_fd_pre)
 
     existed_before = os.path.lexists(checked_run)
     marker: dict[str, Any] | None = None
@@ -3411,18 +3499,16 @@ def mode_cleanup(
         binary_sha256=bound_binary_sha,
         repo_root=repo_root,
     )
-    if (checked_evidence / "summary.json").is_file():
-        prev_summary = read_json(checked_evidence / "summary.json")
-        render_summary(
-            checked_evidence,
-            run_dir=run_dir,
-            expected_run_id=paired_run_id,
-            expected_revision=bound_revision,
-            expected_binary_sha256=bound_binary_sha,
-            simulated_failure=prev_summary.get("simulated_failure"),
-            fatal_error=prev_summary.get("fatal_error"),
-            repo_root=repo_root,
-        )
+    render_summary(
+        checked_evidence,
+        run_dir=run_dir,
+        expected_run_id=paired_run_id,
+        expected_revision=bound_revision,
+        expected_binary_sha256=bound_binary_sha,
+        simulated_failure=prev_simulated_failure,
+        fatal_error=prev_fatal_error,
+        repo_root=repo_root,
+    )
 
     if not removed:
         raise VerificationError("Cleanup failed: --run-dir still exists")
@@ -3544,6 +3630,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--case",
+        "--case-id",
+        dest="case",
         default="ad-hoc",
         help="Single-component case identifier matching ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ for --mode exec.",
     )

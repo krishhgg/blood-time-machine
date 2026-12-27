@@ -69,7 +69,7 @@ def assert_valid_json_envelope(
     except (
         json.JSONDecodeError,
         validate_contracts.DuplicateKeyError,
-        validate_contracts.NonStandardJsonConstantError,
+        validate_contracts.NonFiniteJsonConstantError,
     ) as exc:
         raise AssertionError(f"{label}: stdout is not valid strict JSON ({exc}): {raw!r}") from exc
     errs = validate_contracts.validate_target(parsed, "Envelope", root_schema)

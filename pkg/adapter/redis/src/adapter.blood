@@ -13,7 +13,17 @@ pub enum RestoreFaultInjection {
     SimulateProcessCrashMidHandoff { after_keys: u64 }
     FailPostCommitJournalAdvance
     FailPostCommitJournalDelete
+    CorruptJournalBeforePostCommitDelete
+    MismatchJournalOpBeforePostCommitDelete
     FailPostCommitTombstoneDelete
+}
+
+/// Deterministic one-shot fault-injection hook for verifying recovery-record reconciliation
+/// deferral inside `cleanup_owned` (always `.None` in normal operation).
+@derive(Copy, Eq, Show)
+pub enum CleanupFaultInjection {
+    None
+    FailPendingRecoveryCleanup
 }
 
 /// Deterministic one-shot fault-injection hook for verifying staging failure cleanup
@@ -68,6 +78,7 @@ pub struct AdapterState {
     pub max_handoff_journal_bytes: u64
     pub restore_fault_inject: RestoreFaultInjection
     pub capture_fault_inject: CaptureFaultInjection
+    pub cleanup_fault_inject: CleanupFaultInjection
     pub source_write_count: u64
     pub next_art_seq: u64
     pub resources: Map<str, ManagedNamespaceMeta>
@@ -128,6 +139,7 @@ pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.
         max_handoff_journal_bytes: config.max_handoff_journal_bytes
         restore_fault_inject: .None
         capture_fault_inject: .None
+        cleanup_fault_inject: .None
         source_write_count: 0
         next_art_seq: 1
         resources: Map.new()
@@ -1938,6 +1950,15 @@ pub layer RedisServiceAdapter(
                 }
                 match adv_res {
                     .Ok(()) => {
+                        if fault is .CorruptJournalBeforePostCommitDelete {
+                            let _ = (try std.sys.Fs.write(dest_lock.jpath, std.bytes.of_str("{corrupt_post_commit_journal"))).is_ok()
+                        } else if fault is .MismatchJournalOpBeforePostCommitDelete {
+                            let mismatch_j = HandoffJournalRecord {
+                                operation_id: "hop_mismatched_post_commit_000000"
+                                ..ready_journal.clone()
+                            }
+                            let _ = (try std.sys.Fs.write(dest_lock.jpath, std.bytes.of_str(std.json.encode(mismatch_j)))).is_ok()
+                        }
                         let del_res: Result<bool, btm.core.AdapterError> = if fault is .FailPostCommitJournalDelete {
                             .Err(btm.core.AdapterError.TransientFailure {
                                 operation: "post_commit_journal_delete_fault"
@@ -1946,8 +1967,22 @@ pub layer RedisServiceAdapter(
                         } else {
                             try clear_handoff_journal_with_lock(dest_lock, operation_id)
                         }
-                        if del_res is .Err(del_err) {
-                            pending_cleanup_notes.push("handoff_journal_delete_failed ($del_err)")
+                        match del_res {
+                            .Ok(true) => ()
+                            .Ok(false) => {
+                                let still_exists = match try std.sys.Fs.exists(dest_lock.jpath) {
+                                    .Ok(b) => b
+                                    .Err(_) => true
+                                }
+                                if still_exists {
+                                    pending_cleanup_notes.push("handoff_journal_delete_incomplete (on-disk journal unreadable or operation_id mismatch; preserved for inspection)")
+                                } else {
+                                    pending_cleanup_notes.push("handoff_journal_delete_incomplete (handoff journal unexpectedly absent before post-commit delete)")
+                                }
+                            }
+                            .Err(del_err) => {
+                                pending_cleanup_notes.push("handoff_journal_delete_failed ($del_err)")
+                            }
                         }
                     }
                     .Err(adv_err) => {
@@ -2095,6 +2130,15 @@ pub layer RedisServiceAdapter(
                 }
             }
 
+            let cln_fault = st.cleanup_fault_inject
+            st.cleanup_fault_inject = .None
+
+            // Serialize ordinary `cleanup_owned` under the exact per-destination POSIX flock
+            // (`DestinationJournalLock`) used by `restore_fixture` and `reconcile_handoff_on_startup`
+            // so handoffs, recovery, and cleanup never race or strand on-disk recovery records!
+            let dest_lock = DestinationJournalLock.acquire(st.staging_base_dir, rid)?
+            defer DestinationJournalLock.release(move dest_lock)
+
             let client = connect_redis(st.connection)?
             defer client.close()
 
@@ -2124,7 +2168,8 @@ pub layer RedisServiceAdapter(
                 }
             }
 
-            // Re-verify LIVE `<ns>:__btm_owner__` in Redis BEFORE scanning or unlinking ANY key!
+            // Re-verify LIVE `<ns>:__btm_owner__` in Redis BEFORE reconciling recovery records
+            // or scanning/unlinking ANY key!
             let live_raw_bytes: Vec<u8> = match read_live_ownership_snapshot(mut client, target_prefix.view_of())? {
                 .None => {
                     let remaining = redis_scan_prefix(mut client, target_prefix.view_of())?
@@ -2132,6 +2177,30 @@ pub layer RedisServiceAdapter(
                         return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                             resource_identity: rid.clone()
                             reason: "live Redis ownership marker key is absent on non-empty namespace; refusing to delete foreign or unowned keys"
+                        }
+                    }
+                    if has_pending_handoff_journal(st.staging_base_dir, rid)?
+                        || has_pending_tombstone_cleanup(st.staging_base_dir, rid)?
+                    {
+                        let next_attempts: u32 = if tracked_meta is .Some(m) {
+                            let a = m.cleanup_attempts + 1
+                            st.resources.insert(
+                                rid.clone(),
+                                ManagedNamespaceMeta { cleanup_attempts: a, ..m.clone() },
+                            )
+                            a
+                        } else {
+                            1u32
+                        }
+                        return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: .RedisNamespace
+                                resource_identity: rid.clone()
+                                owner: req.ownership.owner.clone()
+                                generation: req.ownership.generation
+                                reason: "outstanding on-disk recovery record exists while live Redis ownership marker is absent; run reconcile_handoffs before cleanup"
+                                cause: .TransientFailure { retryable: true, retry_count: next_attempts }
+                            }
                         }
                     }
                     let history_matches = if st.cleaned_history.lookup(rid) is .Some(prev_m) {
@@ -2173,6 +2242,39 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     live_snap.raw_bytes
+                }
+            }
+
+            // Reconcile any committed on-disk recovery records (`handoff_<tag>.json` or
+            // `tombstone_cleanup_<tag>.json`) under `dest_lock` BEFORE deleting committed
+            // Redis ownership. If reconciliation fails or an uncommitted/unreadable journal
+            // binds this destination, defer cleanup cleanly WITHOUT deleting committed ownership!
+            if reconcile_committed_recovery_records_for_cleanup_with_lock(
+                dest_lock,
+                mut client,
+                req.ownership,
+                st.max_handoff_journal_bytes,
+                cln_fault is .FailPendingRecoveryCleanup,
+            ) is .DeferCleanup { reason } {
+                let next_attempts: u32 = if tracked_meta is .Some(m) {
+                    let a = m.cleanup_attempts + 1
+                    st.resources.insert(
+                        rid.clone(),
+                        ManagedNamespaceMeta { cleanup_attempts: a, ..m.clone() },
+                    )
+                    a
+                } else {
+                    1u32
+                }
+                return btm.core.CleanupOutcome.TransientFailure {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .RedisNamespace
+                        resource_identity: rid.clone()
+                        owner: req.ownership.owner.clone()
+                        generation: req.ownership.generation
+                        reason
+                        cause: .TransientFailure { retryable: true, retry_count: next_attempts }
+                    }
                 }
             }
 

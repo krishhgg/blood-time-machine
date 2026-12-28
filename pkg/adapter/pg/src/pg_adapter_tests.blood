@@ -12933,3 +12933,1516 @@ test "pg16: verify_isolation_sentinel tolerates normal post-restore source edits
         }
     }
 }
+
+// ============================================================================
+// Post-Merge-Review Regressions (P1-A Journaled Rollback + datconnlimit=-2 +
+// Surfacing Rollback Failures, P1-B OID-Pinned Unmarked Recovery + In-Flight
+// CREATE DATABASE + Stripped-Comment Freeze Guard, P2 Missing Source Baseline)
+// ============================================================================
+
+priv fn assert_pg_freeze_and_resume_succeeds(
+    state_h: view std.sync.Shared<std.sync.Mutex<AdapterState>>,
+    cfg: AdapterConfig,
+    fence: btm.core.FencingToken,
+    tag: str,
+) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+    std.test.Asserts,
+} fails { btm.core.AdapterError } {
+    let ql = std.sync.Shared.share(state_h)
+    provide { QuiescenceParticipant.Postgres(move ql) } {
+        let frz = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+            barrier_id: "bar_${tag}"
+            participant_id: cfg.participant_id.clone()
+            fencing: fence.clone()
+            persisted_intent: mk_pg_quiescence_intent(
+                cfg,
+                "int_${tag}",
+                "bar_${tag}",
+                fence.generation,
+                fence.holder_id,
+                1735209500000,
+            )
+            timeout_ms: 2000
+        })?
+        let .Frozen { recovery_token: tok } = frz else {
+            std.test.fail_msg("expected Frozen for $tag, got $frz")
+            return
+        }
+        assert btm.core.QuiescenceParticipant.resume(tok, fence)? == .Resumed { token: tok.clone() }
+    }
+}
+
+priv fn mutate_template_row_for_integrity_refusal(
+    cfg: AdapterConfig,
+    tpl_db: str,
+) needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+} fails { btm.core.AdapterError, pg.Error } {
+    let admin = connect_admin_maintenance(cfg)?
+    defer admin.close()
+    exec_set_allow_connections(mut admin, tpl_db, true)?
+    let mut_pid: u64 = 0u64
+    {
+        let tc = connect_admin_db(cfg, tpl_db)?
+        defer tc.close()
+        mut_pid = query_self_backend_pid(mut tc)?
+        let _ = tc.simple_query(
+            "UPDATE public.orders SET amount_cents = amount_cents + 1 WHERE order_id = 'ord_001'",
+        )?
+    }
+    wait_for_own_backends_exit(mut admin, [mut_pid])
+    exec_harden_immutable_template(mut admin, tpl_db, cfg.app_role.user)?
+}
+
+test "pg16: journaled rollback crash after private rename converges on startup for template, fork, and handoff stage" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("rbren", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_rbren", "run_rbren_01", .Some("fk_rbren_0001"))
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_rbren_4")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_rbren_5")
+        let cp_tpl = bdev.contract.CheckpointId.from_str("cp_rbren_tpl_01")?
+        let cp_ok = bdev.contract.CheckpointId.from_str("cp_rbren_ok_01")?
+        let cp_bad = bdev.contract.CheckpointId.from_str("cp_rbren_bad_01")?
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+
+        // 1. Canonical template (`btm_tpl_*`): insert real large object to trigger RefusedUnsupportedState
+        //    rollback, simulate lost connection strictly right after rename to btm_drp_*.
+        let lo_oid: u64 = 0u64
+        let lo_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            lo_pid = query_self_backend_pid(mut sc)?
+            let r = sc.query("SELECT pg_catalog.lo_create(0)::bigint::text", [], 0u64, .None)?
+            lo_oid = cell_req_u64(r.rows[0].view_of(), 0u64, "lo_oid")?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [lo_pid])
+        }
+
+        let tpl_fail_dest = mk_dest(.PostgresTemplate, "pg:tpl:rbren_lo", cfg.source_identity, owner, 4)
+        let tpl_fail_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl_fail_dest.destination_identity)
+        let cap_res = try execute_capture_with_hook_on_state(
+            state_h,
+            btm.core.CaptureRequest {
+                checkpoint_id: cp_tpl.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_fail_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            },
+            .FailRollbackAfterPrivateRename,
+        )
+        assert cap_res is .Err(.TransientFailure { operation: "capture_rollback_failed", .. })
+
+        let intents_tpl = load_intent_ledger(cfg.state_dir)?
+        assert intents_tpl.intents.len() == 1
+        let .Some(tpl_pdb) = intents_tpl.intents[0].pending_drop_db_name else {
+            std.test.fail_msg("expected durable pending_drop_db_name on template intent")
+            return
+        }
+        let .Some(tpl_exp_oid) = intents_tpl.intents[0].pending_drop_expected_oid else {
+            std.test.fail_msg("expected durable pending_drop_expected_oid on template intent")
+            return
+        }
+        assert tpl_pdb.starts_with("btm_drp_")
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert query_database_info(mut admin, tpl_fail_db)?.is_none()
+            let .Some(pi) = query_database_info(mut admin, tpl_pdb)? else {
+                std.test.fail_msg("expected retired template '$tpl_pdb' live before reconcile_on_startup")
+                return
+            }
+            assert pi.oid == tpl_exp_oid
+        }
+        // Freeze must fail closed while retired btm_drp_* is still pending!
+        {
+            let ql = std.sync.Shared.share(state_h)
+            provide { QuiescenceParticipant.Postgres(move ql) } {
+                assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_rbren_blk_tpl"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_rbren_bt", "bar_rbren_blk_tpl", 4, "holder_rbren_4", 1735209500001)
+                    timeout_ms: 2000
+                })) is .Err(.PreconditionFailed { .. })
+            }
+        }
+        let rep_tpl = reconcile_on_startup(cfg)?
+        assert rep_tpl.intent_outcomes == [IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+            database_name: tpl_fail_db.clone()
+            resource_identity: tpl_fail_dest.destination_identity.clone()
+            database_oid: tpl_exp_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert query_database_info(mut admin, tpl_pdb)?.is_none()
+        }
+        // Remove large object and verify freeze succeeds cleanly.
+        let unl_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            unl_pid = query_self_backend_pid(mut sc)?
+            let _ = sc.query("SELECT pg_catalog.lo_unlink($1::oid)", [pg.Param.text("${lo_oid}")], 0u64, .None)?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [unl_pid])
+        }
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "rbren_after_tpl")?
+
+        // 2. Capture one clean template and one tampered template (row modified post-capture so
+        //    finalize_restored_fork triggers real IntegrityFailed rollback on btm_fk_* and btm_stg_*).
+        let tpl_ok_dest = mk_dest(.PostgresTemplate, "pg:tpl:rbren_ok", cfg.source_identity, owner, 4)
+        let tpl_bad_dest = mk_dest(.PostgresTemplate, "pg:tpl:rbren_bad", cfg.source_identity, owner, 4)
+        let tpl_ok_art_opt: Option<(btm.core.ArtifactEntry, str)> = .None
+        let tpl_bad_art_opt: Option<(btm.core.ArtifactEntry, str, str)> = .None
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let .Captured { artifact: a1, schema_fingerprint: s1 } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_ok.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_ok_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured clean template")
+                    return
+                }
+                tpl_ok_art_opt = .Some((a1, s1))
+
+                let .Captured { artifact: a2, schema_fingerprint: s2 } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp_bad.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_bad_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured bad template")
+                    return
+                }
+                let .PostgresImmutableTemplate { database_name: bad_db, .. } = a2.locator else {
+                    std.test.fail_msg("expected PostgresImmutableTemplate")
+                    return
+                }
+                let bad_db_owned = bad_db.clone()
+                tpl_bad_art_opt = .Some((a2, s2, bad_db_owned))
+            }
+        }
+        let .Some((tpl_ok_art, tpl_ok_schema)) = tpl_ok_art_opt else { return }
+        let .Some((tpl_bad_art, tpl_bad_schema, tpl_bad_db)) = tpl_bad_art_opt else { return }
+        mutate_template_row_for_integrity_refusal(cfg, tpl_bad_db)?
+        let mat_ok = materialize_pg_template(cp_ok, tpl_ok_art, "lease_rbren_ok", 4)
+        let mat_bad = materialize_pg_template(cp_bad, tpl_bad_art, "lease_rbren_bad", 4)
+
+        // 3. Canonical fork (`btm_fk_*`): IntegrityFailed rollback cuts right after private rename!
+        let fk_dest = mk_dest(.PostgresClone, "pg:fork:rbren_fk", cfg.source_identity, owner, 4)
+        let fk_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_dest.destination_identity)
+        let rst_fk_res = try execute_restore_with_hook_on_state(
+            state_h,
+            btm.core.RestoreRequest {
+                checkpoint_id: cp_bad.clone()
+                materialized: mat_bad.clone()
+                destination: fk_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_bad_schema.clone())
+                sentinel: .None
+            },
+            .FailWorkRollbackAfterPrivateRename,
+        )
+        assert rst_fk_res is .Err(.TransientFailure { operation: "restore_rollback_failed", .. })
+
+        let intents_fk = load_intent_ledger(cfg.state_dir)?
+        assert intents_fk.intents.len() == 1
+        let .Some(fk_pdb) = intents_fk.intents[0].pending_drop_db_name else {
+            std.test.fail_msg("expected durable pending_drop_db_name on fork intent")
+            return
+        }
+        let .Some(fk_exp_oid) = intents_fk.intents[0].pending_drop_expected_oid else {
+            std.test.fail_msg("expected durable pending_drop_expected_oid on fork intent")
+            return
+        }
+        assert fk_pdb.starts_with("btm_drp_")
+        let rep_fk = reconcile_on_startup(cfg)?
+        assert rep_fk.intent_outcomes == [IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+            database_name: fk_db.clone()
+            resource_identity: fk_dest.destination_identity.clone()
+            database_oid: fk_exp_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert query_database_info(mut admin, fk_pdb)?.is_none()
+        }
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "rbren_after_fk")?
+
+        // 4. Handoff stage (`btm_stg_*`): restore valid fork v1, then run higher-generation handoff
+        //    against tampered template cutting right after renaming btm_stg_* -> btm_drp_*!
+        let sent_v1 = btm.core.IsolationSentinel {
+            sentinel_key: "rbren_v1_key"
+            expected_value: "rbren_v1_val"
+            source_identity: cfg.source_identity.clone()
+            fork_identity: fk_dest.destination_identity.clone()
+        }
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp_ok.clone()
+                    materialized: mat_ok.clone()
+                    destination: fk_dest.clone()
+                    fencing: f4.clone()
+                    expected_source_identity: cfg.source_identity.clone()
+                    expected_schema_fingerprint: .Some(tpl_ok_schema.clone())
+                    sentinel: .Some(sent_v1.clone())
+                })? is .Restored { sentinel_verified: true, .. }
+            }
+        }
+        let owner_v2 = mk_owner("owner_rbren_v2", "run_rbren_02", .Some("fk_rbren_0002"))
+        let fk_dest_v2 = mk_dest(.PostgresClone, fk_dest.destination_identity, cfg.source_identity, owner_v2, 5)
+        let rst_stg_res = try execute_restore_with_hook_on_state(
+            state_h,
+            btm.core.RestoreRequest {
+                checkpoint_id: cp_bad.clone()
+                materialized: mat_bad
+                destination: fk_dest_v2.clone()
+                fencing: f5.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_bad_schema)
+                sentinel: .None
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk_dest.ownership.clone()
+                    new_ownership: fk_dest_v2.ownership.clone()
+                    handoff_reason: "stage rollback crash test"
+                })
+            },
+            .FailWorkRollbackAfterPrivateRename,
+        )
+        assert rst_stg_res is .Err(.TransientFailure { operation: "restore_rollback_failed", .. })
+
+        let intents_stg = load_intent_ledger(cfg.state_dir)?
+        assert intents_stg.intents.len() == 1
+        let stg_db_name = intents_stg.intents[0].database_name.clone()
+        assert stg_db_name.starts_with("btm_stg_")
+        let .Some(stg_pdb) = intents_stg.intents[0].pending_drop_db_name else {
+            std.test.fail_msg("expected durable pending_drop_db_name on stage intent")
+            return
+        }
+        let .Some(stg_exp_oid) = intents_stg.intents[0].pending_drop_expected_oid else {
+            std.test.fail_msg("expected durable pending_drop_expected_oid on stage intent")
+            return
+        }
+        assert stg_pdb.starts_with("btm_drp_")
+        let rep_stg = reconcile_on_startup(cfg)?
+        assert rep_stg.intent_outcomes == [IntentReconcileOutcome.OrphanStageRolledBack {
+            database_name: stg_db_name
+            resource_identity: fk_dest.destination_identity.clone()
+            database_oid: stg_exp_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert query_database_info(mut admin, stg_pdb)?.is_none()
+        }
+        // Fork v1 remains intact & verified, and freeze succeeds cleanly!
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "rbren_after_stg")?
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let sv1 = btm.core.DbAdapter.verify_isolation_sentinel(sent_v1, f4)?
+                assert sv1.verified && sv1.source_untouched
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: fk_dest.ownership
+                    fencing: f4.clone()
+                })? is .Cleaned { .. }
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_ok_dest.ownership
+                    fencing: f4.clone()
+                })? is .Cleaned { .. }
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_bad_dest.ownership
+                    fencing: f4
+                })? is .Cleaned { .. }
+            }
+        }
+    }
+}
+
+test "pg16: interrupted DROP DATABASE (datconnlimit=-2) drops verified owned DBs on startup while preserving unproven invalid DBs" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("invdrp", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_invdrp", "run_invdrp_01", .Some("fk_invdrp_0001"))
+        let owner_role = cfg.effective_template_owner_role()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_invdrp_4")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_invdrp_0001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_invdrp_0002")?
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+
+        // 1. Produce a pending retired btm_drp_* via FailRollbackAfterPrivateRename on a large-object
+        //    capture refusal, then mark that retired btm_drp_* with datconnlimit = -2 (half-finished DROP).
+        let lo_oid: u64 = 0u64
+        let lo_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            lo_pid = query_self_backend_pid(mut sc)?
+            let r = sc.query("SELECT pg_catalog.lo_create(0)::bigint::text", [], 0u64, .None)?
+            lo_oid = cell_req_u64(r.rows[0].view_of(), 0u64, "lo_oid")?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [lo_pid])
+        }
+        let tpl_dest1 = mk_dest(.PostgresTemplate, "pg:tpl:invdrp_01", cfg.source_identity, owner, 4)
+        let tpl_db1 = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl_dest1.destination_identity)
+        assert (try execute_capture_with_hook_on_state(
+            state_h,
+            btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest1.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            },
+            .FailRollbackAfterPrivateRename,
+        )) is .Err(.TransientFailure { operation: "capture_rollback_failed", .. })
+
+        let intents1 = load_intent_ledger(cfg.state_dir)?
+        assert intents1.intents.len() == 1
+        let .Some(drp_db1) = intents1.intents[0].pending_drop_db_name else {
+            std.test.fail_msg("expected pending_drop_db_name")
+            return
+        }
+        let .Some(drp_oid1) = intents1.intents[0].pending_drop_expected_oid else {
+            std.test.fail_msg("expected pending_drop_expected_oid")
+            return
+        }
+
+        // 2. Also create a verified provisional DB STILL at its original name with datallowconn = true
+        //    AND datconnlimit = -2 so we prove retire_db_to_private_drop_name skips ALTER DATABASE ALLOW_CONNECTIONS!
+        //    AND create an unproven foreign DB with datconnlimit = -2 (MUST be preserved!).
+        let prov_dest2 = mk_dest(.PostgresTemplate, "pg:tpl:invdrp_02", cfg.source_identity, owner, 4)
+        let prov_db2 = derive_managed_db_name(.PostgresTemplate, cfg.source_database, prov_dest2.destination_identity)
+        let foreign_inv_db = "btm_forinv_${cfg.source_database}"
+        let live_cluster = ""
+        let prov_oid2: u64 = 0u64
+        let foreign_inv_oid: u64 = 0u64
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            live_cluster = query_cluster_identity(mut admin)?
+
+            // Mark drp_db1 half-dropped (datconnlimit = -2).
+            let q_d1 = sql_quote_literal(drp_db1)?
+            let _ = admin.simple_query("UPDATE pg_catalog.pg_database SET datconnlimit = -2 WHERE datname = ${q_d1}")?
+            let .Some(di1) = query_database_info(mut admin, drp_db1)? else {
+                std.test.fail_msg("missing drp_db1")
+                return
+            }
+            assert di1.conn_limit == -2i64
+
+            // Create verified provisional DB prov_db2 with datallowconn = true AND datconnlimit = -2!
+            assert exec_create_database_from_template(mut admin, prov_db2, cfg.source_database, owner_role)? == .Created
+            exec_set_allow_connections(mut admin, prov_db2, true)?
+            let .Some(pi2) = query_database_info(mut admin, prov_db2)? else {
+                std.test.fail_msg("missing prov_db2")
+                return
+            }
+            prov_oid2 = pi2.oid
+            let pm2 = DatabaseOwnershipMarker {
+                provisional: true
+                owner_id: owner.owner_id.clone()
+                run_id: owner.run_id.value.clone()
+                fork_id: .Some("fk_invdrp_0001")
+                created_by_run: owner.run_id.value.clone()
+                resource_kind: .PostgresTemplate
+                resource_identity: prov_dest2.destination_identity.clone()
+                source_identity: cfg.source_identity.clone()
+                generation: 4
+                cluster_identity: live_cluster.clone()
+                database_name: prov_db2.clone()
+                database_oid: prov_oid2
+                owner_role: owner_role.clone()
+                checkpoint_id: cp2.value.clone()
+                schema_fingerprint: btm.core.sha256_str_digest("btm.pg.provisional.schema")
+                content_digest: btm.core.sha256_str_digest("btm.pg.provisional.content")
+                verification_digest: btm.core.sha256_str_digest("btm.pg.provisional.digest")
+            }
+            exec_comment_on_database(mut admin, prov_db2, pm2.encode_json())?
+            upsert_owned_catalog_record(cfg.state_dir, pm2.to_catalog_record())?
+            let q_p2 = sql_quote_literal(prov_db2)?
+            let _ = admin.simple_query("UPDATE pg_catalog.pg_database SET datconnlimit = -2 WHERE datname = ${q_p2}")?
+
+            // Create unproven foreign DB with datconnlimit = -2 (no catalog, no pinned OID).
+            let q_fi = sql_quote_ident(foreign_inv_db)?
+            let _ = admin.simple_query("CREATE DATABASE ${q_fi}")?
+            env.track_live_db(mut admin, foreign_inv_db)?
+            let .Some(fi) = query_database_info(mut admin, foreign_inv_db)? else {
+                std.test.fail_msg("missing foreign_inv_db")
+                return
+            }
+            foreign_inv_oid = fi.oid
+            let q_fi_lit = sql_quote_literal(foreign_inv_db)?
+            let _ = admin.simple_query("UPDATE pg_catalog.pg_database SET datconnlimit = -2 WHERE datname = ${q_fi_lit}")?
+        }
+        record_pending_create_intent(cfg.state_dir, PendingCreateIntent {
+            physical_source_database: .Some(cfg.source_database.clone())
+            intent_id: "pg_intent_invdrp_prov2"
+            kind: .PostgresTemplate
+            cluster_identity: live_cluster.clone()
+            source_identity: cfg.source_identity.clone()
+            source_database: cfg.source_database.clone()
+            database_name: prov_db2.clone()
+            resource_identity: prov_dest2.destination_identity.clone()
+            owner_role: owner_role.clone()
+            ownership: prov_dest2.ownership.clone()
+            checkpoint_id: cp2.value.clone()
+            created_by_run: owner.run_id.value.clone()
+        })?
+        // Legacy unpinned intent pointing at the unproven foreign invalid DB -> MUST preserve!
+        let foreign_intent_id = "pg_intent_invdrp_foreign"
+        record_pending_create_intent(cfg.state_dir, PendingCreateIntent {
+            physical_source_database: .Some(cfg.source_database.clone())
+            intent_id: foreign_intent_id.clone()
+            kind: .PostgresTemplate
+            cluster_identity: live_cluster.clone()
+            source_identity: cfg.source_identity.clone()
+            source_database: cfg.source_database.clone()
+            database_name: foreign_inv_db.clone()
+            resource_identity: "pg:tpl:invdrp_foreign"
+            owner_role: owner_role.clone()
+            ownership: mk_dest(.PostgresTemplate, "pg:tpl:invdrp_foreign", cfg.source_identity, owner, 4).ownership
+            checkpoint_id: cp2.value.clone()
+            created_by_run: owner.run_id.value.clone()
+        })?
+
+        // 3. Run reconcile_on_startup: BOTH verified owned invalid DBs drop cleanly without
+        //    hitting FATAL 55000, while unproven foreign_inv_db is preserved unconditionally!
+        let rep = reconcile_on_startup(cfg)?
+        assert rep.intent_outcomes.len() == 3
+        assert rep.intent_outcomes[0] == IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+            database_name: tpl_db1
+            resource_identity: tpl_dest1.destination_identity
+            database_oid: drp_oid1
+        }
+        assert rep.intent_outcomes[1] == IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+            database_name: prov_db2.clone()
+            resource_identity: prov_dest2.destination_identity
+            database_oid: prov_oid2
+        }
+        let .NeedsManualInspection { database_name: kept_name, database_oid: kept_oid, .. } = rep.intent_outcomes[2] else {
+            std.test.fail_msg("expected unproven invalid DB to emit NeedsManualInspection, got ${rep.intent_outcomes[2]}")
+            return
+        }
+        assert kept_name == foreign_inv_db && kept_oid == foreign_inv_oid
+
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert query_database_info(mut admin, drp_db1)?.is_none()
+            assert query_database_info(mut admin, prov_db2)?.is_none()
+            let .Some(fi_still) = query_database_info(mut admin, foreign_inv_db)? else {
+                std.test.fail_msg("unproven invalid DB was unexpectedly dropped!")
+                return
+            }
+            assert fi_still.oid == foreign_inv_oid && fi_still.conn_limit == -2i64
+            drop_tracked_db_exact(mut admin, TrackedTestDb {
+                database_name: foreign_inv_db.clone()
+                expected_oid: foreign_inv_oid
+            })
+        }
+        remove_pending_create_intent_exact(cfg.state_dir, IntentKey {
+            intent_id: foreign_intent_id
+            database_name: foreign_inv_db
+        })?
+
+        // Remove large object and verify freeze succeeds cleanly, plus validate_artifact rejects datconnlimit=-2!
+        let unl_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            unl_pid = query_self_backend_pid(mut sc)?
+            let _ = sc.query("SELECT pg_catalog.lo_unlink($1::oid)", [pg.Param.text("${lo_oid}")], 0u64, .None)?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [unl_pid])
+        }
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "invdrp_after")?
+
+        let tpl_val_dest = mk_dest(.PostgresTemplate, "pg:tpl:invdrp_val", cfg.source_identity, owner, 4)
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let .Captured { artifact: val_art, .. } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp2
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_val_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured val template")
+                    return
+                }
+                let .PostgresImmutableTemplate { database_name: val_db, .. } = val_art.locator else { return }
+                {
+                    let admin = connect_admin_maintenance(cfg)?
+                    defer admin.close()
+                    let q_vl = sql_quote_literal(val_db)?
+                    let _ = admin.simple_query("UPDATE pg_catalog.pg_database SET datconnlimit = -2 WHERE datname = ${q_vl}")?
+                }
+                assert !btm.core.DbAdapter.validate_artifact(val_art)?.valid
+                // cleanup_owned MUST still cleanly dispose a verified owned invalid (datconnlimit=-2) template!
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_val_dest.ownership
+                    fencing: f4
+                })? is .Cleaned { .. }
+            }
+        }
+    }
+}
+
+test "pg16: failed rollback during capture or restore refusal surfaces error instead of silently discarding failure" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("rbsurf", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_rbsurf", "run_rbsurf_01", .Some("fk_rbsurf_0001"))
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_rbsurf_4")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_rbsurf_0001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_rbsurf_0002")?
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+
+        // 1. Capture refusal (large object) with FailRollbackDrop MUST surface TransientFailure
+        //    mentioning BOTH the refusal cause AND rollback failure (never return RefusedUnsupportedState!).
+        let lo_oid: u64 = 0u64
+        let lo_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            lo_pid = query_self_backend_pid(mut sc)?
+            let r = sc.query("SELECT pg_catalog.lo_create(0)::bigint::text", [], 0u64, .None)?
+            lo_oid = cell_req_u64(r.rows[0].view_of(), 0u64, "lo_oid")?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [lo_pid])
+        }
+        let tpl_lo_dest = mk_dest(.PostgresTemplate, "pg:tpl:rbsurf_lo", cfg.source_identity, owner, 4)
+        let cap_err_res = try execute_capture_with_hook_on_state(
+            state_h,
+            btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_lo_dest
+                fencing: f4.clone()
+                require_quiesced: false
+            },
+            .FailRollbackDrop,
+        )
+        let .Err(.TransientFailure { operation: cap_op, reason: cap_reason }) = cap_err_res else {
+            std.test.fail_msg("expected surfaced capture_rollback_failed error, got $cap_err_res")
+            return
+        }
+        assert cap_op == "capture_rollback_failed"
+        assert cap_reason.contains("pg_largeobject")
+        assert cap_reason.contains("rollback failed")
+        // Recovery converges cleanly!
+        let rec1 = reconcile_on_startup(cfg)?
+        assert rec1.intent_outcomes.len() == 1 && rec1.intent_outcomes[0] is .ProvisionalDatabaseRolledBack { .. }
+
+        let unl_pid: u64 = 0u64
+        {
+            let sc = connect_admin_db(cfg, cfg.source_database)?
+            defer sc.close()
+            unl_pid = query_self_backend_pid(mut sc)?
+            let _ = sc.query("SELECT pg_catalog.lo_unlink($1::oid)", [pg.Param.text("${lo_oid}")], 0u64, .None)?
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            wait_for_own_backends_exit(mut admin, [unl_pid])
+        }
+
+        // 2. Restore refusal (digest mismatch) with FailWorkRollbackDrop MUST surface TransientFailure
+        //    mentioning BOTH the refusal cause AND rollback failure (never return IntegrityFailed!).
+        let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:rbsurf_bad", cfg.source_identity, owner, 4)
+        let bad_art_opt: Option<(btm.core.ArtifactEntry, str, str)> = .None
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let .Captured { artifact: a, schema_fingerprint: s } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp2.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured template")
+                    return
+                }
+                let .PostgresImmutableTemplate { database_name: dbn, .. } = a.locator else { return }
+                let dbn_owned = dbn.clone()
+                bad_art_opt = .Some((a, s, dbn_owned))
+            }
+        }
+        let .Some((bad_art, bad_schema, bad_db)) = bad_art_opt else { return }
+        mutate_template_row_for_integrity_refusal(cfg, bad_db)?
+        let mat_bad = materialize_pg_template(cp2, bad_art, "lease_rbsurf_bad", 4)
+        let fk_dest = mk_dest(.PostgresClone, "pg:fork:rbsurf_fk", cfg.source_identity, owner, 4)
+        let rst_err_res = try execute_restore_with_hook_on_state(
+            state_h,
+            btm.core.RestoreRequest {
+                checkpoint_id: cp2
+                materialized: mat_bad
+                destination: fk_dest
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(bad_schema)
+                sentinel: .None
+            },
+            .FailWorkRollbackDrop,
+        )
+        let .Err(.TransientFailure { operation: rst_op, reason: rst_reason }) = rst_err_res else {
+            std.test.fail_msg("expected surfaced restore_rollback_failed error, got $rst_err_res")
+            return
+        }
+        assert rst_op == "restore_rollback_failed"
+        assert rst_reason.contains("digest diverged")
+        assert rst_reason.contains("rollback failed")
+        let rec2 = reconcile_on_startup(cfg)?
+        assert rec2.intent_outcomes.len() == 1 && rec2.intent_outcomes[0] is .ProvisionalDatabaseRolledBack { .. }
+
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_dest.ownership
+                    fencing: f4
+                })? is .Cleaned { .. }
+            }
+        }
+    }
+}
+
+test "pg16: OID-pinned unmarked database after SIGKILL during CREATE DATABASE converges cleanly for template, fork, and stage" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("oidpin", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_oidpin", "run_oidpin_01", .Some("fk_oidpin_0001"))
+        let owner_role = cfg.effective_template_owner_role()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_oidpin_4")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_oidpin_5")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_oidpin_0001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_oidpin_0002")?
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+
+        // 0. Verify DuplicateOid SQLSTATE 22023 handling directly against live PG16!
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let dup_res = exec_create_database_from_template_with_oid(
+                mut admin,
+                "btm_oidpin_dup_unused",
+                cfg.source_database,
+                owner_role,
+                env.source_db_oid,
+            )?
+            assert dup_res is .DuplicateOid { .. }
+        }
+
+        // 1. Template (`btm_tpl_*`) SIGKILL strictly after CREATE DATABASE, before COMMENT ON DATABASE!
+        let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:oidpin_01", cfg.source_identity, owner, 4)
+        let tpl_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl_dest.destination_identity)
+        assert (try execute_capture_with_hook_on_state(
+            state_h,
+            btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            },
+            .FailAfterCreateBeforeMark,
+        )) is .Err(.TransientFailure { operation: "capture_after_create_before_mark", .. })
+
+        let intents_t = load_intent_ledger(cfg.state_dir)?
+        assert intents_t.intents.len() == 1
+        let .Some(planned_tpl_oid) = intents_t.intents[0].planned_database_oid else {
+            std.test.fail_msg("expected persisted planned_database_oid on template intent")
+            return
+        }
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let .Some(ti) = query_database_info(mut admin, tpl_db)? else {
+                std.test.fail_msg("expected unmarked pinned template live on PG16")
+                return
+            }
+            assert ti.oid == planned_tpl_oid && ti.comment.is_none() && !ti.allow_connections && !ti.is_template
+        }
+        // Before startup reconciliation, freeze MUST fail closed with CorruptArtifact!
+        {
+            let ql = std.sync.Shared.share(state_h)
+            provide { QuiescenceParticipant.Postgres(move ql) } {
+                assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_oidpin_blk_t"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_oidpin_bt", "bar_oidpin_blk_t", 4, "holder_oidpin_4", 1735209510001)
+                    timeout_ms: 2000
+                })) is .Err(.CorruptArtifact { .. })
+            }
+        }
+        let rep_t = reconcile_on_startup(cfg)?
+        assert rep_t.intent_outcomes == [IntentReconcileOutcome.UnmarkedPinnedIntentRolledBack {
+            database_name: tpl_db.clone()
+            resource_identity: tpl_dest.destination_identity.clone()
+            database_oid: planned_tpl_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "oidpin_after_t")?
+
+        // Now capture template cleanly for fork & stage tests.
+        let tpl_art_opt: Option<(btm.core.ArtifactEntry, str)> = .None
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let .Captured { artifact: a, schema_fingerprint: s } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured template after recovery")
+                    return
+                }
+                tpl_art_opt = .Some((a, s))
+            }
+        }
+        let .Some((tpl_art, tpl_schema)) = tpl_art_opt else { return }
+        let mat = materialize_pg_template(cp1, tpl_art, "lease_oidpin_01", 4)
+
+        // 2. Canonical fork (`btm_fk_*`) SIGKILL after CREATE DATABASE, before COMMENT ON DATABASE!
+        let fk_dest = mk_dest(.PostgresClone, "pg:fork:oidpin_fk", cfg.source_identity, owner, 4)
+        let fk_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_dest.destination_identity)
+        assert (try execute_restore_with_hook_on_state(
+            state_h,
+            btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat.clone()
+                destination: fk_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                sentinel: .None
+            },
+            .FailAfterCreateBeforeMark,
+        )) is .Err(.TransientFailure { operation: "restore_after_create_before_mark", .. })
+
+        let intents_f = load_intent_ledger(cfg.state_dir)?
+        assert intents_f.intents.len() == 1
+        let .Some(planned_fk_oid) = intents_f.intents[0].planned_database_oid else {
+            std.test.fail_msg("expected planned_database_oid on fork intent")
+            return
+        }
+        let rep_f = reconcile_on_startup(cfg)?
+        assert rep_f.intent_outcomes == [IntentReconcileOutcome.UnmarkedPinnedIntentRolledBack {
+            database_name: fk_db
+            resource_identity: fk_dest.destination_identity.clone()
+            database_oid: planned_fk_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "oidpin_after_f")?
+
+        // 3. Handoff stage (`btm_stg_*`) SIGKILL after CREATE DATABASE, before COMMENT ON DATABASE!
+        let sent_v1 = btm.core.IsolationSentinel {
+            sentinel_key: "oidpin_v1_key"
+            expected_value: "oidpin_v1_val"
+            source_identity: cfg.source_identity.clone()
+            fork_identity: fk_dest.destination_identity.clone()
+        }
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp1.clone()
+                    materialized: mat.clone()
+                    destination: fk_dest.clone()
+                    fencing: f4.clone()
+                    expected_source_identity: cfg.source_identity.clone()
+                    expected_schema_fingerprint: .Some(tpl_schema.clone())
+                    sentinel: .Some(sent_v1.clone())
+                })? is .Restored { sentinel_verified: true, .. }
+            }
+        }
+        let owner_v2 = mk_owner("owner_oidpin_v2", "run_oidpin_02", .Some("fk_oidpin_0002"))
+        let fk_dest_v2 = mk_dest(.PostgresClone, fk_dest.destination_identity, cfg.source_identity, owner_v2, 5)
+        assert (try execute_restore_with_hook_on_state(
+            state_h,
+            btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat
+                destination: fk_dest_v2
+                fencing: f5.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                sentinel: .None
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk_dest.ownership.clone()
+                    new_ownership: fk_dest_v2.ownership.clone()
+                    handoff_reason: "oidpin stage crash test"
+                })
+            },
+            .FailAfterCreateBeforeMark,
+        )) is .Err(.TransientFailure { operation: "restore_after_create_before_mark", .. })
+
+        let intents_s = load_intent_ledger(cfg.state_dir)?
+        assert intents_s.intents.len() == 1
+        let stg_db = intents_s.intents[0].database_name.clone()
+        assert stg_db.starts_with("btm_stg_")
+        let .Some(planned_stg_oid) = intents_s.intents[0].planned_database_oid else {
+            std.test.fail_msg("expected planned_database_oid on stage intent")
+            return
+        }
+        {
+            let ql = std.sync.Shared.share(state_h)
+            provide { QuiescenceParticipant.Postgres(move ql) } {
+                assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_oidpin_blk_s"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_oidpin_bs", "bar_oidpin_blk_s", 4, "holder_oidpin_4", 1735209510002)
+                    timeout_ms: 2000
+                })) is .Err(.CorruptArtifact { .. })
+            }
+        }
+        let rep_s = reconcile_on_startup(cfg)?
+        assert rep_s.intent_outcomes == [IntentReconcileOutcome.UnmarkedPinnedIntentRolledBack {
+            database_name: stg_db
+            resource_identity: fk_dest.destination_identity.clone()
+            database_oid: planned_stg_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "oidpin_after_s")?
+
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let sv = btm.core.DbAdapter.verify_isolation_sentinel(sent_v1, f4)?
+                assert sv.verified && sv.source_untouched
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: fk_dest.ownership
+                    fencing: f4.clone()
+                })? is .Cleaned { .. }
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_dest.ownership
+                    fencing: f4
+                })? is .Cleaned { .. }
+            }
+        }
+        let _ = cp2
+    }
+}
+
+priv fn wait_until_inflight_backend_observed(
+    mut obs: pg.Conn,
+    target_db: str,
+    planned_oid: Option<u64>,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    for _ in 0..100 {
+        if count_inflight_create_or_db_backends(mut obs, target_db, planned_oid)? > 0u64 {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+priv fn wait_until_active_session_observed(
+    mut obs: pg.Conn,
+    target_db: str,
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { btm.core.AdapterError } {
+    for _ in 0..100 {
+        if count_active_sessions(mut obs, target_db)? > 0u64 {
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(10i64))
+    }
+    false
+}
+
+test "pg16: startup recovery with in-flight CREATE DATABASE and active backend performs zero eviction and converges cleanly" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let env = start_test_pg16_env("inflt", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_inflt", "run_inflt_01", .None)
+        let owner_role = cfg.effective_template_owner_role()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_inflt_4")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_inflt_0001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_inflt_0002")?
+
+        let live_cluster = ""
+        let planned_oid: u64 = 0u64
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            live_cluster = query_cluster_identity(mut admin)?
+            planned_oid = allocate_unused_database_oid(mut admin)?
+        }
+
+        // Part A: In-flight CREATE DATABASE query active in pg_stat_activity BEFORE the DB row
+        //         commits. Short-wait reconcile_on_startup MUST NOT evict the backend AND MUST
+        //         NOT prematurely clear the PendingCreateIntent as IntentAbsentCleaned! Once the
+        //         real CREATE DATABASE commits, the next reconcile_on_startup drops it cleanly.
+        let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:inflt_01", cfg.source_identity, owner, 4)
+        let tpl_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl_dest.destination_identity)
+        record_pending_create_intent(cfg.state_dir, PendingCreateIntent {
+            physical_source_database: .Some(cfg.source_database.clone())
+            source_database_oid: .Some(env.source_db_oid)
+            planned_database_oid: .Some(planned_oid)
+            intent_id: "pg_intent_inflt_1"
+            kind: .PostgresTemplate
+            cluster_identity: live_cluster.clone()
+            source_identity: cfg.source_identity.clone()
+            source_database: cfg.source_database.clone()
+            database_name: tpl_db.clone()
+            resource_identity: tpl_dest.destination_identity.clone()
+            owner_role: owner_role.clone()
+            ownership: tpl_dest.ownership.clone()
+            checkpoint_id: cp1.value.clone()
+            created_by_run: owner.run_id.value.clone()
+        })?
+
+        let bg_cfg = cfg.clone()
+        let bg_tpl_db = tpl_db.clone()
+        let bg_owner = owner_role.clone()
+        scope {
+            let bg_task = fork {
+                let bg_conn = connect_admin_maintenance(bg_cfg)?
+                defer bg_conn.close()
+                let q_t = sql_quote_ident(bg_tpl_db)?
+                // Hold an active backend matching CREATE DATABASE <tpl_db> OID=<planned_oid> in pg_stat_activity,
+                // then immediately execute the real single-statement CREATE DATABASE WITH OID!
+                try {
+                    let _ = bg_conn.simple_query(
+                        "SELECT pg_catalog.pg_sleep(0.35) /* CREATE DATABASE ${q_t} OID = ${planned_oid} */",
+                    )?
+                } catch {
+                    err => fail map_pg_err("bg_inflight_sleep", err)
+                }
+                exec_create_database_from_template_with_oid(
+                    mut bg_conn,
+                    bg_tpl_db,
+                    bg_cfg.source_database,
+                    bg_owner,
+                    planned_oid,
+                )?
+            }
+
+            let step_res: Result<(), btm.core.AdapterError> = try {
+                // Wait until pg_stat_activity reflects the active in-flight query.
+                let obs = connect_admin_maintenance(cfg)?
+                defer obs.close()
+                assert wait_until_inflight_backend_observed(mut obs, tpl_db, .Some(planned_oid))?
+
+                // Short bounded wait (50ms): MUST preserve intent (NOT IntentAbsentCleaned!) and NOT evict!
+                let rep_busy = reconcile_on_startup_with_options(cfg, .Normal, 50u64)?
+                assert rep_busy.intent_outcomes.len() == 1
+                assert rep_busy.intent_outcomes[0] is .NeedsManualInspection { .. }
+                assert load_intent_ledger(cfg.state_dir)?.intents.len() == 1
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            // Wait for background CREATE DATABASE to finish completely without eviction!
+            let bg_res = std.tasks.Task.join(move bg_task)
+            step_res?
+            assert bg_res == .Ok(CreateDbResult.Created)
+        }
+
+        // Now unmarked pinned DB exists on PG16; next reconcile_on_startup converges cleanly!
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let .Some(ti) = query_database_info(mut admin, tpl_db)? else {
+                std.test.fail_msg("expected newly committed unmarked DB '$tpl_db'")
+                return
+            }
+            assert ti.oid == planned_oid && ti.comment.is_none()
+        }
+        let rep_done = reconcile_on_startup(cfg)?
+        assert rep_done.intent_outcomes == [IntentReconcileOutcome.UnmarkedPinnedIntentRolledBack {
+            database_name: tpl_db.clone()
+            resource_identity: tpl_dest.destination_identity
+            database_oid: planned_oid
+        }]
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+
+        // Part B: Active backend connected to a provisional DB exits after ~200ms ->
+        //         default bounded-wait reconcile_on_startup waits cleanly (ZERO eviction; active
+        //         session's SELECT 1 still succeeds!) and converges in a single call!
+        let prov_dest = mk_dest(.PostgresTemplate, "pg:tpl:inflt_02", cfg.source_identity, owner, 4)
+        let prov_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, prov_dest.destination_identity)
+        let prov_oid: u64 = 0u64
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            assert exec_create_database_from_template(mut admin, prov_db, cfg.source_database, owner_role)? == .Created
+            exec_set_allow_connections(mut admin, prov_db, true)?
+            let .Some(pi) = query_database_info(mut admin, prov_db)? else {
+                std.test.fail_msg("missing prov_db")
+                return
+            }
+            prov_oid = pi.oid
+            let pm = DatabaseOwnershipMarker {
+                provisional: true
+                owner_id: owner.owner_id.clone()
+                run_id: owner.run_id.value.clone()
+                created_by_run: owner.run_id.value.clone()
+                resource_kind: .PostgresTemplate
+                resource_identity: prov_dest.destination_identity.clone()
+                source_identity: cfg.source_identity.clone()
+                generation: 4
+                cluster_identity: live_cluster.clone()
+                database_name: prov_db.clone()
+                database_oid: prov_oid
+                owner_role: owner_role.clone()
+                checkpoint_id: cp2.value.clone()
+                schema_fingerprint: btm.core.sha256_str_digest("btm.pg.provisional.schema")
+                content_digest: btm.core.sha256_str_digest("btm.pg.provisional.content")
+                verification_digest: btm.core.sha256_str_digest("btm.pg.provisional.digest")
+            }
+            exec_comment_on_database(mut admin, prov_db, pm.encode_json())?
+            upsert_owned_catalog_record(cfg.state_dir, pm.to_catalog_record())?
+        }
+        record_pending_create_intent(cfg.state_dir, PendingCreateIntent {
+            physical_source_database: .Some(cfg.source_database.clone())
+            source_database_oid: .Some(env.source_db_oid)
+            intent_id: "pg_intent_inflt_2"
+            kind: .PostgresTemplate
+            cluster_identity: live_cluster
+            source_identity: cfg.source_identity.clone()
+            source_database: cfg.source_database.clone()
+            database_name: prov_db.clone()
+            resource_identity: prov_dest.destination_identity.clone()
+            owner_role
+            ownership: prov_dest.ownership
+            checkpoint_id: cp2.value
+            created_by_run: owner.run_id.value
+        })?
+
+        let bg_cfg2 = cfg.clone()
+        let bg_prov_db = prov_db.clone()
+        scope {
+            let session_task = fork {
+                let sc = connect_admin_db(bg_cfg2, bg_prov_db)?
+                defer sc.close()
+                let r = try {
+                    sc.query("SELECT 1::bigint::text FROM pg_catalog.pg_sleep(0.25)", [], 0u64, .None)?
+                } catch {
+                    err => fail map_pg_err("bg_session_select", err)
+                }
+                cell_req_u64(r.rows[0].view_of(), 0u64, "one")?
+            }
+            let step2_res: Result<(), btm.core.AdapterError> = try {
+                let obs = connect_admin_maintenance(cfg)?
+                defer obs.close()
+                assert wait_until_active_session_observed(mut obs, prov_db)?
+                // Single reconcile_on_startup waits cleanly for session_task to exit without evicting it!
+                let rep_single = reconcile_on_startup(cfg)?
+                assert rep_single.intent_outcomes == [IntentReconcileOutcome.ProvisionalDatabaseRolledBack {
+                    database_name: prov_db.clone()
+                    resource_identity: prov_dest.destination_identity
+                    database_oid: prov_oid
+                }]
+                .Ok(())
+            } catch {
+                err => .Err(err)
+            }
+            // Confirm active session survived intact and completed SELECT 1!
+            let sess_res = std.tasks.Task.join(move session_task)
+            step2_res?
+            assert sess_res == .Ok(1u64)
+        }
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "inflt_after")?
+    }
+}
+
+test "pg16: unmarked canonical DB with mismatched OID or stripped comment is preserved and blocks freeze with CorruptArtifact" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("unmblk", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_unmblk", "run_unmblk_01", .Some("fk_unmblk_0001"))
+        let owner_role = cfg.effective_template_owner_role()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_unmblk_4")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_unmblk_0001")?
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+
+        // Part A: Unmarked canonical btm_tpl_* DB whose live OID != intent.planned_database_oid ->
+        //         reconcile_on_startup MUST preserve it (NeedsManualInspection with DB name, OID,
+        //         and operator next step) AND freeze MUST fail closed with CorruptArtifact!
+        let tpl_mis_dest = mk_dest(.PostgresTemplate, "pg:tpl:unmblk_mis", cfg.source_identity, owner, 4)
+        let tpl_mis_db = derive_managed_db_name(.PostgresTemplate, cfg.source_database, tpl_mis_dest.destination_identity)
+        let live_cluster = ""
+        let actual_oid: u64 = 0u64
+        let different_oid: u64 = 0u64
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            live_cluster = query_cluster_identity(mut admin)?
+            assert exec_create_database_from_template(mut admin, tpl_mis_db, cfg.source_database, owner_role)? == .Created
+            env.track_live_db(mut admin, tpl_mis_db)?
+            let .Some(mi) = query_database_info(mut admin, tpl_mis_db)? else {
+                std.test.fail_msg("missing tpl_mis_db")
+                return
+            }
+            actual_oid = mi.oid
+            different_oid = allocate_unused_database_oid(mut admin)?
+            assert different_oid != actual_oid
+        }
+        let mis_intent_id = "pg_intent_unmblk_mis"
+        record_pending_create_intent(cfg.state_dir, PendingCreateIntent {
+            physical_source_database: .Some(cfg.source_database.clone())
+            planned_database_oid: .Some(different_oid)
+            intent_id: mis_intent_id.clone()
+            kind: .PostgresTemplate
+            cluster_identity: live_cluster.clone()
+            source_identity: cfg.source_identity.clone()
+            source_database: cfg.source_database.clone()
+            database_name: tpl_mis_db.clone()
+            resource_identity: tpl_mis_dest.destination_identity.clone()
+            owner_role
+            ownership: tpl_mis_dest.ownership
+            checkpoint_id: cp1.value.clone()
+            created_by_run: owner.run_id.value.clone()
+        })?
+
+        let rep_mis = reconcile_on_startup(cfg)?
+        assert rep_mis.intent_outcomes.len() == 1
+        let .NeedsManualInspection { database_name: man_db, database_oid: man_oid, record: man_rec, .. } = rep_mis.intent_outcomes[0] else {
+            std.test.fail_msg("expected NeedsManualInspection on mismatched-OID unmarked canonical DB, got ${rep_mis.intent_outcomes[0]}")
+            return
+        }
+        assert man_db == tpl_mis_db && man_oid == actual_oid
+        assert man_rec.reason.contains(tpl_mis_db)
+        assert man_rec.reason.contains("${actual_oid}")
+        assert man_rec.reason.contains("Operator next step")
+
+        // Confirm DB survived AND freeze fails closed with CorruptArtifact (guarding sql_client.blood:459)!
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let .Some(still) = query_database_info(mut admin, tpl_mis_db)? else {
+                std.test.fail_msg("mismatched-OID unmarked canonical DB was dropped!")
+                return
+            }
+            assert still.oid == actual_oid
+        }
+        {
+            let ql = std.sync.Shared.share(state_h)
+            provide { QuiescenceParticipant.Postgres(move ql) } {
+                let frz_err = try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_unmblk_mis"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_unmblk_m", "bar_unmblk_mis", 4, "holder_unmblk_4", 1735209520001)
+                    timeout_ms: 2000
+                })
+                let .Err(.CorruptArtifact { artifact_id, reason }) = frz_err else {
+                    std.test.fail_msg("expected CorruptArtifact blocking freeze on unmarked canonical DB, got $frz_err")
+                    return
+                }
+                assert artifact_id == tpl_mis_db
+                assert reason.contains("${actual_oid}")
+                assert reason.contains("Operator next step")
+            }
+        }
+        // Clean up Part A manually and confirm freeze now succeeds!
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            drop_tracked_db_exact(mut admin, TrackedTestDb { database_name: tpl_mis_db.clone(), expected_oid: actual_oid })
+        }
+        remove_pending_create_intent_exact(cfg.state_dir, IntentKey {
+            intent_id: mis_intent_id
+            database_name: tpl_mis_db
+        })?
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "unmblk_after_a")?
+
+        // Part B: Stripped ownership comment on a finalized canonical fork (`btm_fk_*`) with NO
+        //         create intent -> preserved unconditionally AND blocks freeze with CorruptArtifact!
+        let tpl_ok_dest = mk_dest(.PostgresTemplate, "pg:tpl:unmblk_ok", cfg.source_identity, owner, 4)
+        let fk_dest = mk_dest(.PostgresClone, "pg:fork:unmblk_fk", cfg.source_identity, owner, 4)
+        let fk_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_dest.destination_identity)
+        let fk_oid: u64 = 0u64
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                let .Captured { artifact: a, schema_fingerprint: s } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    source_identity: cfg.source_identity.clone()
+                    staging_destination: tpl_ok_dest.clone()
+                    fencing: f4.clone()
+                    require_quiesced: false
+                })? else {
+                    std.test.fail_msg("expected Captured template")
+                    return
+                }
+                let mat = materialize_pg_template(cp1, a, "lease_unmblk_01", 4)
+                assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                    checkpoint_id: cp1
+                    materialized: mat
+                    destination: fk_dest.clone()
+                    fencing: f4.clone()
+                    expected_source_identity: cfg.source_identity.clone()
+                    expected_schema_fingerprint: .Some(s)
+                    sentinel: .None
+                })? is .Restored { .. }
+            }
+        }
+        assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let .Some(fi) = query_database_info(mut admin, fk_db)? else {
+                std.test.fail_msg("missing fk_db")
+                return
+            }
+            fk_oid = fi.oid
+            env.track_db_oid(fk_db, fk_oid)
+            let q_fk = sql_quote_ident(fk_db)?
+            let _ = admin.simple_query("COMMENT ON DATABASE ${q_fk} IS NULL")?
+        }
+
+        // reconcile_on_startup MUST preserve stripped-comment fork!
+        let _ = reconcile_on_startup(cfg)?
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            let .Some(fi_still) = query_database_info(mut admin, fk_db)? else {
+                std.test.fail_msg("stripped-comment fork was dropped!")
+                return
+            }
+            assert fi_still.oid == fk_oid && fi_still.comment.is_none()
+        }
+        // freeze MUST fail closed with CorruptArtifact (sql_client.blood:459 guard)!
+        {
+            let ql = std.sync.Shared.share(state_h)
+            provide { QuiescenceParticipant.Postgres(move ql) } {
+                let frz_strip = try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_unmblk_strip"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_unmblk_s", "bar_unmblk_strip", 4, "holder_unmblk_4", 1735209520002)
+                    timeout_ms: 2000
+                })
+                let .Err(.CorruptArtifact { artifact_id, reason }) = frz_strip else {
+                    std.test.fail_msg("expected CorruptArtifact blocking freeze on stripped-comment fork, got $frz_strip")
+                    return
+                }
+                assert artifact_id == fk_db
+                assert reason.contains("${fk_oid}")
+                assert reason.contains("Operator next step")
+            }
+        }
+        // Clean up stripped fork & owned template cleanly -> freeze succeeds with zero leftovers!
+        {
+            let admin = connect_admin_maintenance(cfg)?
+            defer admin.close()
+            drop_tracked_db_exact(mut admin, TrackedTestDb { database_name: fk_db.clone(), expected_oid: fk_oid })
+        }
+        remove_owned_catalog_record(cfg.state_dir, OwnedCatalogKey {
+            cluster_identity: live_cluster
+            database_name: fk_db
+        })?
+        assert_pg_freeze_and_resume_succeeds(state_h, cfg, f4, "unmblk_after_b")?
+        {
+            let dl = std.sync.Shared.share(state_h)
+            provide { DbAdapter.Postgres(move dl) } {
+                assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: tpl_ok_dest.ownership
+                    fencing: f4
+                })? is .Cleaned { .. }
+            }
+        }
+    }
+}
+
+test "pg16: verify_isolation_sentinel fails closed with source_untouched=false when saved source baseline is missing or unreadable" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("misbas", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_misbas", "run_misbas_01", .Some("fk_misbas_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_misbas_0001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_misbas_4")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:misbas_01", cfg.source_identity, owner, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured template")
+                return
+            }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_misbas_01", 4)
+
+            // 1. Reproduce exact P2 scenario: drop source_database, restore fork WITHOUT sentinel
+            //    (so persisted marker & catalog have source_database_oid = None), then recreate
+            //    source_database and write sentinel row in fork -> verify_isolation_sentinel MUST
+            //    fail closed with verified == false AND source_untouched == false!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let q_src = sql_quote_ident(cfg.source_database)?
+                let _ = admin.simple_query("DROP DATABASE ${q_src}")?
+                env.source_db_oid = 0u64
+            }
+            let fk_a_dest = mk_dest(.PostgresClone, "pg:fork:misbas_a", cfg.source_identity, owner, 4)
+            let fk_a_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_a_dest.destination_identity)
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fk_a_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                sentinel: .None
+            })? is .Restored { .. }
+
+            let sent_a = btm.core.IsolationSentinel {
+                sentinel_key: "misbas_a_key"
+                expected_value: "misbas_a_val"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk_a_dest.destination_identity.clone()
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let q_src = sql_quote_ident(cfg.source_database)?
+                let q_app = sql_quote_ident(cfg.app_role.user)?
+                let _ = admin.simple_query("CREATE DATABASE ${q_src} OWNER ${q_app}")?
+                let .Some(new_si) = query_database_info(mut admin, cfg.source_database)? else {
+                    std.test.fail_msg("expected recreated source database")
+                    return
+                }
+                env.source_db_oid = new_si.oid
+                let (wrote_ok, pids) = write_and_verify_fork_sentinel_with_pids(cfg, fk_a_db, sent_a)?
+                wait_for_own_backends_exit(mut admin, pids.view_of())
+                assert wrote_ok
+            }
+            let sv_missing_baseline = btm.core.DbAdapter.verify_isolation_sentinel(sent_a, f4)?
+            assert !sv_missing_baseline.verified
+            assert !sv_missing_baseline.source_untouched
+            assert sv_missing_baseline.reason.contains("source_database_oid")
+
+            // 2. Also verify unreadable/corrupt OwnedDatabaseCatalog fails closed with
+            //    verified == false AND source_untouched == false!
+            let fk_b_dest = mk_dest(.PostgresClone, "pg:fork:misbas_b", cfg.source_identity, owner, 4)
+            let sent_b = btm.core.IsolationSentinel {
+                sentinel_key: "misbas_b_key"
+                expected_value: "misbas_b_val"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk_b_dest.destination_identity.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: fk_b_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                sentinel: .Some(sent_b.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            let sv_b_ok = btm.core.DbAdapter.verify_isolation_sentinel(sent_b, f4)?
+            assert sv_b_ok.verified && sv_b_ok.source_untouched
+
+            let cat_path = owned_catalog_path(cfg.state_dir)
+            let saved_cat_bytes = std.sys.Fs.read(cat_path)?
+            std.sys.Fs.write(cat_path, std.bytes.of_str("{corrupt-catalog"))?
+            let sv_corrupt_cat = btm.core.DbAdapter.verify_isolation_sentinel(sent_b, f4)?
+            assert !sv_corrupt_cat.verified && !sv_corrupt_cat.source_untouched
+            std.sys.Fs.write(cat_path, saved_cat_bytes)?
+
+            let sv_b_restored = btm.core.DbAdapter.verify_isolation_sentinel(sent_b, f4)?
+            assert sv_b_restored.verified && sv_b_restored.source_untouched
+
+            // Clean up all forks and template cleanly (zero leftover DBs/roles).
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fk_a_dest.ownership
+                fencing: f4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fk_b_dest.ownership
+                fencing: f4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f4
+            })? is .Cleaned { .. }
+        }
+    }
+}

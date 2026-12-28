@@ -1,0 +1,1135 @@
+namespace btm.adapter.workspace
+
+priv fn release_ws_adapter_mutex(
+    move s: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv fn cleanup_ownership_lost(
+    sc: OwnershipSidecar,
+    reason: str,
+) -> btm.core.CleanupOutcome {
+    btm.core.CleanupOutcome.OwnershipLost {
+        record: btm.core.UnresolvedCleanupRecord {
+            resource_kind: sc.ownership.resource_kind
+            resource_identity: sc.ownership.resource_identity.clone()
+            owner: sc.ownership.owner.clone()
+            generation: sc.ownership.generation
+            reason: reason.clone()
+            cause: .OwnershipLost { requires_operator_reclaim: true }
+        }
+    }
+}
+
+/// Extracts and cryptographically verifies published snapshot bytes exclusively from a
+/// store-materialized `MaterializedArtifact` (never from staging roots).
+priv fn extract_verified_materialized_bundle(
+    st: AdapterState,
+    mat: btm.core.MaterializedArtifact,
+    checkpoint_id: bdev.contract.CheckpointId,
+) -> Result<SnapshotBundle, btm.core.RestoreOutcome> needs { std.sys.Fs } {
+    let art_id = mat.artifact.artifact_id.clone()
+    if mat.checkpoint_id != checkpoint_id {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "materialized checkpoint_id '${mat.checkpoint_id.value}' != '${checkpoint_id.value}'"
+        })
+    }
+    if (try mat.validate()) is .Err(err) {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "materialized artifact validation failed: $err"
+        })
+    }
+    let raw_bytes: Vec<u8> = match mat.source {
+        .PublishedBytes { bytes } => bytes.clone()
+        .PublishedStorePath { store_root_id, relative_path, content_digest, size_bytes } => {
+            let .Some(root_dir) = st.published_store_roots.lookup(store_root_id) else {
+                return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art_id
+                    reason: "published store root '$store_root_id' is not registered"
+                })
+            }
+            if !btm.core.is_safe_relative_artifact_path(relative_path) {
+                return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art_id
+                    reason: "unsafe published store relative path '$relative_path'"
+                })
+            }
+            let canon_root = canonicalize_with_existing_ancestor(root_dir)
+            let read_res = try read_confined_worktree_file(canon_root, relative_path, st.max_file_bytes)
+            let .Ok((bytes, _, _)) = read_res else {
+                return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art_id
+                    reason: "missing, symlinked, or unreadable published artifact '$relative_path'"
+                })
+            }
+            if bytes.len() != size_bytes || btm.core.sha256_hex_digest(bytes) != content_digest {
+                return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art_id
+                    reason: "published store file failed SHA-256 verification"
+                })
+            }
+            bytes
+        }
+        .PostgresImmutableTemplate { .. } => {
+            return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+                artifact_id: art_id
+                reason: "workspace restore cannot consume PostgresImmutableTemplate source"
+            })
+        }
+    }
+    if raw_bytes.len() != mat.artifact.size_bytes {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "published byte length ${raw_bytes.len()} != artifact.size_bytes ${mat.artifact.size_bytes}"
+        })
+    }
+    if btm.core.sha256_hex_digest(raw_bytes) != mat.artifact.digest {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "published bytes SHA-256 does not match artifact.digest"
+        })
+    }
+    let raw_text = match try std.text.from_utf8_slice(raw_bytes) {
+        .Ok(t) => t
+        .Err(_) => return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "workspace snapshot payload is not valid UTF-8 JSON"
+        })
+    }
+    let bundle = match try std.json.decode<SnapshotBundle>(raw_text) {
+        .Ok(b) => b
+        .Err(err) => return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "corrupt workspace snapshot bundle JSON: $err"
+        })
+    }
+    if (try bundle.validate()) is .Err(err) {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "workspace snapshot bundle failed integrity check: $err"
+        })
+    }
+    if bundle.checkpoint_id != checkpoint_id.value {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "snapshot bundle checkpoint_id '${bundle.checkpoint_id}' does not match restore checkpoint_id '${checkpoint_id.value}'"
+        })
+    }
+    if bundle.source_identity != st.source_identity {
+        return .Err(btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: art_id
+            reason: "snapshot bundle source_identity '${bundle.source_identity}' does not match adapter target '${st.source_identity}'"
+        })
+    }
+    .Ok(bundle)
+}
+
+/// Cleans up partial capture staging artifacts strictly by recorded `(dev, ino)` so no
+/// foreign files are ever touched.
+priv fn cleanup_failed_capture_staging(
+    blob_path: str,
+    blob_fid: Option<BoundFileId>,
+    ws_subdir: str,
+    staging_dir: str,
+    marker_path: str,
+    marker_fid: Option<BoundFileId>,
+) needs { std.sys.Fs } {
+    if blob_fid is .Some(fid) {
+        let _ = try_remove_if_file_id(blob_path, fid)
+    }
+    let _ = try_remove_empty_dir(ws_subdir)
+    let _ = try_remove_empty_dir(staging_dir)
+    if marker_fid is .Some(mfid) {
+        let _ = try_remove_if_file_id(marker_path, mfid)
+    }
+}
+
+/// Captures a dirty Git worktree into a versioned, binary-safe snapshot bundle staged at
+/// `req.staging_destination` without mutating a single byte of the source worktree or index.
+priv fn handle_capture_snapshot(
+    mut st: AdapterState,
+    req: btm.core.WorkspaceCaptureRequest,
+) -> btm.core.CaptureOutcome needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    req.validate()?
+    btm.core.validate_adapter_capture_binding(
+        st.source_identity,
+        req.source_identity,
+        req.staging_destination,
+        req.fencing,
+        st.current_generation,
+        [.StagingDir],
+    )?
+
+    let wt_path = resolve_worktree_path(st, req.worktree_id)?
+    let (canon_wt, _) = verify_canonical_git_worktree(wt_path, st.git_timeout_ns)?
+
+    let dest_id = req.staging_destination.destination_identity
+    let staging_dir = resolve_staging_dir_path(st, dest_id)
+    let marker_path = ownership_sidecar_path(staging_dir)
+    if has_untrusted_symlink_component(staging_dir)
+        || has_untrusted_symlink_component(marker_path)
+        || path_aliases_or_contains_source(staging_dir, canon_wt)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "staging destination '$staging_dir' traverses a symlink or overlaps source worktree '$canon_wt'"
+        }
+    }
+
+    // Refuse occupied staging destination BEFORE writing anything (never clobber foreign files!).
+    if path_present_or_dangling(staging_dir) || path_present_or_dangling(marker_path) {
+        let cur_owner = match read_any_valid_marker(marker_path) {
+            .Some(snap) => snap.sidecar.ownership.owner.owner_id
+            .None => "unknown_foreign"
+        }
+        return btm.core.CaptureOutcome.RefusedStagingOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: cur_owner
+            reason: "staging destination '$staging_dir' or its ownership sidecar is already occupied"
+        }
+    }
+
+    // Build lossless read-only snapshot bundle (enforcing UntrackedCapturePolicy, exclusions,
+    // and symlink-escape guards).
+    let blob_scratch_dir = std.path.normalize("${st.recovery_root_dir}/git_blob_scratch")
+    let bundle = match build_workspace_snapshot_bundle(
+        req.checkpoint_id,
+        req.worktree_id,
+        st.source_identity,
+        canon_wt,
+        blob_scratch_dir,
+        req.untracked_policy,
+        st.current_generation,
+        st.git_timeout_ns,
+        st.max_file_bytes,
+    )? {
+        .Ready { bundle: b } => b
+        .RefusedUnsupported { unsupported_item, required, reason } => {
+            return btm.core.CaptureOutcome.RefusedUnsupportedState {
+                unsupported_item
+                required
+                reason
+            }
+        }
+        .CorruptSource { reason } => {
+            return btm.core.CaptureOutcome.CorruptSource { reason }
+        }
+    }
+
+    let bundle_bytes = std.bytes.of_str(std.json.encode(bundle))
+    let bundle_sha = btm.core.sha256_hex_digest(bundle_bytes)
+    let bundle_size = bundle_bytes.len()
+
+    let parent_dir = match try std.path.parent(staging_dir) {
+        .Ok(p) if !p.is_empty() => p
+        _ => st.staging_root_dir.clone()
+    }
+    ensure_real_dir_all(parent_dir)?
+
+    // Atomically create brand-new staging_dir (`mkdir` fails with EEXIST if racing foreign dir).
+    match try std.sys.Fs.create_dir(staging_dir) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { kind: .Exists, .. }) => {
+            return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: "unknown_foreign"
+                reason: "staging directory '$staging_dir' became occupied before capture creation"
+            }
+        }
+        .Err(err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.mkdir_staging"
+            reason: "failed creating staging directory '$staging_dir': $err"
+        }
+    }
+    let staging_dir_id = match try stat_bound_dir_id(staging_dir) {
+        .Ok(did) => did
+        .Err(err) => {
+            let _ = try_remove_empty_dir(staging_dir)
+            fail err.clone()
+        }
+    }
+
+    // Exclusively claim `<staging_dir>.btm-owner.json` (`pending_commit: true`).
+    let pending_sidecar = OwnershipSidecar {
+        version: OWNERSHIP_SIDECAR_VERSION
+        ownership: req.staging_destination.ownership.clone()
+        ownership_lost: false
+        cleanup_attempts: 0
+        pending_commit: true
+        dir_id: .Some(staging_dir_id)
+        git_file_id: .None
+        source_identity: .Some(st.source_identity.clone())
+        source_repo_canonical_path: .Some(canon_wt.clone())
+        owned_staging_files: []
+    }
+    let pending_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
+    let marker_fid = match try create_exclusive_file_bytes_bound(marker_path, pending_bytes, .Some(0o600u32)) {
+        .Ok(.Some(fid)) => fid
+        .Ok(.None) => {
+            let _ = try_remove_empty_dir(staging_dir)
+            return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: "unknown_foreign"
+                reason: "staging ownership marker '$marker_path' already exists"
+            }
+        }
+        .Err(err) => {
+            let _ = try_remove_empty_dir(staging_dir)
+            fail err.clone()
+        }
+    }
+
+    let seq = st.next_art_seq
+    st.next_art_seq = seq + 1
+    let rel_path = "workspace/snapshot_$seq.json"
+    let ws_subdir = std.path.normalize("$staging_dir/workspace")
+    let blob_path = std.path.normalize("$staging_dir/$rel_path")
+
+    if (try std.sys.Fs.create_dir(ws_subdir)) is .Err(err) {
+        cleanup_failed_capture_staging(blob_path, .None, ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.mkdir_workspace"
+            reason: "failed creating staging subdir '$ws_subdir': $err"
+        }
+    }
+
+    // Publish snapshot blob atomically via exclusive temp file + no-clobber link.
+    let blob_fid = match try create_exclusive_file_bytes_bound(blob_path, bundle_bytes, .Some(0o644u32)) {
+        .Ok(.Some(fid)) => fid
+        .Ok(.None) => {
+            cleanup_failed_capture_staging(blob_path, .None, ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+            return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: "unknown_foreign"
+                reason: "staged snapshot blob '$blob_path' already exists"
+            }
+        }
+        .Err(err) => {
+            cleanup_failed_capture_staging(blob_path, .None, ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+            fail err.clone()
+        }
+    }
+
+    // Verify published blob bytes and `(dev, ino)` match before finalizing marker.
+    if !file_matches_bound(blob_path, blob_fid, bundle_bytes) {
+        cleanup_failed_capture_staging(blob_path, .Some(blob_fid), ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.verify_blob"
+            reason: "staged snapshot blob '$blob_path' failed post-write identity/content verification"
+        }
+    }
+
+    // Deterministic crash-boundary fault injection point before committing capture sidecar.
+    if st.fault_point is .FailCaptureBeforeCommit {
+        st.fault_point = .None
+        cleanup_failed_capture_staging(blob_path, .Some(blob_fid), ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.fault_before_commit"
+            reason: "injected crash before capture staging commit; partial staging cleaned up cleanly"
+        }
+    }
+
+    let final_sidecar = OwnershipSidecar {
+        pending_commit: false
+        owned_staging_files: [OwnedStagingFile {
+            relative_path: rel_path.clone()
+            file_id: blob_fid
+        }]
+        ..pending_sidecar
+    }
+    let final_bytes = std.bytes.of_str(std.json.encode(final_sidecar))
+    if (try replace_bound_file_atomic(marker_path, marker_fid, pending_bytes, final_bytes)) is .Err(err) {
+        cleanup_failed_capture_staging(blob_path, .Some(blob_fid), ws_subdir, staging_dir, marker_path, .Some(marker_fid))
+        fail err
+    }
+    let _ = sync_dir_best_effort(ws_subdir)
+    let _ = sync_dir_best_effort(staging_dir)
+    let _ = sync_dir_best_effort(parent_dir)
+
+    st.staged_dirs.insert(dest_id.clone(), staging_dir)
+    let _ = st.cleaned_history.remove(dest_id)
+
+    let art_id = "art_ws_$seq"
+    st.last_capture_report = .Some(CaptureReport {
+        checkpoint_id: req.checkpoint_id.clone()
+        artifact_id: art_id.clone()
+        artifact_digest: bundle_sha.clone()
+        head_revision: bundle.head_revision.clone()
+        staged_count: bundle.staged_entries.len()
+        unstaged_count: bundle.unstaged_entries.len()
+        untracked_count: bundle.untracked_entries.len()
+        exclusions: bundle.exclusions.clone()
+    })
+
+    btm.core.CaptureOutcome.Captured {
+        artifact: btm.core.ArtifactEntry {
+            artifact_id: art_id
+            kind: .WorkspaceSnapshot
+            logical_name: "workspace"
+            relative_path: rel_path.clone()
+            digest: bundle_sha.clone()
+            size_bytes: bundle_size
+            required: true
+            verified: true
+            redacted: true
+            locator: .StagedBlob {
+                staging_root_id: dest_id.clone()
+                relative_path: rel_path
+                content_digest: bundle_sha
+                size_bytes: bundle_size
+            }
+        }
+        schema_fingerprint: bundle.bundle_digest
+    }
+}
+
+/// Restores a store-materialized workspace snapshot into an isolated disposable Git worktree
+/// (supporting fresh restore and non-destructive strictly-higher-generation `OwnershipHandoff`
+/// with full rollback on failure).
+priv fn handle_restore_disposable(
+    mut st: AdapterState,
+    req: btm.core.WorkspaceRestoreRequest,
+) -> btm.core.RestoreOutcome needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    if btm.core.check_adapter_restore_preconditions(
+        st.source_identity,
+        req.expected_source_identity,
+        req.destination,
+        req.fencing,
+        st.current_generation,
+        [.Worktree],
+        req.ownership_handoff,
+    )? is .Some(refusal) {
+        return refusal
+    }
+    btm.core.validate_artifact_for_adapter(req.materialized.artifact, [.WorkspaceSnapshot])?
+
+    let dest_id = req.destination.destination_identity
+    let dest_dir = resolve_fork_dir_path(st, dest_id)
+    let marker_path = ownership_sidecar_path(dest_dir)
+
+    // Refuse symlink destinations or any path aliasing/overlapping the live source worktree!
+    if has_untrusted_symlink_component(dest_dir)
+        || has_untrusted_symlink_component(marker_path)
+        || path_aliases_or_contains_source(dest_dir, st.canonical_source_root)
+    {
+        return btm.core.RestoreOutcome.RefusedNotDisposable {
+            destination_identity: dest_id.clone()
+            reason: "restore destination '$dest_dir' traverses a symlink or aliases live source worktree '${st.canonical_source_root}'"
+        }
+    }
+
+    // Verify published artifact bytes and snapshot bundle integrity BEFORE touching disk!
+    let bundle = match extract_verified_materialized_bundle(st, req.materialized, req.checkpoint_id) {
+        .Ok(b) => b
+        .Err(failure) => return failure
+    }
+    if !git_commit_exists(st.canonical_source_root, bundle.head_revision, st.git_timeout_ns)? {
+        return btm.core.RestoreOutcome.IntegrityFailed {
+            artifact_id: req.materialized.artifact.artifact_id.clone()
+            reason: "captured Git commit '${bundle.head_revision}' is missing from repository"
+        }
+    }
+
+    let dest_exists = path_present_or_dangling(dest_dir)
+    let marker_exists = path_present_or_dangling(marker_path)
+
+    let parent_dir = match try std.path.parent(dest_dir) {
+        .Ok(p) if !p.is_empty() => p
+        _ => st.forks_root_dir.clone()
+    }
+    ensure_real_dir_all(parent_dir)?
+
+    // Branch 1: Fresh restore (no OwnershipHandoff).
+    let .Some(handoff) = req.ownership_handoff else {
+        if dest_exists || marker_exists {
+            let cur_owner = match read_any_valid_marker(marker_path) {
+                .Some(snap) => snap.sidecar.ownership.owner.owner_id
+                .None => "unknown_foreign"
+            }
+            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                destination_identity: dest_id.clone()
+                current_owner_id: cur_owner
+                reason: "disposable destination '$dest_dir' is already occupied without an explicit OwnershipHandoff"
+            }
+        }
+
+        let salt = st.next_tmp_seq
+        st.next_tmp_seq = salt + 1
+        let stage_dir = allocate_unused_sibling_dir_path(
+            parent_dir, "btm-wt-stage", salt, st.canonical_source_root,
+        )?
+        materialize_bundle_into_worktree(
+            st.canonical_source_root,
+            stage_dir,
+            bundle,
+            st.git_timeout_ns,
+            st.max_file_bytes,
+        )?
+
+        if st.fault_point is .FailRestoreBeforePublish {
+            st.fault_point = .None
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore_disposable.fault_before_publish"
+                reason: "injected crash before publishing staged disposable worktree; cleaned up staging cleanly"
+            }
+        }
+
+        // Claim `<dest_dir>.btm-owner.json` exclusively BEFORE moving worktree into place.
+        let pending_sidecar = OwnershipSidecar {
+            version: OWNERSHIP_SIDECAR_VERSION
+            ownership: req.destination.ownership.clone()
+            ownership_lost: false
+            cleanup_attempts: 0
+            pending_commit: true
+            dir_id: .None
+            git_file_id: .None
+            source_identity: .Some(st.source_identity.clone())
+            source_repo_canonical_path: .Some(st.canonical_source_root.clone())
+            owned_staging_files: []
+        }
+        let pending_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
+        let pending_marker_fid = match try create_exclusive_file_bytes_bound(marker_path, pending_bytes, .Some(0o600u32)) {
+            .Ok(.Some(fid)) => fid
+            .Ok(.None) => {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                    destination_identity: dest_id.clone()
+                    current_owner_id: "unknown_foreign"
+                    reason: "ownership marker '$marker_path' already exists"
+                }
+            }
+            .Err(err) => {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                fail err.clone()
+            }
+        }
+
+        // Move verified staged worktree atomically into `dest_dir` via `git worktree move`.
+        if (try run_git_checked_bytes(
+            st.canonical_source_root,
+            ["worktree", "move", stage_dir.clone(), dest_dir.clone()],
+            false,
+            st.git_timeout_ns,
+            "git worktree move",
+        )) is .Err(err) {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
+            fail err
+        }
+
+        let dir_id = stat_bound_dir_id(dest_dir)?
+        let git_file_id = stat_bound_file_id("$dest_dir/.git")?
+
+        if st.fault_point is .FailRestoreAfterMoveBeforeMarkerCommit {
+            st.fault_point = .None
+            if (try stat_bound_dir_id(dest_dir)) == .Ok(dir_id) {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+            }
+            let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore_disposable.fault_before_marker_commit"
+                reason: "injected crash after worktree move before sidecar finalization; unwound cleanly"
+            }
+        }
+
+        let final_sidecar = OwnershipSidecar {
+            pending_commit: false
+            dir_id: .Some(dir_id)
+            git_file_id: .Some(git_file_id)
+            ..pending_sidecar
+        }
+        let final_bytes = std.bytes.of_str(std.json.encode(final_sidecar))
+        if (try replace_bound_file_atomic(marker_path, pending_marker_fid, pending_bytes, final_bytes)) is .Err(err) {
+            if (try stat_bound_dir_id(dest_dir)) == .Ok(dir_id) {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+            }
+            let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
+            fail err
+        }
+        let _ = sync_dir_best_effort(parent_dir)
+
+        st.fork_paths.insert(dest_id.clone(), dest_dir)
+        let _ = st.cleaned_history.remove(dest_id)
+        return btm.core.RestoreOutcome.Restored {
+            destination_identity: dest_id.clone()
+            readiness: btm.core.ReadinessCheck {
+                target_identity: dest_id.clone()
+                ready: true
+                schema_fingerprint: req.materialized.artifact.digest.clone()
+                detail: "disposable Git worktree restored from published snapshot (code_only=${req.code_only})"
+            }
+            sentinel_verified: true
+        }
+    }
+
+    // Branch 2: Non-destructive strictly-higher-generation OwnershipHandoff!
+    if !dest_exists || !marker_exists {
+        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: "missing_prior_owner"
+            reason: "ownership handoff requires an existing owned disposable worktree and sidecar at '$dest_dir'"
+        }
+    }
+    let .Some(prior_snap) = read_any_valid_marker(marker_path) else {
+        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: "unknown_foreign"
+            reason: "existing ownership sidecar '$marker_path' is unreadable or corrupt; refusing handoff"
+        }
+    }
+    if prior_snap.sidecar.ownership_lost {
+        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+            destination_identity: dest_id.clone()
+            reason: "disposable worktree '$dest_id' ownership was revoked (ownership_lost=true); refusing handoff"
+        }
+    }
+    if prior_snap.sidecar.pending_commit {
+        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+            destination_identity: dest_id.clone()
+            current_owner_id: prior_snap.sidecar.ownership.owner.owner_id.clone()
+            reason: "disposable worktree '$dest_id' has uncommitted pending marker; refusing handoff"
+        }
+    }
+    if !prior_snap.sidecar.ownership.matches(handoff.previous_ownership) {
+        fail btm.core.AdapterError.OwnershipMismatch {
+            resource_identity: dest_id.clone()
+            reason: "handoff.previous_ownership does not match live on-disk ownership sidecar"
+        }
+    }
+    let .Some(prior_dir_id) = prior_snap.sidecar.dir_id else {
+        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+            destination_identity: dest_id.clone()
+            reason: "live ownership sidecar lacks bound dir_id; refusing handoff"
+        }
+    }
+    if (try stat_bound_dir_id(dest_dir)) != .Ok(prior_dir_id) {
+        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+            destination_identity: dest_id.clone()
+            reason: "live worktree directory '$dest_dir' (dev, ino) no longer matches recorded prior owner identity"
+        }
+    }
+
+    // 1. Stage and verify the replacement worktree completely BEFORE touching prior `dest_dir`!
+    let salt = st.next_tmp_seq
+    st.next_tmp_seq = salt + 1
+    let stage_dir = allocate_unused_sibling_dir_path(
+        parent_dir, "btm-wt-ho-stage", salt, st.canonical_source_root,
+    )?
+    materialize_bundle_into_worktree(
+        st.canonical_source_root,
+        stage_dir,
+        bundle,
+        st.git_timeout_ns,
+        st.max_file_bytes,
+    )?
+
+    // 2. Allocate exclusive rollback directory and save prior marker copy.
+    let (rbk_dir, _) = match try allocate_exclusive_dir(
+        parent_dir, "btm-wt-ho-rbk", salt, st.canonical_source_root,
+    ) {
+        .Ok(pair) => pair
+        .Err(err) => {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            fail err.clone()
+        }
+    }
+    let rbk_wt = std.path.normalize("$rbk_dir/worktree")
+    let rbk_marker = std.path.normalize("$rbk_dir/owner.json")
+    let rbk_marker_fid = match try create_exclusive_file_bytes_bound(rbk_marker, prior_snap.bytes, .Some(0o600u32)) {
+        .Ok(.Some(fid)) => fid
+        .Ok(.None) => {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            let _ = try_remove_empty_dir(rbk_dir)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore.handoff_save_marker"
+                reason: "rollback marker path '$rbk_marker' already exists"
+            }
+        }
+        .Err(err) => {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            let _ = try_remove_empty_dir(rbk_dir)
+            fail err.clone()
+        }
+    }
+
+    // 3. Move prior worktree aside non-destructively (`git worktree move`).
+    if (try run_git_checked_bytes(
+        st.canonical_source_root,
+        ["worktree", "move", dest_dir.clone(), rbk_wt.clone()],
+        false,
+        st.git_timeout_ns,
+        "git worktree move prior to rollback",
+    )) is .Err(err) {
+        let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+        let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+        let _ = try_remove_empty_dir(rbk_dir)
+        fail err
+    }
+
+    // Fault-injection point #1 in handoff: failure after moving prior worktree aside!
+    if st.fault_point is .FailHandoffAfterPriorMove {
+        st.fault_point = .None
+        let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+        let rb_res = try run_git_checked_bytes(
+            st.canonical_source_root,
+            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
+            false,
+            st.git_timeout_ns,
+            "git worktree rollback prior",
+        )
+        if rb_res.is_ok()
+            && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+        {
+            let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+            let _ = try_remove_empty_dir(rbk_dir)
+            let _ = sync_dir_best_effort(parent_dir)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore.handoff_fault_after_prior_move"
+                reason: "injected handoff failure after moving prior worktree; rolled back prior worktree intact"
+            }
+        }
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.handoff_rollback_incomplete"
+            reason: "injected handoff failure and rollback incomplete; preserved rollback_dir='$rbk_dir'"
+        }
+    }
+
+    // 4. Move verified new staged worktree into `dest_dir`.
+    if (try run_git_checked_bytes(
+        st.canonical_source_root,
+        ["worktree", "move", stage_dir.clone(), dest_dir.clone()],
+        false,
+        st.git_timeout_ns,
+        "git worktree move staged to dest",
+    )) is .Err(err) {
+        let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+        let rb_res = try run_git_checked_bytes(
+            st.canonical_source_root,
+            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
+            false,
+            st.git_timeout_ns,
+            "git worktree rollback prior",
+        )
+        if rb_res.is_ok()
+            && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+        {
+            let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+            let _ = try_remove_empty_dir(rbk_dir)
+            fail err
+        }
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.handoff_rollback_incomplete"
+            reason: "handoff swap failed ($err) and rollback incomplete; preserved rollback_dir='$rbk_dir'"
+        }
+    }
+
+    let new_dir_id = stat_bound_dir_id(dest_dir)?
+    let new_git_file_id = stat_bound_file_id("$dest_dir/.git")?
+
+    // Fault-injection point #2 in handoff: failure after swap, BEFORE marker commit!
+    if st.fault_point is .FailHandoffBeforeMarkerSwap {
+        st.fault_point = .None
+        if (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_id) {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+        }
+        let rb_res = try run_git_checked_bytes(
+            st.canonical_source_root,
+            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
+            false,
+            st.git_timeout_ns,
+            "git worktree rollback prior after swap",
+        )
+        if rb_res.is_ok()
+            && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+        {
+            let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+            let _ = try_remove_empty_dir(rbk_dir)
+            let _ = sync_dir_best_effort(parent_dir)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore.handoff_fault_before_marker_swap"
+                reason: "injected handoff failure before ownership marker swap; rolled back prior worktree and marker intact"
+            }
+        }
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.handoff_rollback_incomplete"
+            reason: "injected handoff failure before marker swap and rollback incomplete; preserved rollback_dir='$rbk_dir'"
+        }
+    }
+
+    // 5. Atomically swap ownership sidecar (bound to prior marker's exact `(dev, ino)` & bytes!).
+    let next_sidecar = OwnershipSidecar {
+        version: OWNERSHIP_SIDECAR_VERSION
+        ownership: req.destination.ownership.clone()
+        ownership_lost: false
+        cleanup_attempts: 0
+        pending_commit: false
+        dir_id: .Some(new_dir_id)
+        git_file_id: .Some(new_git_file_id)
+        source_identity: .Some(st.source_identity.clone())
+        source_repo_canonical_path: .Some(st.canonical_source_root.clone())
+        owned_staging_files: []
+    }
+    let next_bytes = std.bytes.of_str(std.json.encode(next_sidecar))
+    if (try replace_bound_file_atomic(marker_path, prior_snap.fid, prior_snap.bytes, next_bytes)) is .Err(err) {
+        // Roll back new worktree and restore prior worktree intact!
+        if (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_id) {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+        }
+        let rb_res = try run_git_checked_bytes(
+            st.canonical_source_root,
+            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
+            false,
+            st.git_timeout_ns,
+            "git worktree rollback after marker failure",
+        )
+        if rb_res.is_ok()
+            && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+        {
+            let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+            let _ = try_remove_empty_dir(rbk_dir)
+            fail err
+        }
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.handoff_rollback_incomplete"
+            reason: "marker commit failed ($err) and rollback incomplete; preserved rollback_dir='$rbk_dir'"
+        }
+    }
+
+    // 6. Handoff committed! Advance generation and remove displaced prior worktree cleanly.
+    if req.fencing.generation > st.current_generation {
+        st.current_generation = req.fencing.generation
+    }
+    if (try stat_bound_dir_id(rbk_wt)) == .Ok(prior_dir_id) {
+        let _ = remove_git_worktree_best_effort(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
+    }
+    let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+    let _ = try_remove_empty_dir(rbk_dir)
+    let _ = sync_dir_best_effort(parent_dir)
+
+    st.fork_paths.insert(dest_id.clone(), dest_dir)
+    let _ = st.cleaned_history.remove(dest_id)
+    btm.core.RestoreOutcome.Restored {
+        destination_identity: dest_id.clone()
+        readiness: btm.core.ReadinessCheck {
+            target_identity: dest_id.clone()
+            ready: true
+            schema_fingerprint: req.materialized.artifact.digest.clone()
+            detail: "disposable Git worktree handed off cleanly to generation ${req.fencing.generation}"
+        }
+        sentinel_verified: true
+    }
+}
+
+/// Ownership-bound, fencing-checked cleanup removing ONLY owned disposable Git worktrees or
+/// owned staging directories; never removes unmarked, foreign, ownership-lost, or source dirs.
+priv fn handle_cleanup_owned(
+    mut st: AdapterState,
+    req: btm.core.CleanupRequest,
+) -> btm.core.CleanupOutcome needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    req.validate()?
+    req.fencing.verify_against(st.source_identity, st.current_generation)?
+
+    let rid = req.ownership.resource_identity
+    let target_path: str = match req.ownership.resource_kind {
+        .Worktree => resolve_fork_dir_path(st, rid)
+        .StagingDir => resolve_staging_dir_path(st, rid)
+        _ => {
+            return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                resource_identity: rid.clone()
+                reason: "unsupported resource_kind '${req.ownership.resource_kind}' for WorkspaceAdapter cleanup"
+            }
+        }
+    }
+    let marker_path = ownership_sidecar_path(target_path)
+
+    // Never touch symlinked paths or anything overlapping the live source worktree!
+    if has_untrusted_symlink_component(target_path)
+        || has_untrusted_symlink_component(marker_path)
+        || path_aliases_or_contains_source(target_path, st.canonical_source_root)
+    {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "refusing cleanup of symlink or source-overlapping path '$target_path'"
+        }
+    }
+
+    let target_exists = path_present_or_dangling(target_path)
+    let marker_exists = path_present_or_dangling(marker_path)
+
+    if !marker_exists {
+        if target_exists {
+            return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                resource_identity: rid.clone()
+                reason: "directory '$target_path' exists without a Time Machine ownership sidecar; refusing deletion"
+            }
+        }
+        if st.cleaned_history.contains(rid) {
+            return btm.core.CleanupOutcome.AlreadyCleaned {
+                resource_identity: rid.clone()
+            }
+        }
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "resource '$rid' has no live Time Machine ownership marker"
+        }
+    }
+
+    let .Some(snap) = read_any_valid_marker(marker_path) else {
+        return btm.core.CleanupOutcome.OwnershipLost {
+            record: btm.core.UnresolvedCleanupRecord {
+                resource_kind: req.ownership.resource_kind
+                resource_identity: rid.clone()
+                owner: req.ownership.owner.clone()
+                generation: req.ownership.generation
+                reason: "ownership sidecar '$marker_path' is unreadable or corrupt; refusing deletion"
+                cause: .OwnershipLost { requires_operator_reclaim: true }
+            }
+        }
+    }
+    let sidecar = snap.sidecar
+    if sidecar.ownership_lost {
+        return cleanup_ownership_lost(
+            sidecar,
+            "ownership sidecar '$marker_path' is marked ownership_lost; refusing deletion",
+        )
+    }
+    if !sidecar.ownership.matches(req.ownership) {
+        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "presented ownership marker does not match live sidecar owner/generation for '$rid'"
+        }
+    }
+
+    // If target directory is already gone, clean up stale matching marker idempotently.
+    if !target_exists {
+        if !file_matches_bound(marker_path, snap.fid, snap.bytes)
+            || !try_remove_if_file_id(marker_path, snap.fid)
+        {
+            return cleanup_ownership_lost(
+                sidecar,
+                "ownership marker '$marker_path' changed during stale-marker cleanup",
+            )
+        }
+        let _ = st.fork_paths.remove(rid)
+        let _ = st.staged_dirs.remove(rid)
+        let _ = st.cleaned_history.insert(rid.clone())
+        return btm.core.CleanupOutcome.AlreadyCleaned {
+            resource_identity: rid.clone()
+        }
+    }
+
+    // Verify exact `(dev, ino)` directory identity BEFORE deleting anything!
+    let .Some(expected_dir_id) = sidecar.dir_id else {
+        return cleanup_ownership_lost(
+            sidecar,
+            "ownership sidecar for '$rid' lacks recorded dir_id; refusing deletion",
+        )
+    }
+    if (try stat_bound_dir_id(target_path)) != .Ok(expected_dir_id) {
+        return cleanup_ownership_lost(
+            sidecar,
+            "directory '$target_path' (dev, ino) no longer matches recorded Time Machine ownership; refusing to delete foreign directory",
+        )
+    }
+
+    let parent_dir = match try std.path.parent(target_path) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+
+    match sidecar.ownership.resource_kind {
+        .Worktree => {
+            if sidecar.git_file_id is .Some(expected_git_fid) {
+                if (try stat_bound_file_id("$target_path/.git")) != .Ok(expected_git_fid) {
+                    return cleanup_ownership_lost(
+                        sidecar,
+                        "worktree '$target_path/.git' identity drifted from recorded ownership; refusing deletion",
+                    )
+                }
+            }
+            if (try remove_git_worktree_force(st.canonical_source_root, target_path, st.git_timeout_ns)) is .Err(err) {
+                return btm.core.CleanupOutcome.TransientFailure {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .Worktree
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "failed removing disposable worktree '$target_path': $err"
+                        cause: .TransientFailure {
+                            retryable: true
+                            retry_count: req.attempt_number
+                        }
+                    }
+                }
+            }
+            if file_matches_bound(marker_path, snap.fid, snap.bytes) {
+                let _ = try_remove_if_file_id(marker_path, snap.fid)
+            }
+            let _ = sync_dir_best_effort(parent_dir)
+            let _ = st.fork_paths.remove(rid)
+            let _ = st.cleaned_history.insert(rid.clone())
+            btm.core.CleanupOutcome.Cleaned {
+                resource_identity: rid.clone()
+            }
+        }
+        .StagingDir => {
+            // Remove ONLY explicitly recorded owned staging files (preserving any foreign files!).
+            for owned in sidecar.owned_staging_files {
+                let fpath = std.path.normalize("$target_path/${owned.relative_path}")
+                match remove_if_file_id_strict(fpath, owned.file_id) {
+                    .Removed | .AlreadyAbsent => ()
+                    .InodeMismatch { detail } => {
+                        return cleanup_ownership_lost(sidecar, detail)
+                    }
+                    .IoFailed { detail } => {
+                        return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: .StagingDir
+                                resource_identity: rid.clone()
+                                owner: sidecar.ownership.owner.clone()
+                                generation: sidecar.ownership.generation
+                                reason: "failed removing staged file '${owned.relative_path}': $detail"
+                                cause: .TransientFailure {
+                                    retryable: true
+                                    retry_count: req.attempt_number
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = try_remove_empty_dir("$target_path/workspace")
+            if !try_remove_empty_dir(target_path) {
+                return btm.core.CleanupOutcome.TransientFailure {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: .StagingDir
+                        resource_identity: rid.clone()
+                        owner: sidecar.ownership.owner.clone()
+                        generation: sidecar.ownership.generation
+                        reason: "staging directory '$target_path' is non-empty after removing owned files; preserving unexpected entries"
+                        cause: .TransientFailure {
+                            retryable: false
+                            retry_count: req.attempt_number
+                        }
+                    }
+                }
+            }
+            if file_matches_bound(marker_path, snap.fid, snap.bytes) {
+                let _ = try_remove_if_file_id(marker_path, snap.fid)
+            }
+            let _ = sync_dir_best_effort(parent_dir)
+            let _ = st.staged_dirs.remove(rid)
+            let _ = st.cleaned_history.insert(rid.clone())
+            btm.core.CleanupOutcome.Cleaned {
+                resource_identity: rid.clone()
+            }
+        }
+        _ => btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+            resource_identity: rid.clone()
+            reason: "unsupported resource_kind for WorkspaceAdapter cleanup"
+        }
+    }
+}
+
+/// Real Git and filesystem `btm.core.WorkspaceAdapter` implementation (zero FFI).
+pub layer WorkspaceAdapter.Git(
+    move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+): btm.core.WorkspaceAdapter needs { std.sys.Fs, std.sys.Process } {
+    defer release_ws_adapter_mutex(move state)
+
+    fn inspect(
+        worktree_id: bdev.contract.WorktreeId,
+    ) -> btm.core.WorkspaceDescriptor fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            let wt_path = resolve_worktree_path(st, worktree_id)?
+            let ident = inspect_git_code_identity(
+                worktree_id,
+                st.source_identity,
+                wt_path,
+                st.current_generation,
+                st.git_timeout_ns,
+                st.max_file_bytes,
+            )?
+            let desc = btm.core.WorkspaceDescriptor {
+                worktree_id: worktree_id.clone()
+                target: btm.core.TargetIdentity {
+                    canonical_id: st.source_identity.clone()
+                    worktree_fingerprint: ident.worktree_fingerprint.clone()
+                }
+                head_revision: ident.head_revision.clone()
+                dirty: ident.dirty
+                generation: st.current_generation
+            }
+            st.last_inspect_identity = .Some(ident)
+            desc
+        }
+    }
+
+    fn is_clean(worktree_id: bdev.contract.WorktreeId) -> bool fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            let wt_path = resolve_worktree_path(st, worktree_id)?
+            let (canon_wt, _) = verify_canonical_git_worktree(wt_path, st.git_timeout_ns)?
+            let entries = git_status_porcelain(canon_wt, st.git_timeout_ns)?
+            for ent in entries {
+                if !(ent.x == '!' && ent.y == '!') {
+                    return false
+                }
+            }
+            true
+        }
+    }
+
+    fn capture_snapshot(
+        req: btm.core.WorkspaceCaptureRequest,
+    ) -> btm.core.CaptureOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            handle_capture_snapshot(mut st, req)?
+        }
+    }
+
+    fn restore_disposable(
+        req: btm.core.WorkspaceRestoreRequest,
+    ) -> btm.core.RestoreOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            handle_restore_disposable(mut st, req)?
+        }
+    }
+
+    fn plan_selective_undo(
+        req: btm.core.SelectiveUndoPlanRequest,
+    ) -> btm.core.SelectiveUndoPlan fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st =>
+            req.fencing.verify_against(st.source_identity, st.current_generation)?
+            let computed = compute_live_selective_undo_plan(
+                st,
+                req.worktree_id,
+                req.target_checkpoint_id,
+                req.attribution,
+            )?
+            computed.public_plan
+        }
+    }
+
+    fn apply_selective_undo(
+        req: btm.core.SelectiveUndoApplyRequest,
+    ) -> btm.core.SelectiveUndoApplyOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            execute_selective_undo(mut st, req)?
+        }
+    }
+
+    fn cleanup_owned(
+        req: btm.core.CleanupRequest,
+    ) -> btm.core.CleanupOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            handle_cleanup_owned(mut st, req)?
+        }
+    }
+}

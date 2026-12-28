@@ -11603,3 +11603,882 @@ test "pg16: Round 9 unrelated JSON permits capture but corrupt tool and recovery
         }
     }
 }
+
+// ============================================================================
+// Acceptance Gap 1 & 2 Regressions (Revoked Ownership on freeze, Stale Second
+// Instance Byte-for-Byte Preservation, Preexisting Source Sentinel, and
+// Live Fork Ownership / OID / Marker Verification in verify_isolation_sentinel)
+// ============================================================================
+
+priv fn mk_pg_quiescence_intent(
+    cfg: AdapterConfig,
+    id: str,
+    bar: str,
+    gen: u64,
+    holder: str,
+    ts: u64,
+) -> btm.core.QuiescenceIntentRecord {
+    btm.core.QuiescenceIntentRecord {
+        intent_id: id.clone()
+        barrier_id: bar.clone()
+        participant_id: cfg.participant_id.clone()
+        participant_kind: .Database
+        target_identity: cfg.source_identity.clone()
+        fencing_generation: gen
+        holder_id: holder.clone()
+        created_at_ms: ts
+        intent_digest: ""
+    }.with_computed_digest()
+}
+
+test "pg16: freeze refuses revoked ownership in-memory and persisted on disk without mutating state or file bytes" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("acfrzls", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_frzls_4")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_frzls_5")
+        let q_path = quiescence_state_path(cfg.state_dir)
+
+        // Case A: In-memory `ownership_lost == true` with NO file on disk.
+        {
+            let st_a = std.sync.Shared.new_mutex(AdapterState {
+                ownership_lost: true
+                ..AdapterState.new(cfg)?
+            })
+            defer std.sync.Shared.release_mutex(move st_a)
+            let q_a = std.sync.Shared.share(st_a)
+            provide { QuiescenceParticipant.Postgres(move q_a) } {
+                let req = btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_a"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_a", "bar_frzls_a", 4, "holder_frzls_4", 1735209000001)
+                    timeout_ms: 2000
+                }
+                assert (try btm.core.QuiescenceParticipant.freeze(req)) is .Err(.OwnershipMismatch { .. })
+                assert (try execute_freeze_with_hook_on_state(st_a, req, .Normal)) is .Err(.OwnershipMismatch { .. })
+            }
+            assert std.sync.Shared.with_mutex(st_a) { st =>
+                !st.frozen && st.active_token.is_none() && st.next_token_seq == 1 && st.ownership_lost
+            }
+            assert !std.sys.Fs.exists(q_path)?
+        }
+
+        // Case B: Prior freeze + resume writes `pg_quiescence_state.json` (`ownership_lost: false`),
+        // then in-memory `ownership_lost = true` is set -> disk sync MUST NOT clear `ownership_lost`,
+        // freeze MUST fail with `OwnershipMismatch`, and disk file MUST stay byte-for-byte identical!
+        let bytes_after_resume: Vec<u8> = []
+        let saved_tok1_opt: Option<btm.core.QuiescenceRecoveryToken> = .None
+        {
+            let st_b = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_b)
+            let q_b = std.sync.Shared.share(st_b)
+            provide { QuiescenceParticipant.Postgres(move q_b) } {
+                let .Frozen { recovery_token: tok1 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_b1"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_b1", "bar_frzls_b1", 4, "holder_frzls_4", 1735209000010)
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected Frozen for baseline freeze in Case B")
+                    return
+                }
+                saved_tok1_opt = .Some(tok1.clone())
+                assert btm.core.QuiescenceParticipant.resume(tok1, f4)? is .Resumed { .. }
+                bytes_after_resume = std.sys.Fs.read(q_path)?
+
+                std.sync.Shared.with_mutex(st_b) { mut st => st.ownership_lost = true }
+                let req_b2 = btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_b2"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_b2", "bar_frzls_b2", 4, "holder_frzls_4", 1735209000011)
+                    timeout_ms: 2000
+                }
+                assert (try btm.core.QuiescenceParticipant.freeze(req_b2)) is .Err(.OwnershipMismatch { .. })
+                assert (try execute_freeze_with_hook_on_state(st_b, req_b2, .Normal)) is .Err(.OwnershipMismatch { .. })
+            }
+            assert std.sync.Shared.with_mutex(st_b) { st =>
+                !st.frozen && st.active_token.is_none() && st.next_token_seq == 2 && st.ownership_lost
+            }
+            assert std.sys.Fs.read(q_path)? == bytes_after_resume
+        }
+        let .Some(saved_tok1) = saved_tok1_opt else {
+            std.test.fail_msg("expected saved_tok1")
+            return
+        }
+
+        // Case C: Persisted `ownership_lost: true` in `pg_quiescence_state.json` on disk ->
+        // BOTH a live instance syncing from disk AND a restarted `open_from_persisted` instance
+        // MUST fail with `OwnershipMismatch` without mutating state or file bytes!
+        let persisted_lost_bundle = PersistedQuiescenceBundle {
+            bundle_version: 1
+            participant: btm.core.PersistedParticipantRecoveryState {
+                participant_id: cfg.participant_id.clone()
+                participant_kind: .Database
+                target_identity: cfg.source_identity.clone()
+                persisted_generation: 4
+                next_token_seq: 2
+                frozen: false
+                active_token: .None
+                last_resumed_token: .Some(saved_tok1.clone())
+                ownership_lost: true
+            }
+            freeze_baseline: .None
+        }
+        save_persisted_quiescence_bundle(cfg.state_dir, persisted_lost_bundle)?
+        let lost_disk_bytes = std.sys.Fs.read(q_path)?
+
+        // C1: Live instance (`ownership_lost == false`, `next_token_seq == 1`) syncing under pg_quiescence.lock.
+        {
+            let st_live = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_live)
+            let q_live = std.sync.Shared.share(st_live)
+            provide { QuiescenceParticipant.Postgres(move q_live) } {
+                let req_c1 = btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_c1"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_c1", "bar_frzls_c1", 4, "holder_frzls_4", 1735209000020)
+                    timeout_ms: 2000
+                }
+                assert (try btm.core.QuiescenceParticipant.freeze(req_c1)) is .Err(.OwnershipMismatch { .. })
+            }
+            assert std.sync.Shared.with_mutex(st_live) { st =>
+                !st.frozen && st.active_token.is_none() && st.next_token_seq == 1
+            }
+            assert std.sys.Fs.read(q_path)? == lost_disk_bytes
+        }
+
+        // C2: Restarted `open_from_persisted(cfg, 5)` instance.
+        {
+            let st_reopen = std.sync.Shared.new_mutex(AdapterState.open_from_persisted(cfg, 5)?)
+            defer std.sync.Shared.release_mutex(move st_reopen)
+            let q_reopen = std.sync.Shared.share(st_reopen)
+            provide { QuiescenceParticipant.Postgres(move q_reopen) } {
+                let req_c2 = btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_c2"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f5.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_c2", "bar_frzls_c2", 5, "holder_frzls_5", 1735209000021)
+                    timeout_ms: 2000
+                }
+                assert (try btm.core.QuiescenceParticipant.freeze(req_c2)) is .Err(.OwnershipMismatch { .. })
+            }
+            assert std.sync.Shared.with_mutex(st_reopen) { st =>
+                !st.frozen && st.active_token.is_none() && st.next_token_seq == 2 && st.ownership_lost
+            }
+            assert std.sys.Fs.read(q_path)? == lost_disk_bytes
+        }
+
+        // Case D: Frozen bundle on disk whose ownership was also revoked (`frozen: true, ownership_lost: true`)
+        // MUST fail `OwnershipMismatch` (NOT `RefusedAlreadyFrozen`) and preserve disk bytes!
+        {
+            let st_d = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+                initial_generation: 5
+                ..cfg.clone()
+            })?)
+            defer std.sync.Shared.release_mutex(move st_d)
+            // First overwrite with clean gen-5 thawed state, freeze to produce valid baseline, then flip ownership_lost on disk.
+            save_persisted_quiescence_bundle(cfg.state_dir, PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: btm.core.PersistedParticipantRecoveryState {
+                    participant_id: cfg.participant_id.clone()
+                    participant_kind: .Database
+                    target_identity: cfg.source_identity.clone()
+                    persisted_generation: 5
+                    next_token_seq: 2
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .Some(saved_tok1)
+                    ownership_lost: false
+                }
+                freeze_baseline: .None
+            })?
+            let q_d = std.sync.Shared.share(st_d)
+            provide { QuiescenceParticipant.Postgres(move q_d) } {
+                assert btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_d1"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f5.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_d1", "bar_frzls_d1", 5, "holder_frzls_5", 1735209000030)
+                    timeout_ms: 2000
+                })? is .Frozen { .. }
+            }
+            let .Some(frz_bundle) = load_persisted_quiescence_bundle(cfg.state_dir)? else {
+                std.test.fail_msg("expected frozen bundle in Case D")
+                return
+            }
+            save_persisted_quiescence_bundle(cfg.state_dir, PersistedQuiescenceBundle {
+                participant: btm.core.PersistedParticipantRecoveryState {
+                    ownership_lost: true
+                    ..frz_bundle.participant
+                }
+                ..frz_bundle
+            })?
+            let frz_lost_bytes = std.sys.Fs.read(q_path)?
+
+            let st_d_fresh = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+                initial_generation: 5
+                ..cfg.clone()
+            })?)
+            defer std.sync.Shared.release_mutex(move st_d_fresh)
+            let q_df = std.sync.Shared.share(st_d_fresh)
+            provide { QuiescenceParticipant.Postgres(move q_df) } {
+                let req_d2 = btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzls_d2"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f5.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzls_d2", "bar_frzls_d2", 5, "holder_frzls_5", 1735209000031)
+                    timeout_ms: 2000
+                }
+                assert (try btm.core.QuiescenceParticipant.freeze(req_d2)) is .Err(.OwnershipMismatch { .. })
+            }
+            assert std.sync.Shared.with_mutex(st_d_fresh) { st =>
+                !st.frozen && st.active_token.is_none() && st.next_token_seq == 1
+            }
+            assert std.sys.Fs.read(q_path)? == frz_lost_bytes
+        }
+    }
+}
+
+test "pg16: stale second instance freeze cannot overwrite newer persisted freeze and preserves disk state byte-for-byte" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("acfrzst", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_frzst_4")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_frzst_5")
+        let q_path = quiescence_state_path(cfg.state_dir)
+
+        // 1. Instance A freezes and resumes at gen 4.
+        let inst_a = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move inst_a)
+        {
+            let qa = std.sync.Shared.share(inst_a)
+            provide { QuiescenceParticipant.Postgres(move qa) } {
+                let .Frozen { recovery_token: tok1 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzst_1"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzst_1", "bar_frzst_1", 4, "holder_frzst_4", 1735209100001)
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected Frozen at gen 4")
+                    return
+                }
+                assert btm.core.QuiescenceParticipant.resume(tok1, f4)? is .Resumed { .. }
+            }
+        }
+
+        // 2. Newer Instance B opens at gen 5 and freezes a new gen-5 barrier (`tok2`).
+        let inst_b = std.sync.Shared.new_mutex(AdapterState.open_from_persisted(cfg, 5)?)
+        defer std.sync.Shared.release_mutex(move inst_b)
+        let tok2_opt: Option<btm.core.QuiescenceRecoveryToken> = .None
+        {
+            let qb = std.sync.Shared.share(inst_b)
+            provide { QuiescenceParticipant.Postgres(move qb) } {
+                let .Frozen { recovery_token: tok2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzst_2"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f5.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzst_2", "bar_frzst_2", 5, "holder_frzst_5", 1735209100002)
+                    timeout_ms: 2000
+                })? else {
+                    std.test.fail_msg("expected Frozen at gen 5")
+                    return
+                }
+                tok2_opt = .Some(tok2)
+            }
+        }
+        let .Some(tok2) = tok2_opt else {
+            std.test.fail_msg("expected tok2")
+            return
+        }
+        let bytes_gen5_frozen = std.sys.Fs.read(q_path)?
+
+        // 3. Stale Instance A (still at gen 4 in memory, thawed) attempts `freeze(f4)` ->
+        //    MUST fail `StaleGeneration` and leave `pg_quiescence_state.json` byte-for-byte intact!
+        {
+            let qa = std.sync.Shared.share(inst_a)
+            provide { QuiescenceParticipant.Postgres(move qa) } {
+                assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzst_stale4"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f4.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzst_s4", "bar_frzst_stale4", 4, "holder_frzst_4", 1735209100003)
+                    timeout_ms: 2000
+                })) is .Err(.StaleGeneration { expected: 5, actual: 4, .. })
+            }
+        }
+        assert std.sys.Fs.read(q_path)? == bytes_gen5_frozen
+
+        // 4. Stale thawed Instance C (gen 5 in memory, `frozen == false`) attempts `freeze(f5)` ->
+        //    MUST reload disk state under lock, return `RefusedAlreadyFrozen(tok2)`, and leave disk byte-for-byte intact!
+        let inst_c = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            initial_generation: 5
+            ..cfg.clone()
+        })?)
+        defer std.sync.Shared.release_mutex(move inst_c)
+        {
+            let qc = std.sync.Shared.share(inst_c)
+            provide { QuiescenceParticipant.Postgres(move qc) } {
+                let out = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_frzst_stale5"
+                    participant_id: cfg.participant_id.clone()
+                    fencing: f5.clone()
+                    persisted_intent: mk_pg_quiescence_intent(cfg, "int_frzst_s5", "bar_frzst_stale5", 5, "holder_frzst_5", 1735209100004)
+                    timeout_ms: 2000
+                })?
+                assert out is .RefusedAlreadyFrozen { active_token_id, .. } && active_token_id == tok2.token_id
+            }
+        }
+        assert std.sys.Fs.read(q_path)? == bytes_gen5_frozen
+
+        // 5. Instance B resumes `tok2` cleanly at gen 5.
+        {
+            let qb = std.sync.Shared.share(inst_b)
+            provide { QuiescenceParticipant.Postgres(move qb) } {
+                assert btm.core.QuiescenceParticipant.resume(tok2, f5)? == .Resumed { token: tok2 }
+            }
+        }
+    }
+}
+
+test "pg16: preexisting source sentinel refuses first restore and higher-generation handoff with matching verify_isolation_sentinel" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("acpresn", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner_v1 = mk_owner("owner_presn_1", "run_presn_01", .Some("fk_presn_0001"))
+        let owner_v2 = mk_owner("owner_presn_2", "run_presn_02", .Some("fk_presn_0002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_acpresn_001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_presn_4")
+        let f5 = mk_fence(cfg.source_identity, 5, "holder_presn_5")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:presn_01", cfg.source_identity, owner_v1, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured template")
+                return
+            }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_presn_01", 4)
+
+            // 1. Restore clean Fork v1 at gen 4 with clean sentinel `sent_v1`.
+            let fk1_dest = mk_dest(.PostgresClone, "pg:fork:presn_01", cfg.source_identity, owner_v1, 4)
+            let fk1_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk1_dest.destination_identity)
+            let sent_v1 = btm.core.IsolationSentinel {
+                sentinel_key: "clean_v1_sentinel"
+                expected_value: "v1_isolated_ok"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk1_dest.destination_identity.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fk1_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                sentinel: .Some(sent_v1.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            let sv_v1_before = btm.core.DbAdapter.verify_isolation_sentinel(sent_v1, f4)?
+            assert sv_v1_before.verified && sv_v1_before.source_untouched
+
+            let fk1_orig_oid: u64 = 0u64
+            let live_cluster = ""
+            let seed_pids: Vec<u64> = []
+            {
+                let app_fk1 = connect_app_db(cfg, fk1_db)?
+                defer app_fk1.close()
+                seed_pids.push(query_self_backend_pid(mut app_fk1)?)
+                let _ = app_fk1.simple_query(
+                    "INSERT INTO public.orders (order_id, customer, amount_cents, status) VALUES ('ord_presn_keep', 'keep_v1', 1234, 'kept')",
+                )?
+            }
+            // Seed preexisting sentinel key into source_database (owned by admin WITHOUT app_role grants
+            // to also prove source sentinel check never fails on _btm_internal permissions!).
+            {
+                let src_admin = connect_admin_db(cfg, cfg.source_database)?
+                defer src_admin.close()
+                seed_pids.push(query_self_backend_pid(mut src_admin)?)
+                let _ = src_admin.simple_query("CREATE SCHEMA IF NOT EXISTS \"_btm_internal\"")?
+                let _ = src_admin.simple_query(
+                    "CREATE TABLE IF NOT EXISTS \"_btm_internal\".\"_btm_sentinels\" (sentinel_key text PRIMARY KEY, sentinel_value text NOT NULL, source_identity text NOT NULL, fork_identity text NOT NULL)",
+                )?
+                let _ = src_admin.exec(
+                    "INSERT INTO \"_btm_internal\".\"_btm_sentinels\" (sentinel_key, sentinel_value, source_identity, fork_identity) VALUES ($1, $2, $3, $4)",
+                    [
+                        pg.Param.text("preexisting_source_key"),
+                        pg.Param.text("already_in_source"),
+                        pg.Param.text(cfg.source_identity),
+                        pg.Param.text("pg:fork:other_old"),
+                    ],
+                    0u64,
+                    .None,
+                )?
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, seed_pids.view_of())
+                live_cluster = query_cluster_identity(mut admin)?
+                let .Some(fi1) = query_database_info(mut admin, fk1_db)? else {
+                    std.test.fail_msg("expected fk1_db")
+                    return
+                }
+                fk1_orig_oid = fi1.oid
+            }
+
+            // 2. First restore into brand-new fork with preexisting source sentinel ->
+            //    MUST return SentinelMismatch, expose NO fork DB/catalog/intent, and agree with
+            //    `verify_isolation_sentinel` (`verified == false`, `source_untouched == false`)!
+            let fk_new_dest = mk_dest(.PostgresClone, "pg:fork:presn_new", cfg.source_identity, owner_v1, 4)
+            let fk_new_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_new_dest.destination_identity)
+            let bad_sent_new = btm.core.IsolationSentinel {
+                sentinel_key: "preexisting_source_key"
+                expected_value: "new_fork_value"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk_new_dest.destination_identity.clone()
+            }
+            let r_new = btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fk_new_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                sentinel: .Some(bad_sent_new.clone())
+            })?
+            assert r_new is .SentinelMismatch { sentinel_key: "preexisting_source_key", .. }
+
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                assert query_database_info(mut admin, fk_new_db)?.is_none()
+            }
+            assert lookup_owned_catalog_record(cfg.state_dir, OwnedCatalogKey {
+                cluster_identity: live_cluster.clone()
+                database_name: fk_new_db
+            })?.is_none()
+            assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+
+            let chk_new = btm.core.DbAdapter.verify_isolation_sentinel(bad_sent_new, f4)?
+            assert !chk_new.verified && !chk_new.source_untouched
+
+            // 3. Higher-generation gen-5 OwnershipHandoff on existing Fork v1 with preexisting source sentinel ->
+            //    MUST return SentinelMismatch, preserve Fork v1 OID/data/generation unchanged, leave
+            //    no handoff journal or staging DB, and agree with `verify_isolation_sentinel`!
+            let fk1_v2_dest = mk_dest(.PostgresClone, "pg:fork:presn_01", cfg.source_identity, owner_v2, 5)
+            let bad_sent_ho = btm.core.IsolationSentinel {
+                sentinel_key: "preexisting_source_key"
+                expected_value: "handoff_fork_value"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk1_v2_dest.destination_identity.clone()
+            }
+            let r_ho = btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fk1_v2_dest.clone()
+                fencing: f5.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema.clone())
+                sentinel: .Some(bad_sent_ho.clone())
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk1_dest.ownership.clone()
+                    new_ownership: fk1_v2_dest.ownership.clone()
+                    handoff_reason: "preexisting source sentinel handoff test"
+                })
+            })?
+            assert r_ho is .SentinelMismatch { sentinel_key: "preexisting_source_key", .. }
+
+            assert std.sync.Shared.with_mutex(state_h) { st => st.current_generation } == 4
+            assert load_persisted_quiescence_bundle(cfg.state_dir)?.is_none()
+            assert load_handoff_journal(cfg.state_dir)?.is_none()
+            assert load_intent_ledger(cfg.state_dir)?.intents.is_empty()
+
+            let chk_ho = btm.core.DbAdapter.verify_isolation_sentinel(bad_sent_ho, f4)?
+            assert !chk_ho.verified && !chk_ho.source_untouched
+
+            // Fork v1 is 100% unchanged: same OID, intact row, clean `sent_v1` still verifies!
+            let chk_v1_after = btm.core.DbAdapter.verify_isolation_sentinel(sent_v1, f4)?
+            assert chk_v1_after.verified && chk_v1_after.source_untouched
+            let v1_chk_pid: u64 = 0u64
+            {
+                let app_fk1 = connect_app_db(cfg, fk1_db)?
+                defer app_fk1.close()
+                v1_chk_pid = query_self_backend_pid(mut app_fk1)?
+                let row = app_fk1.query("SELECT customer FROM public.orders WHERE order_id = 'ord_presn_keep'", [], 0u64, .None)?
+                assert cell_req_str(row.rows[0].view_of(), 0u64, "customer")? == "keep_v1"
+            }
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                wait_for_own_backends_exit(mut admin, [v1_chk_pid])
+                let .Some(fi1_after) = query_database_info(mut admin, fk1_db)? else {
+                    std.test.fail_msg("expected fk1_db intact after refused handoff")
+                    return
+                }
+                assert fi1_after.oid == fk1_orig_oid
+                assert scan_cluster_recovery_reservations(mut admin, ReservationScanScope {
+                    cluster_identity: live_cluster
+                    source_database: cfg.source_database.clone()
+                    source_identity: cfg.source_identity.clone()
+                })?.is_empty()
+            }
+
+            // Clean up Fork v1 and Template cleanly.
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fk1_dest.ownership
+                fencing: f4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f4
+            })? is .Cleaned { .. }
+        }
+    }
+}
+
+test "pg16: verify_isolation_sentinel fails closed on foreign same-name replacement DB even with forged marker and sentinel row" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("acfrgnf", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_frgnf", "run_frgnf_01", .Some("fk_frgnf_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_acfrgnf_001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_frgnf_4")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:frgnf_01", cfg.source_identity, owner, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured template")
+                return
+            }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_frgnf_01", 4)
+
+            let fk_dest = mk_dest(.PostgresClone, "pg:fork:frgnf_01", cfg.source_identity, owner, 4)
+            let fk_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_dest.destination_identity)
+            let sent = btm.core.IsolationSentinel {
+                sentinel_key: "frgnf_sentinel_key"
+                expected_value: "frgnf_sentinel_val"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk_dest.destination_identity.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat
+                destination: fk_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                sentinel: .Some(sent.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            let sv_ok = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert sv_ok.verified && sv_ok.source_untouched
+
+            // Drop real fork and create a FOREIGN database at the exact same name `fk_db` containing
+            // the exact same sentinel row and app_role privileges!
+            let orig_oid: u64 = 0u64
+            let orig_comment = ""
+            let foreign_oid: u64 = 0u64
+            let live_cluster = ""
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                live_cluster = query_cluster_identity(mut admin)?
+                let .Some(fi) = query_database_info(mut admin, fk_db)? else {
+                    std.test.fail_msg("expected restored fork DB")
+                    return
+                }
+                orig_oid = fi.oid
+                orig_comment = fi.comment ?? ""
+                let q_fk = sql_quote_ident(fk_db)?
+                let q_app = sql_quote_ident(cfg.app_role.user)?
+                let _ = admin.simple_query("DROP DATABASE ${q_fk}")?
+                let _ = admin.simple_query("CREATE DATABASE ${q_fk}")?
+                let _ = admin.simple_query("GRANT CONNECT ON DATABASE ${q_fk} TO ${q_app}")?
+                env.track_live_db(mut admin, fk_db)?
+                let .Some(fnew) = query_database_info(mut admin, fk_db)? else {
+                    std.test.fail_msg("expected foreign replacement DB")
+                    return
+                }
+                foreign_oid = fnew.oid
+                assert foreign_oid != orig_oid
+                let (wrote_ok, sent_pids) = write_and_verify_fork_sentinel_with_pids(cfg, fk_db, sent)?
+                wait_for_own_backends_exit(mut admin, sent_pids.view_of())
+                assert wrote_ok
+            }
+
+            // Attack 1: Foreign replacement DB with same name + valid sentinel row + NO comment -> verified == false!
+            let sv_unmarked = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_unmarked.verified && sv_unmarked.source_untouched
+
+            // Attack 2: Foreign replacement DB stamped with copied original comment (carrying old OID) -> verified == false!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, fk_db, orig_comment)?
+            }
+            let sv_old_oid = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_old_oid.verified && sv_old_oid.source_untouched
+
+            // Attack 3: Foreign replacement DB stamped with FORGED valid BTM marker recomputed for foreign_oid ->
+            //           MUST STILL return verified == false because durable OwnedDatabaseCatalog binds orig_oid!
+            {
+                let orig_marker = DatabaseOwnershipMarker.decode_json(orig_comment)?
+                let forged_digest = compute_clone_verification_digest(CloneDigestInput {
+                    cluster_identity: live_cluster.clone()
+                    database_name: fk_db.clone()
+                    database_oid: foreign_oid
+                    owner_role: orig_marker.owner_role.clone()
+                    owner_id: orig_marker.owner_id.clone()
+                    run_id: orig_marker.run_id.clone()
+                    fork_id: orig_marker.fork_id.clone()
+                    resource_identity: orig_marker.resource_identity.clone()
+                    source_identity: orig_marker.source_identity.clone()
+                    ownership_generation: orig_marker.generation
+                    checkpoint_id: orig_marker.checkpoint_id.clone()
+                    schema_fingerprint: orig_marker.schema_fingerprint.clone()
+                    content_digest: orig_marker.content_digest.clone()
+                })
+                let forged_marker = DatabaseOwnershipMarker {
+                    database_oid: foreign_oid
+                    verification_digest: forged_digest
+                    ..orig_marker
+                }
+                forged_marker.validate()?
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, fk_db, forged_marker.encode_json())?
+            }
+            let sv_forged = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_forged.verified && sv_forged.source_untouched
+
+            // Attack 4: Never-owned foreign DB created directly at another derived fork name with sentinel row -> verified == false!
+            let never_id = "pg:fork:frgnf_never"
+            let never_db = derive_managed_db_name(.PostgresClone, cfg.source_database, never_id)
+            let never_sent = btm.core.IsolationSentinel {
+                sentinel_key: "frgnf_never_key"
+                expected_value: "frgnf_never_val"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: never_id.clone()
+            }
+            let never_oid: u64 = 0u64
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let q_n = sql_quote_ident(never_db)?
+                let q_app = sql_quote_ident(cfg.app_role.user)?
+                let _ = admin.simple_query("CREATE DATABASE ${q_n}")?
+                let _ = admin.simple_query("GRANT CONNECT ON DATABASE ${q_n} TO ${q_app}")?
+                env.track_live_db(mut admin, never_db)?
+                let .Some(ni) = query_database_info(mut admin, never_db)? else {
+                    std.test.fail_msg("expected never_db")
+                    return
+                }
+                never_oid = ni.oid
+                let (wrote_ok, pids) = write_and_verify_fork_sentinel_with_pids(cfg, never_db, never_sent)?
+                wait_for_own_backends_exit(mut admin, pids.view_of())
+                assert wrote_ok
+            }
+            let sv_never = btm.core.DbAdapter.verify_isolation_sentinel(never_sent, f4)?
+            assert !sv_never.verified && sv_never.source_untouched
+
+            // Clean up foreign test DBs and owned template cleanly (zero leftover DBs/roles).
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                drop_tracked_db_exact(mut admin, TrackedTestDb { database_name: fk_db, expected_oid: foreign_oid })
+                drop_tracked_db_exact(mut admin, TrackedTestDb { database_name: never_db, expected_oid: never_oid })
+            }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f4
+            })? is .Cleaned { .. }
+        }
+    }
+}
+
+test "pg16: verify_isolation_sentinel fails closed on stripped, corrupted, reserved, or revoked fork ownership" {
+    provide { std.sys.Host } {
+        let env = start_test_pg16_env("acsentm", false, 4)?
+        defer env.close()
+
+        let cfg = env.config.clone()
+        let owner = mk_owner("owner_sentm", "run_sentm_01", .Some("fk_sentm_0001"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_acsentm_001")?
+        let f4 = mk_fence(cfg.source_identity, 4, "holder_sentm_4")
+
+        let state_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move state_h)
+        let db_l = std.sync.Shared.share(state_h)
+        provide { DbAdapter.Postgres(move db_l) } {
+            let tpl_dest = mk_dest(.PostgresTemplate, "pg:tpl:sentm_01", cfg.source_identity, owner, 4)
+            let .Captured { artifact: tpl_art, schema_fingerprint: tpl_schema } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: cfg.source_identity.clone()
+                staging_destination: tpl_dest.clone()
+                fencing: f4.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured template")
+                return
+            }
+            let mat = materialize_pg_template(cp_id, tpl_art, "lease_sentm_01", 4)
+
+            let fk_dest = mk_dest(.PostgresClone, "pg:fork:sentm_01", cfg.source_identity, owner, 4)
+            let fk_db = derive_managed_db_name(.PostgresClone, cfg.source_database, fk_dest.destination_identity)
+            let sent = btm.core.IsolationSentinel {
+                sentinel_key: "sentm_sentinel_key"
+                expected_value: "sentm_sentinel_val"
+                source_identity: cfg.source_identity.clone()
+                fork_identity: fk_dest.destination_identity.clone()
+            }
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: fk_dest.clone()
+                fencing: f4.clone()
+                expected_source_identity: cfg.source_identity.clone()
+                expected_schema_fingerprint: .Some(tpl_schema)
+                sentinel: .Some(sent.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            assert btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?.verified
+
+            let orig_comment = ""
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let .Some(fi) = query_database_info(mut admin, fk_db)? else {
+                    std.test.fail_msg("expected restored fork DB")
+                    return
+                }
+                orig_comment = fi.comment ?? ""
+            }
+            let orig_marker = DatabaseOwnershipMarker.decode_json(orig_comment)?
+
+            // 1. Stripped comment (`COMMENT ON DATABASE ... IS NULL`) -> verified == false!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                let q_fk = sql_quote_ident(fk_db)?
+                let _ = admin.simple_query("COMMENT ON DATABASE ${q_fk} IS NULL")?
+            }
+            let sv_stripped = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_stripped.verified && sv_stripped.source_untouched
+
+            // 2. Corrupted comment (malformed JSON and unrelated non-BTM JSON) -> verified == false!
+            for bad_comment in ["{\"owner_tool\":\"blood-time-machine\",", "{\"unrelated\":123}"] {
+                {
+                    let admin = connect_admin_maintenance(cfg)?
+                    defer admin.close()
+                    exec_comment_on_database(mut admin, fk_db, bad_comment)?
+                }
+                let sv_bad = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+                assert !sv_bad.verified && sv_bad.source_untouched
+            }
+
+            // 3. Tampered marker metadata (wrong cluster_identity, active recovery reservation) -> verified == false!
+            {
+                let bad_cluster = DatabaseOwnershipMarker {
+                    cluster_identity: "pg:cluster:9999999999999999999"
+                    ..orig_marker.clone()
+                }
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, fk_db, bad_cluster.encode_json())?
+            }
+            let sv_cluster = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_cluster.verified && sv_cluster.source_untouched
+
+            {
+                let reserved = DatabaseOwnershipMarker {
+                    recovery_reservation: .Some(ClusterRecoveryReservation {
+                        kind: .StandaloneCleanupRetirement
+                        operation_id: "pg_cln_sentm_active"
+                        canonical_db: fk_db.clone()
+                        retire_db: derive_handoff_temp_db_name("btm_drp", cfg.source_database, orig_marker.database_oid, "abcd")
+                        work_db: .None
+                        resource_identity: fk_dest.destination_identity.clone()
+                        source_identity: cfg.source_identity.clone()
+                        source_database: cfg.source_database.clone()
+                    })
+                    ..orig_marker.clone()
+                }
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, fk_db, reserved.encode_json())?
+            }
+            let sv_res = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_res.verified && sv_res.source_untouched
+
+            // 4. Restore valid comment -> verified == true again, then check revoked ownership (in-memory & on disk)!
+            {
+                let admin = connect_admin_maintenance(cfg)?
+                defer admin.close()
+                exec_comment_on_database(mut admin, fk_db, orig_comment)?
+            }
+            assert btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?.verified
+
+            std.sync.Shared.with_mutex(state_h) { mut st => st.ownership_lost = true }
+            let sv_mem_lost = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_mem_lost.verified && sv_mem_lost.source_untouched
+            std.sync.Shared.with_mutex(state_h) { mut st => st.ownership_lost = false }
+
+            save_persisted_quiescence_bundle(cfg.state_dir, PersistedQuiescenceBundle {
+                bundle_version: 1
+                participant: btm.core.PersistedParticipantRecoveryState {
+                    participant_id: cfg.participant_id.clone()
+                    participant_kind: .Database
+                    target_identity: cfg.source_identity.clone()
+                    persisted_generation: 4
+                    next_token_seq: 1
+                    frozen: false
+                    active_token: .None
+                    last_resumed_token: .None
+                    ownership_lost: true
+                }
+                freeze_baseline: .None
+            })?
+            let sv_disk_lost = btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?
+            assert !sv_disk_lost.verified && sv_disk_lost.source_untouched
+
+            // Restore clean quiescence bundle and clean up fork + template cleanly.
+            restore_persisted_quiescence_bundle(cfg.state_dir, .None)?
+            assert btm.core.DbAdapter.verify_isolation_sentinel(sent, f4)?.verified
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fk_dest.ownership
+                fencing: f4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: tpl_dest.ownership
+                fencing: f4
+            })? is .Cleaned { .. }
+        }
+    }
+}

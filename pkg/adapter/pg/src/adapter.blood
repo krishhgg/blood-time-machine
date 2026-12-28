@@ -1727,8 +1727,14 @@ priv fn verify_active_freeze_baseline(
     config: AdapterConfig,
     req: btm.core.CaptureRequest,
     mem_frozen: bool,
+    mem_ownership_lost: bool,
     mem_active_token: Option<btm.core.QuiescenceRecoveryToken>,
 ) -> FreezeSourceBaseline needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if mem_ownership_lost {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "capture with require_quiesced=true refused because PostgreSQL QuiescenceParticipant ownership is lost"
+        }
+    }
     if !mem_frozen {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "capture with require_quiesced=true requires an active frozen PostgreSQL QuiescenceParticipant"
@@ -1771,6 +1777,11 @@ priv fn verify_active_freeze_baseline(
     let .Some(bundle) = load_persisted_quiescence_bundle(config.state_dir)? else {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "durable quiescence bundle is missing; refusing quiesced capture"
+        }
+    }
+    if bundle.participant.ownership_lost {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "durable quiescence state reports ownership_lost=true; refusing quiesced capture"
         }
     }
     if !bundle.participant.frozen {
@@ -4487,12 +4498,12 @@ priv fn finalize_restored_fork(
 
             // Re-verify IsolationSentinel on the canonical promoted fork name if present.
             if req.sentinel is .Some(s) {
-                let (fk_ok, src_ok, reason, sent_pid) = query_sentinel_isolation_with_pid(
+                let (fk_ok, src_ok, reason, sent_pids) = query_sentinel_isolation_with_pids(
                     config,
                     spec.final_fork_db_name,
                     s,
                 )?
-                wait_for_own_backends_exit(mut admin, [sent_pid])
+                wait_for_own_backends_exit(mut admin, sent_pids.view_of())
                 if !fk_ok || !src_ok {
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "verify_promoted_fork_sentinel"
@@ -4904,6 +4915,27 @@ priv fn restore_with_admin(
             live_cluster_id,
             "start ownership handoff",
         )?
+    }
+
+    // Verify optional IsolationSentinel identity and source absence BEFORE cloning any database,
+    // writing intents, or touching existing forks/generation so preexisting source sentinels
+    // fail closed immediately with SentinelMismatch and zero side effects.
+    if req.sentinel is .Some(s) {
+        s.validate()?
+        if s.source_identity != config.source_identity || s.fork_identity != dest_id {
+            return btm.core.RestoreOutcome.SentinelMismatch {
+                sentinel_key: s.sentinel_key.clone()
+                reason: "sentinel source_identity or fork_identity does not match restore target"
+            }
+        }
+        let (src_untouched, src_pid) = check_source_sentinel_untouched_with_pid(config, s.sentinel_key)?
+        wait_for_own_backends_exit(mut admin, [src_pid])
+        if !src_untouched {
+            return btm.core.RestoreOutcome.SentinelMismatch {
+                sentinel_key: s.sentinel_key.clone()
+                reason: "preexisting isolation sentinel key '${s.sentinel_key}' already exists in source database '${config.source_database}'; refusing restore without exposing fork"
+            }
+        }
     }
 
     // Choose target DB name to clone into: fresh staged temp DB during OwnershipHandoff,
@@ -6182,10 +6214,10 @@ pub layer DbAdapter.Postgres(
 
         let freeze_baseline: Option<FreezeSourceBaseline> = if req.require_quiesced {
             sync_quiescence_from_disk_locked(state, config.state_dir)?
-            let (mem_frozen, mem_active_tok) = std.sync.Shared.with_mutex(state) { st =>
-                (st.frozen, st.active_token.clone())
+            let (mem_frozen, mem_ownership_lost, mem_active_tok) = std.sync.Shared.with_mutex(state) { st =>
+                (st.frozen, st.ownership_lost, st.active_token.clone())
             }
-            .Some(verify_active_freeze_baseline(config, req, mem_frozen, mem_active_tok)?)
+            .Some(verify_active_freeze_baseline(config, req, mem_frozen, mem_ownership_lost, mem_active_tok)?)
         } else {
             .None
         }
@@ -6438,57 +6470,35 @@ pub layer DbAdapter.Postgres(
         fencing: btm.core.FencingToken,
     ) -> btm.core.SentinelVerification fails { btm.core.AdapterError } {
         sentinel.validate()?
-        let (config, cur_gen) = std.sync.Shared.with_mutex(state) { st =>
-            (st.config.clone(), st.current_generation)
-        }
-        fencing.verify_against(config.source_identity, cur_gen)?
-        if sentinel.source_identity != config.source_identity {
-            return btm.core.SentinelVerification {
-                sentinel_key: sentinel.sentinel_key.clone()
-                verified: false
-                observed_fork_identity: sentinel.fork_identity.clone()
-                source_untouched: true
-                reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source '${config.source_identity}'"
+        let config = std.sync.Shared.with_mutex(state) { st => st.config.clone() }
+        let maybe_qbundle = load_persisted_quiescence_bundle(config.state_dir)?
+        let (effective_gen, participant_ownership_lost) = std.sync.Shared.with_mutex(state) { mut st =>
+            let lost = st.ownership_lost
+            if maybe_qbundle is .Some(bundle) {
+                if bundle.participant.participant_id == st.config.participant_id
+                    && bundle.participant.target_identity == st.config.source_identity
+                {
+                    if bundle.participant.persisted_generation > st.current_generation {
+                        st.current_generation = bundle.participant.persisted_generation
+                    }
+                    if bundle.participant.ownership_lost {
+                        lost = true
+                    }
+                }
             }
+            (st.current_generation, lost)
         }
+        fencing.verify_against(config.source_identity, effective_gen)?
+
         let admin = checkout_admin_conn(admin_slot, config)?
-        let lookup_res: Result<Option<CatalogDbInfo>, btm.core.AdapterError> = try {
-            let cluster_id = query_cluster_identity(mut admin)?
-            .Ok(resolve_live_db_info(config, mut admin, cluster_id, sentinel.fork_identity)?)
-        } catch {
-            err => .Err(err)
-        }
+        let verify_res = try verify_isolation_sentinel_with_admin(
+            config,
+            mut admin,
+            sentinel,
+            participant_ownership_lost,
+        )
         checkin_admin_conn(admin_slot, move admin)
-        let info_opt = match lookup_res {
-            .Ok(v) => v
-            .Err(err) => fail err
-        }
-        let .Some(fork_info) = info_opt else {
-            return btm.core.SentinelVerification {
-                sentinel_key: sentinel.sentinel_key.clone()
-                verified: false
-                observed_fork_identity: sentinel.fork_identity.clone()
-                source_untouched: true
-                reason: "fork database not found for '${sentinel.fork_identity}'"
-            }
-        }
-        if fork_info.database_name == config.source_database {
-            return btm.core.SentinelVerification {
-                sentinel_key: sentinel.sentinel_key.clone()
-                verified: false
-                observed_fork_identity: sentinel.fork_identity.clone()
-                source_untouched: false
-                reason: "fork database resolves to source database"
-            }
-        }
-        let (fork_ok, source_untouched, reason) = query_sentinel_isolation(config, fork_info.database_name, sentinel)?
-        btm.core.SentinelVerification {
-            sentinel_key: sentinel.sentinel_key.clone()
-            verified: fork_ok && source_untouched
-            observed_fork_identity: sentinel.fork_identity.clone()
-            source_untouched
-            reason
-        }
+        verify_res?
     }
 
     fn diff_state(
@@ -6597,6 +6607,240 @@ pub layer DbAdapter.Postgres(
             }
             .Err(err) => fail err
         }
+    }
+}
+
+/// Verifies isolation sentinel presence in a live disposable PostgreSQL fork ONLY AFTER
+/// proving live source isolation (`source_untouched`), non-revoked participant ownership,
+/// live cluster-scoped BTM `COMMENT ON DATABASE` ownership + recomputed clone digest,
+/// durable `OwnedDatabaseCatalog` OID binding, and absence of active recovery state on the fork.
+priv fn verify_isolation_sentinel_with_admin(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    sentinel: btm.core.IsolationSentinel,
+    participant_ownership_lost: bool,
+) -> btm.core.SentinelVerification needs {
+    std.sys.Net,
+    std.sys.Dns,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let (source_untouched, src_pid) = check_source_sentinel_untouched_with_pid(config, sentinel.sentinel_key)?
+    wait_for_own_backends_exit(mut admin, [src_pid])
+
+    if sentinel.source_identity != config.source_identity {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source '${config.source_identity}'"
+        }
+    }
+    if participant_ownership_lost {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "PostgreSQL participant ownership is lost; refusing to certify isolation sentinel for '${sentinel.fork_identity}'"
+        }
+    }
+
+    let live_cluster_id = query_cluster_identity(mut admin)?
+    let expected_fork_db = derive_managed_db_name(.PostgresClone, config.source_database, sentinel.fork_identity)
+    if expected_fork_db == config.source_database || is_reserved_database(expected_fork_db, config) {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched: false
+            reason: "fork database resolves to source or reserved database"
+        }
+    }
+
+    let .Some(fork_info) = query_database_info(mut admin, expected_fork_db)? else {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: if !source_untouched {
+                "fork database '$expected_fork_db' not found for '${sentinel.fork_identity}' and sentinel key '${sentinel.sentinel_key}' is present in source database '${config.source_database}'"
+            } else {
+                "fork database '$expected_fork_db' not found for '${sentinel.fork_identity}'"
+            }
+        }
+    }
+
+    if !fork_info.allow_connections || fork_info.is_template {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) has invalid connection or template flags"
+        }
+    }
+
+    let .Some(raw_comment) = fork_info.comment else {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) lacks canonical BTM ownership COMMENT ON DATABASE"
+        }
+    }
+    let .Ok(marker) = (try DatabaseOwnershipMarker.decode_json(raw_comment)) else {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) carries malformed or foreign ownership COMMENT ON DATABASE"
+        }
+    }
+    if marker.provisional || !marker.disposable || !(marker.resource_kind is .PostgresClone) {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) is provisional, non-disposable, or not a PostgresClone"
+        }
+    }
+    if marker.recovery_reservation is .Some(res) {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) carries active recovery reservation '${res.operation_id}'"
+        }
+    }
+    if marker.cluster_identity != live_cluster_id
+        || marker.source_identity != config.source_identity
+        || marker.resource_identity != sentinel.fork_identity
+        || marker.database_name != expected_fork_db
+        || marker.database_oid != fork_info.oid
+        || marker.owner_role != fork_info.owner_role
+        || !verify_marker_digest_for_db(config, live_cluster_id, fork_info, marker, expected_fork_db, false)
+    {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) live ownership marker, cluster, OID, or verification_digest mismatch"
+        }
+    }
+
+    // Verify durable OwnedDatabaseCatalog OID and metadata match (catches same-name replacement even with forged comment).
+    let cat_res = try lookup_owned_catalog_record(
+        config.state_dir,
+        OwnedCatalogKey {
+            cluster_identity: live_cluster_id.clone()
+            database_name: expected_fork_db.clone()
+        },
+    )
+    let .Ok(.Some(cat)) = cat_res else {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "durable OwnedDatabaseCatalog record missing or unreadable for fork '${fork_info.database_name}' (oid=${fork_info.oid})"
+        }
+    }
+    if !catalog_record_matches_marker(cat, expected_fork_db, marker) {
+        return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "fork database '${fork_info.database_name}' (oid=${fork_info.oid}) diverged from durable OwnedDatabaseCatalog record (expected oid=${cat.database_oid})"
+        }
+    }
+
+    // Fail closed if an uncommitted handoff journal or pending standalone cleanup retirement binds this fork.
+    match (try load_handoff_journal(config.state_dir)) {
+        .Err(_) => return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "handoff journal unreadable while verifying fork '${fork_info.database_name}'"
+        }
+        .Ok(.Some(j)) => {
+            let binds_fork = j.cluster_identity == live_cluster_id
+                && (j.final_fork_db_name == expected_fork_db
+                    || j.new_ownership.resource_identity == sentinel.fork_identity
+                    || j.old_ownership.resource_identity == sentinel.fork_identity)
+            if binds_fork && !(j.phase is .CommittedReadyToDisposeOld) {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched
+                    reason: "fork database '${fork_info.database_name}' is bound by uncommitted handoff journal '${j.handoff_id}' (phase ${j.phase})"
+                }
+            }
+        }
+        .Ok(.None) => ()
+    }
+    match (try load_cleanup_retirement_ledger(config.state_dir)) {
+        .Err(_) => return btm.core.SentinelVerification {
+            sentinel_key: sentinel.sentinel_key.clone()
+            verified: false
+            observed_fork_identity: sentinel.fork_identity.clone()
+            source_untouched
+            reason: "cleanup retirement ledger unreadable while verifying fork '${fork_info.database_name}'"
+        }
+        .Ok(ledger) => {
+            for entry in ledger.retirements {
+                if entry.cluster_identity == live_cluster_id
+                    && (entry.original_database_name == expected_fork_db
+                        || entry.private_drop_db_name == expected_fork_db
+                        || entry.expected_ownership.resource_identity == sentinel.fork_identity)
+                {
+                    return btm.core.SentinelVerification {
+                        sentinel_key: sentinel.sentinel_key.clone()
+                        verified: false
+                        observed_fork_identity: sentinel.fork_identity.clone()
+                        source_untouched
+                        reason: "fork database '${fork_info.database_name}' is bound by pending cleanup retirement '${entry.retirement_id}'"
+                    }
+                }
+            }
+        }
+    }
+
+    let (fork_ok, fork_reason, fork_pid) = query_fork_sentinel_via_app_with_pid(
+        config,
+        fork_info.database_name,
+        sentinel,
+    )?
+    if fork_pid > 0u64 {
+        wait_for_own_backends_exit(mut admin, [fork_pid])
+    }
+    let verified = fork_ok && source_untouched
+    let reason = if verified {
+        "isolation sentinel verified via app role on ownership- and OID-verified fork and absent from source"
+    } else if !source_untouched {
+        "isolation violation: sentinel row unexpectedly appeared in source database"
+    } else {
+        fork_reason
+    }
+    btm.core.SentinelVerification {
+        sentinel_key: sentinel.sentinel_key.clone()
+        verified
+        observed_fork_identity: sentinel.fork_identity.clone()
+        source_untouched
+        reason
     }
 }
 
@@ -6753,12 +6997,94 @@ priv fn sync_quiescence_from_disk_locked(
         if p.persisted_generation > st.current_generation {
             st.current_generation = p.persisted_generation
         }
+        if p.ownership_lost {
+            st.ownership_lost = true
+        }
         if p.persisted_generation >= st.disk_synced_generation {
             st.disk_synced_generation = p.persisted_generation
             st.frozen = p.frozen
             st.active_token = p.active_token.clone()
             st.last_resumed_token = p.last_resumed_token.clone()
-            st.ownership_lost = p.ownership_lost
+        } else if p.frozen {
+            st.frozen = true
+            st.active_token = p.active_token.clone()
+        }
+    }
+}
+
+priv enum FreezePrecheck {
+    Proceed { config: AdapterConfig, cur_gen: u64 }
+    AlreadyFrozen { config: AdapterConfig, active_token_id: str }
+}
+
+/// Validates fencing, participant identity, and non-revoked ownership against BOTH in-memory
+/// `AdapterState` and durable `pg_quiescence_state.json` under `pg_quiescence.lock` BEFORE
+/// mutating in-memory freeze fields or writing to disk.
+priv fn prepare_freeze_under_quiescence_lock(
+    state: view std.sync.Shared<std.sync.Mutex<AdapterState>>,
+    state_dir: str,
+    req: btm.core.QuiescenceRequest,
+) -> FreezePrecheck needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let maybe_bundle = load_persisted_quiescence_bundle(state_dir)?
+    std.sync.Shared.with_mutex(state) { mut st =>
+        let eff_gen = st.current_generation
+        let disk_ownership_lost = false
+        if maybe_bundle is .Some(bundle) {
+            let p = bundle.participant
+            if p.participant_id != st.config.participant_id
+                || p.target_identity != st.config.source_identity
+            {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "persisted quiescence bundle in '$state_dir' belongs to foreign participant '${p.participant_id}' (target '${p.target_identity}'); refusing quiescence operation from '${st.config.participant_id}' ('${st.config.source_identity}')"
+                }
+            }
+            if p.persisted_generation > eff_gen {
+                eff_gen = p.persisted_generation
+            }
+            disk_ownership_lost = p.ownership_lost
+        }
+        req.fencing.verify_against(st.config.source_identity, eff_gen)?
+        if req.participant_id != st.config.participant_id
+            || !(req.persisted_intent.participant_kind is .Database)
+        {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "quiescence request participant mismatch for '${st.config.participant_id}'"
+            }
+        }
+        if st.ownership_lost || disk_ownership_lost {
+            fail btm.core.AdapterError.OwnershipMismatch {
+                resource_identity: st.config.source_identity.clone()
+                reason: "PostgreSQL participant '${st.config.participant_id}' ownership lost; refusing freeze without mutating freeze state"
+            }
+        }
+        if maybe_bundle is .Some(bundle) {
+            let p = bundle.participant
+            if p.next_token_seq > st.next_token_seq {
+                st.next_token_seq = p.next_token_seq
+            }
+            if p.persisted_generation > st.current_generation {
+                st.current_generation = p.persisted_generation
+            }
+            if p.persisted_generation >= st.disk_synced_generation {
+                st.disk_synced_generation = p.persisted_generation
+                st.frozen = p.frozen
+                st.active_token = p.active_token.clone()
+                st.last_resumed_token = p.last_resumed_token.clone()
+            } else if p.frozen {
+                st.frozen = true
+                st.active_token = p.active_token.clone()
+            }
+        }
+        if st.frozen {
+            let act = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
+            return FreezePrecheck.AlreadyFrozen {
+                config: st.config.clone()
+                active_token_id: act
+            }
+        }
+        FreezePrecheck.Proceed {
+            config: st.config.clone()
+            cur_gen: st.current_generation
         }
     }
 }
@@ -6810,6 +7136,12 @@ priv fn freeze_on_state_with_admin(
                 }
 
                 let (tok, persisted_snapshot) = std.sync.Shared.with_mutex(state) { st =>
+                    if st.ownership_lost {
+                        fail btm.core.AdapterError.OwnershipMismatch {
+                            resource_identity: st.config.source_identity.clone()
+                            reason: "PostgreSQL participant '${st.config.participant_id}' ownership lost concurrently; refusing freeze without mutating freeze state"
+                        }
+                    }
                     if st.frozen {
                         fail btm.core.AdapterError.PreconditionFailed {
                             reason: "participant '${st.config.participant_id}' became frozen concurrently"
@@ -6840,7 +7172,7 @@ priv fn freeze_on_state_with_admin(
                         frozen: true
                         active_token: .Some(token.clone())
                         last_resumed_token: st.last_resumed_token.clone()
-                        ownership_lost: st.ownership_lost
+                        ownership_lost: false
                     }
                     next_persisted.validate()?
                     (token, next_persisted)
@@ -6927,23 +7259,10 @@ pub fn execute_freeze_with_hook_on_state(
     let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
     defer StateLock.release(move q_lock)
 
-    sync_quiescence_from_disk_locked(state, config_init.state_dir)?
-
-    let (config, cur_gen, already_frozen, active_id) = std.sync.Shared.with_mutex(state) { st =>
-        req.fencing.verify_against(st.config.source_identity, st.current_generation)?
-        if req.participant_id != st.config.participant_id
-            || !(req.persisted_intent.participant_kind is .Database)
-        {
-            fail btm.core.AdapterError.PreconditionFailed {
-                reason: "quiescence request participant mismatch for '${st.config.participant_id}'"
-            }
-        }
-        let act = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
-        (st.config.clone(), st.current_generation, st.frozen, act)
-    }
-    if already_frozen {
-        return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
-            active_token_id: active_id
+    let (config, cur_gen) = match prepare_freeze_under_quiescence_lock(state, config_init.state_dir, req)? {
+        .Proceed { config, cur_gen } => (config, cur_gen)
+        .AlreadyFrozen { config, active_token_id } => return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+            active_token_id
             reason: "PostgreSQL participant '${config.participant_id}' is already frozen; refusing to overwrite active token"
         }
     }
@@ -6995,23 +7314,10 @@ pub layer QuiescenceParticipant.Postgres(
         let q_lock = StateLock.acquire_quiescence(config_init.state_dir)?
         defer StateLock.release(move q_lock)
 
-        sync_quiescence_from_disk_locked(state, config_init.state_dir)?
-
-        let (config, cur_gen, already_frozen, active_id) = std.sync.Shared.with_mutex(state) { st =>
-            req.fencing.verify_against(st.config.source_identity, st.current_generation)?
-            if req.participant_id != st.config.participant_id
-                || !(req.persisted_intent.participant_kind is .Database)
-            {
-                fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "quiescence request participant mismatch for '${st.config.participant_id}'"
-                }
-            }
-            let act = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
-            (st.config.clone(), st.current_generation, st.frozen, act)
-        }
-        if already_frozen {
-            return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
-                active_token_id: active_id
+        let (config, cur_gen) = match prepare_freeze_under_quiescence_lock(state, config_init.state_dir, req)? {
+            .Proceed { config, cur_gen } => (config, cur_gen)
+            .AlreadyFrozen { config, active_token_id } => return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+                active_token_id
                 reason: "PostgreSQL participant '${config.participant_id}' is already frozen; refusing to overwrite active token"
             }
         }

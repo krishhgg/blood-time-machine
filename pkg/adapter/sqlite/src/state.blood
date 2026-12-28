@@ -36,6 +36,8 @@ pub struct OwnershipSidecar {
     pub cleanup_attempts: u32 = 0
     pub pending_commit: bool = false
     @std.Json(omit_empty) pub file_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub source_identity: Option<str> = .None
+    @std.Json(omit_empty) pub source_baseline_fingerprint: Option<str> = .None
     @std.Json(omit_empty) pub owned_staging_files: Vec<OwnedStagingFile> = []
 }
 
@@ -47,6 +49,18 @@ pub fn OwnershipSidecar.validate(s: OwnershipSidecar) fails { btm.core.AdapterEr
         }
     }
     s.ownership.validate()?
+    if s.source_identity is .Some(src_id) && !bdev.contract.is_valid_target_identity(src_id) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: s.ownership.resource_identity.clone()
+            reason: "ownership sidecar contains invalid source_identity '$src_id'"
+        }
+    }
+    if s.source_baseline_fingerprint is .Some(fp) && !bdev.contract.is_valid_digest(fp) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: s.ownership.resource_identity.clone()
+            reason: "ownership sidecar contains invalid source_baseline_fingerprint '$fp'"
+        }
+    }
     for f in s.owned_staging_files {
         if !btm.core.is_safe_relative_artifact_path(f.relative_path) {
             fail btm.core.AdapterError.CorruptArtifact {
@@ -255,6 +269,20 @@ pub fn default_freeze_watermark_path(staging_root_dir: str) -> str {
 /// Companion freeze watermark ledger path derived from a quiescence recovery JSON path.
 pub fn recovery_watermark_path(recovery_state_path: str) -> str {
     "${recovery_state_path}.watermarks.json"
+}
+
+/// Deterministic sibling advisory lock file path (`<parent>/.<leaf>.lock`) matching
+/// `std.sys.Fs.Lock`'s convention and handling relative paths without a parent cleanly.
+pub fn quiescence_lock_sentinel_path(target_path: str) -> str {
+    let norm = std.path.normalize(target_path)
+    let leaf = match std.path.file_name_view_in(std.path.host_flavor(), norm) {
+        .Some(seg) if !seg.is_empty() => seg.to_owned()
+        _ => norm.clone()
+    }
+    match try std.path.parent(norm) {
+        .Ok(parent) if !parent.is_empty() => std.path.normalize(std.path.join(parent, ".$leaf.lock"))
+        _ => std.path.normalize(".$leaf.lock")
+    }
 }
 
 priv fn is_safe_filename_byte(b: u8) -> bool {
@@ -1138,7 +1166,8 @@ pub fn validate_persistence_target(
 }
 
 /// Persists a `BoundFreezeWatermark` entry safely for `entry.token.token_id`, refusing
-/// symlinks, source-DB/companion aliases, peer recovery aliases, and pre-existing unrelated files.
+/// symlinks, source-DB/companion aliases, peer recovery aliases, and pre-existing unrelated files,
+/// and binding updates to the verified `(dev, ino)` and prior bytes of `store_path`.
 pub fn upsert_bound_freeze_watermark(
     store_path: str,
     entry: BoundFreezeWatermark,
@@ -1147,6 +1176,26 @@ pub fn upsert_bound_freeze_watermark(
     entry.token.validate()?
     validate_persistence_target(store_path, guard)?
     let existed_before = path_present_or_dangling(store_path)
+    let prior_bound: Option<(BoundFileId, Vec<u8>)> = if existed_before {
+        let fid = stat_bound_file_id(store_path)?
+        let raw_bytes = try {
+            std.sys.Fs.read(store_path)?
+        } catch {
+            err => fail btm.core.AdapterError.Unavailable {
+                provider: "sqlite"
+                reason: "failed reading freeze watermark store '$store_path': $err"
+            }
+        }
+        if !file_matches_bound(store_path, fid, raw_bytes) {
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "upsert_bound_freeze_watermark.bind"
+                reason: "freeze watermark store '$store_path' changed during read; refusing overwrite"
+            }
+        }
+        .Some((fid, raw_bytes))
+    } else {
+        .None
+    }
     // If store_path already exists, read_freeze_watermark_store validates it is a genuine
     // FreezeWatermarkStore (refusing any pre-existing unrelated foreign file without writing!).
     let store = read_freeze_watermark_store(store_path)?
@@ -1162,25 +1211,29 @@ pub fn upsert_bound_freeze_watermark(
     }
     store.entries.insert(entry.token.token_id.clone(), entry.clone())
     let bytes = std.bytes.of_str(std.json.encode(store))
-    if !existed_before {
-        match create_exclusive_file_bytes(store_path, bytes)? {
-            .Committed => return
-            .AlreadyExists => fail btm.core.AdapterError.PreconditionFailed {
-                reason: "watermark ledger path '$store_path' became occupied before initial creation; refusing to overwrite foreign file"
+    match prior_bound {
+        .None => {
+            match create_exclusive_file_bytes(store_path, bytes)? {
+                .Committed => return
+                .AlreadyExists => fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "watermark ledger path '$store_path' became occupied before initial creation; refusing to overwrite foreign file"
+                }
             }
         }
-    }
-    try {
-        std.sys.Fs.write_atomic(store_path, bytes)?
-    } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
-            operation: "upsert_bound_freeze_watermark.write"
-            reason: "failed persisting freeze watermark store '$store_path': $err"
+        .Some((prior_fid, prior_bytes)) => {
+            let _ = replace_bound_file_atomic(
+                store_path,
+                guard.source_db_path,
+                prior_fid,
+                prior_bytes,
+                bytes,
+            )?
         }
     }
 }
 
-/// Removes a `token_id` entry from the freeze watermark ledger upon resume/reconciliation.
+/// Removes a `token_id` entry from the freeze watermark ledger upon resume/reconciliation,
+/// binding replacement to the verified `(dev, ino)` and prior bytes of `store_path`.
 pub fn remove_bound_freeze_watermark(
     store_path: str,
     token_id: str,
@@ -1190,17 +1243,31 @@ pub fn remove_bound_freeze_watermark(
         return
     }
     validate_persistence_target(store_path, guard)?
+    let prior_fid = stat_bound_file_id(store_path)?
+    let prior_bytes = try {
+        std.sys.Fs.read(store_path)?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed reading freeze watermark store '$store_path': $err"
+        }
+    }
+    if !file_matches_bound(store_path, prior_fid, prior_bytes) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "remove_bound_freeze_watermark.bind"
+            reason: "freeze watermark store '$store_path' changed during read; refusing overwrite"
+        }
+    }
     let store = read_freeze_watermark_store(store_path)?
     if store.entries.remove(token_id) is .Some(_) {
         let bytes = std.bytes.of_str(std.json.encode(store))
-        try {
-            std.sys.Fs.write_atomic(store_path, bytes)?
-        } catch {
-            err => fail btm.core.AdapterError.TransientFailure {
-                operation: "remove_bound_freeze_watermark.write"
-                reason: "failed updating freeze watermark store '$store_path': $err"
-            }
-        }
+        let _ = replace_bound_file_atomic(
+            store_path,
+            guard.source_db_path,
+            prior_fid,
+            prior_bytes,
+            bytes,
+        )?
     }
 }
 
@@ -1257,6 +1324,61 @@ pub fn try_remove_if_file_id(
     expected_fid: BoundFileId,
 ) -> bool needs { std.sys.Fs } {
     remove_if_file_id_strict(path, expected_fid) is .Removed
+}
+
+/// Verifies that `path` is a non-symlink regular file matching exact `(dev, ino)` `fid` AND
+/// exact byte contents `bytes` before and after reading.
+pub fn file_matches_bound(
+    path: str,
+    fid: BoundFileId,
+    bytes: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    if has_untrusted_symlink_component(path) || (try stat_bound_file_id(path)) != .Ok(fid) {
+        return false
+    }
+    let .Ok(live) = try std.sys.Fs.read(path) else { return false }
+    live == bytes && (try stat_bound_file_id(path)) == .Ok(fid)
+}
+
+/// Atomically replaces `target_path` ONLY when its live `(dev, ino)` and exact bytes still match
+/// `(expected_fid, expected_bytes)`, writing `replacement` to an exclusively allocated sibling
+/// temp file first so a foreign or concurrently modified target is never overwritten.
+pub fn replace_bound_file_atomic(
+    target_path: str,
+    source_db_path: str,
+    expected_fid: BoundFileId,
+    expected_bytes: Vec<u8>,
+    replacement: Vec<u8>,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let parent_dir = match try std.path.parent(target_path) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+    let (temp, fid) = allocate_exclusive_temp_file_bound(
+        parent_dir,
+        "btm-state",
+        0,
+        source_db_path,
+        .Some(replacement.clone()),
+    )?
+    if !file_matches_bound(temp, fid, replacement)
+        || !file_matches_bound(target_path, expected_fid, expected_bytes)
+    {
+        let _ = try_remove_if_file_id(temp, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "replace_bound_file_atomic.verify"
+            reason: "target file '$target_path' drifted before atomic replacement; refusing overwrite"
+        }
+    }
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(target_path))) is .Err(err) {
+        let _ = try_remove_if_file_id(temp, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "replace_bound_file_atomic.rename"
+            reason: "failed committing replacement for '$target_path': $err"
+        }
+    }
+    let _ = sync_dir_best_effort(parent_dir)
+    fid
 }
 
 /// Remove an empty directory only. Never recurse into unrecorded entries.

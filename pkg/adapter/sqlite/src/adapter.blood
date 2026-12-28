@@ -416,11 +416,26 @@ priv fn marker_matches(
     fid: BoundFileId,
     bytes: Vec<u8>,
 ) -> bool needs { std.sys.Fs } {
-    if has_untrusted_symlink_component(path) || (try stat_bound_file_id(path)) != .Ok(fid) {
-        return false
+    file_matches_bound(path, fid, bytes)
+}
+
+/// Checks read-only whether the live source SQLite database already contains `sentinel_key`
+/// in `_btm_sentinels`. Fails closed (returns `true`) whenever the source cannot be read so
+/// `restore_to_disposable` and `verify_isolation_sentinel` always agree.
+priv fn source_db_contains_sentinel_or_unreadable(
+    source_db_path: str,
+    sentinel_key: str,
+) -> (bool, str) needs { btm.adapter.sqlite_ffi.SqliteEngine } {
+    let src_sent_res = try {
+        let sconn = btm.adapter.sqlite_ffi.SqliteEngine.open(source_db_path, .ReadOnlyWalSafe, 50i32)?
+        defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sconn)
+        btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(sconn, sentinel_key)?
     }
-    let .Ok(live) = try std.sys.Fs.read(path) else { return false }
-    live == bytes && (try stat_bound_file_id(path)) == .Ok(fid)
+    match src_sent_res {
+        .Ok(.Some(_)) => (true, "live source SQLite database already contains isolation sentinel key '$sentinel_key'")
+        .Ok(.None) => (false, "")
+        .Err(err) => (true, "unable to verify absence of isolation sentinel key '$sentinel_key' in live source SQLite database: $err")
+    }
 }
 
 /// Bind the replacement to its exclusive descriptor before rename. A post-rename
@@ -2062,6 +2077,16 @@ pub layer DbAdapter.Sqlite(
             }
             validate_live_source_family(st.source_db_path)?
             let src_baseline = compute_source_file_fingerprint(st.source_db_path)?
+            if req.sentinel is .Some(s) {
+                let (src_has_sent, src_sent_reason) =
+                    source_db_contains_sentinel_or_unreadable(st.source_db_path, s.sentinel_key)
+                if src_has_sent {
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: "$src_sent_reason; refusing restore to prevent false-positive isolation"
+                    }
+                }
+            }
 
             // Ensure parent directory exists (rejecting symlinks) and write verified bytes into an
             // EXCLUSIVE (O_CREAT | O_EXCL) unique temp file — never clobbering foreign files.
@@ -2160,6 +2185,23 @@ pub layer DbAdapter.Sqlite(
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "read-back isolation sentinel record did not match expected values"
+                    }
+                }
+                let (src_has_sent_after, src_sent_reason_after) =
+                    source_db_contains_sentinel_or_unreadable(st.source_db_path, s.sentinel_key)
+                let src_fp_matches = match try compute_source_file_fingerprint(st.source_db_path) {
+                    .Ok(fp) => fp == src_baseline
+                    .Err(_) => false
+                }
+                if src_has_sent_after || !src_fp_matches {
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    return btm.core.RestoreOutcome.SentinelMismatch {
+                        sentinel_key: s.sentinel_key.clone()
+                        reason: if src_has_sent_after {
+                            "$src_sent_reason_after after writing sentinel to disposable temp database"
+                        } else {
+                            "live source SQLite database changed while verifying isolation sentinel on disposable temp database"
+                        }
                     }
                 }
                 sentinel_ok = true
@@ -2404,6 +2446,8 @@ pub layer DbAdapter.Sqlite(
                 let new_marker = OwnershipSidecar {
                     ownership: req.destination.ownership.clone()
                     file_id: .Some(new_fid)
+                    source_identity: .Some(st.source_identity.clone())
+                    source_baseline_fingerprint: .Some(src_baseline.clone())
                 }
                 if (try new_marker.validate()) is .Err(err) {
                     fail fail_handoff_with_rollback(rbk_ctx, "restore.validate_marker", err.clone())
@@ -2484,8 +2528,20 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
+                let live_src_ok = if live_marker.source_identity is .Some(si) {
+                    si == st.source_identity
+                } else {
+                    false
+                }
+                let live_base_ok = if live_marker.source_baseline_fingerprint is .Some(fp) {
+                    fp == src_baseline
+                } else {
+                    false
+                }
                 if !live_marker.ownership.matches(req.destination.ownership)
                     || live_marker.file_id != .Some(new_fid)
+                    || !live_src_ok
+                    || !live_base_ok
                     || live_marker.pending_commit
                     || live_marker.ownership_lost
                 {
@@ -2732,6 +2788,8 @@ pub layer DbAdapter.Sqlite(
                 let final_marker = OwnershipSidecar {
                     ownership: req.destination.ownership.clone()
                     file_id: .Some(tmp_fid)
+                    source_identity: .Some(st.source_identity.clone())
+                    source_baseline_fingerprint: .Some(src_baseline.clone())
                 }
                 let final_bytes = std.bytes.of_str(std.json.encode(final_marker))
                 let final_fid = match try replace_owned_marker(
@@ -2800,32 +2858,12 @@ pub layer DbAdapter.Sqlite(
         sentinel.validate()?
         std.sync.Shared.with_mutex(state) { st =>
             fencing.verify_against(st.source_identity, st.current_generation)?
-            let src_now_res = try compute_source_file_fingerprint(st.source_db_path)
-            let baseline_match = match (src_now_res, st.fork_source_baselines.lookup(sentinel.fork_identity)) {
-                (.Ok(now_fp), .Some(base_fp)) => now_fp == base_fp
-                (.Ok(_), .None) => true
-                _ => false
-            }
-
-            // Verify source DB itself does NOT contain the sentinel row.
-            let src_sent_res = try {
-                let sconn = btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
-                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sconn)
-                btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(sconn, sentinel.sentinel_key)?
-            }
-            let source_has_sentinel = match src_sent_res {
-                .Ok(.Some(_)) => true
-                .Ok(.None) => false
-                .Err(_) => true
-            }
-            let source_untouched = baseline_match && !source_has_sentinel
-
             if sentinel.source_identity != st.source_identity {
                 return btm.core.SentinelVerification {
                     sentinel_key: sentinel.sentinel_key.clone()
                     verified: false
                     observed_fork_identity: sentinel.fork_identity.clone()
-                    source_untouched
+                    source_untouched: false
                     reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source '${st.source_identity}'"
                 }
             }
@@ -2834,24 +2872,132 @@ pub layer DbAdapter.Sqlite(
                     sentinel_key: sentinel.sentinel_key.clone()
                     verified: false
                     observed_fork_identity: sentinel.fork_identity.clone()
-                    source_untouched
+                    source_untouched: false
                     reason: "disposable SQLite fork '${sentinel.fork_identity}' not found"
                 }
             }
-            if path_family_aliases_source_family(fork_path, st.source_db_path) {
+            let marker_path = ownership_sidecar_path(fork_path)
+            if has_untrusted_symlink_component(fork_path)
+                || has_untrusted_symlink_component(marker_path)
+                || path_family_aliases_source_family(fork_path, st.source_db_path)
+            {
                 return btm.core.SentinelVerification {
                     sentinel_key: sentinel.sentinel_key.clone()
                     verified: false
                     observed_fork_identity: sentinel.fork_identity.clone()
                     source_untouched: false
-                    reason: "fork database path aliases live source SQLite database family"
+                    reason: "fork database or ownership marker traverses a symbolic link or aliases live source SQLite database family"
                 }
             }
+
+            // Re-verify live non-revoked ownership marker, bound (dev, ino), and persisted source
+            // baseline fingerprint from disk so reconstructed adapters validate live source against
+            // verified baseline evidence and NEVER fail open on missing baseline or swapped clones.
+            let .Some(snapshot) = read_active_marker(marker_path) else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable SQLite fork ownership marker is missing, unreadable, pending, or ownership_lost=true; failing closed"
+                }
+            }
+            let sidecar = snapshot.sidecar
+            let sidecar_src_ok = if sidecar.source_identity is .Some(si) {
+                si == st.source_identity
+            } else {
+                false
+            }
+            if !sidecar.ownership.disposable
+                || sidecar.ownership.resource_kind != .SqliteClone
+                || sidecar.ownership.resource_identity != sentinel.fork_identity
+                || sidecar.ownership.generation > fencing.generation
+                || !sidecar_src_ok
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable SQLite fork ownership marker does not match fork or source identity; failing closed"
+                }
+            }
+            let .Some(expected_fork_fid) = sidecar.file_id else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable SQLite fork ownership marker is missing bound (dev, ino) file_id; failing closed"
+                }
+            }
+            let .Some(persisted_base_fp) = sidecar.source_baseline_fingerprint else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "missing verified source baseline fingerprint evidence for disposable SQLite fork '${sentinel.fork_identity}'; failing closed"
+                }
+            }
+            if st.fork_source_baselines.lookup(sentinel.fork_identity) is .Some(mem_base_fp)
+                && mem_base_fp != persisted_base_fp
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "persisted source baseline fingerprint diverges from in-memory restore baseline; failing closed"
+                }
+            }
+            if (try validate_live_source_family(fork_path)).is_err()
+                || (try stat_bound_file_id(fork_path)) != .Ok(expected_fork_fid)
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable SQLite fork (dev, ino) does not match ownership sidecar; rejecting replacement clone"
+                }
+            }
+
+            // Validate live source DB against the verified persisted baseline AND verify the live
+            // source DB itself does NOT contain the sentinel key.
+            let src_family_ok = (try validate_live_source_family(st.source_db_path)).is_ok()
+            let baseline_match = if src_family_ok {
+                match try compute_source_file_fingerprint(st.source_db_path) {
+                    .Ok(now_fp) => now_fp == persisted_base_fp
+                    .Err(_) => false
+                }
+            } else {
+                false
+            }
+            let (source_has_sentinel, _) = if src_family_ok {
+                source_db_contains_sentinel_or_unreadable(st.source_db_path, sentinel.sentinel_key)
+            } else {
+                (true, "live source SQLite database failed file family preflight")
+            }
+            let source_untouched = baseline_match && !source_has_sentinel
 
             let fork_sent_res = try {
                 let fconn = btm.adapter.sqlite_ffi.SqliteEngine.open(fork_path, .ReadOnlyWalSafe, 50i32)?
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fconn)
                 btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(fconn, sentinel.sentinel_key)?
+            }
+            // Re-verify bound fork inode and active marker after reading SQLite so concurrent swap
+            // during sentinel read cannot slip past verification.
+            if (try stat_bound_file_id(fork_path)) != .Ok(expected_fork_fid)
+                || !marker_matches(marker_path, snapshot.fid, snapshot.bytes)
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable SQLite fork or ownership marker changed during sentinel verification; failing closed"
+                }
             }
             let .Ok(.Some(rec)) = fork_sent_res else {
                 return btm.core.SentinelVerification {
@@ -2872,7 +3018,7 @@ pub layer DbAdapter.Sqlite(
                 observed_fork_identity: rec.fork_identity
                 source_untouched
                 reason: if verified {
-                    "SQLite isolation sentinel verified in disposable fork and source DB stayed untouched"
+                    "SQLite isolation sentinel verified in owned disposable fork and source DB stayed untouched"
                 } else if !row_matches {
                     "SQLite isolation sentinel value or identity mismatch in disposable fork"
                 } else {

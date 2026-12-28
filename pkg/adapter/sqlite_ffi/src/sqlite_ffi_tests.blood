@@ -1,0 +1,940 @@
+namespace btm.adapter.sqlite_ffi
+
+priv fn close_temp_dir(move dir: std.r#test.TempDir) needs { std.sys.Fs } {
+    let _ = try dir.close()
+}
+
+test "sqlite_ffi: open modes, WAL online backup invariants, and strict read-only integrity_check" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-wal-")?
+        defer close_temp_dir(move tmp)
+
+        let missing_path = tmp.join("does_not_exist.sqlite")?
+        match try open(missing_path, .ReadOnly, 0i32) {
+            .Ok(c) => {
+                close_quiet(move c)
+                std.test.fail_msg("expected NotFound on ReadOnly missing path")
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => fail e
+        }
+        match try open(missing_path, .ReadWrite, 0i32) {
+            .Ok(c) => {
+                close_quiet(move c)
+                std.test.fail_msg("expected NotFound on ReadWrite missing path")
+            }
+            .Err(.NotFound { .. }) => ()
+            .Err(e) => fail e
+        }
+        assert probe_active_writer(missing_path, 0i32) is .NotFound { .. }
+
+        let src_path = tmp.join("source.sqlite")?
+        let dst_path = tmp.join("backup.sqlite")?
+
+        // Create WAL-mode DB with autocheckpoint disabled so committed rows sit in -wal.
+        let writer = open(src_path, .ReadWriteCreate, 100i32)?
+        defer close_quiet(move writer)
+        exec_sql(writer, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+        exec_sql(
+            writer,
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, amount INTEGER NOT NULL);",
+        )?
+        exec_sql(
+            writer,
+            "INSERT INTO orders (id, status, amount) VALUES (1, 'pending', 100), (2, 'paid', 250);",
+        )?
+        // Ensure -wal file actually exists and is non-empty while writer stays open (idle).
+        let wal_path = "${src_path}-wal"
+        assert std.sys.Fs.exists(wal_path)?
+        assert std.sys.Fs.read(wal_path)?.len() > 0
+
+        // Separate-connection writer probe sees Idle because writer has no open write tx.
+        assert probe_active_writer(src_path, 0i32) == .Idle
+
+        // Run Online Backup API from read-only source connection to fresh destination connection.
+        let report = {
+            let src_ro = open(src_path, .ReadOnlyWalSafe, 50i32)?
+            defer close(move src_ro)?
+            let dst_rw = open(dst_path, .ReadWriteCreate, 50i32)?
+            defer close(move dst_rw)?
+            backup_connections(src_ro, dst_rw, 4i32, 3i32, 5i32)
+        }
+
+        // CRITICAL invariant: BOTH step_rc == SQLITE_DONE AND finish_rc == SQLITE_OK,
+        // and finish_calls == 1 (EXACTLY ONE sqlite3_backup_finish).
+        assert report.init_ok
+        assert report.finish_calls == 1i32
+        assert report.step_rc == SQLITE_DONE
+        assert report.finish_rc == SQLITE_OK
+        assert report.normalize_rc == SQLITE_OK
+        assert report.is_complete_success()
+
+        // Destination backup must be self-contained and strictly SQLITE_OPEN_READONLY safe.
+        let chk = open(dst_path, .ReadOnly, 0i32)?
+        defer close_quiet(move chk)
+        verify_integrity(chk)?
+        let rows = snapshot_table_rows(chk, "orders")?
+        assert rows.len() == 2
+        assert rows[0].pk == "[\"I:1\"]"
+        assert rows[1].pk == "[\"I:2\"]"
+    }
+}
+
+test "sqlite_ffi: active-writer probe on separate connection and incomplete backup finish invariant" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-lock-")?
+        defer close_temp_dir(move tmp)
+
+        let src_path = tmp.join("contended.sqlite")?
+        let dst_path = tmp.join("contended_dst.sqlite")?
+
+        let writer = open(src_path, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move writer)
+        exec_sql(writer, "PRAGMA journal_mode=WAL;")?
+        exec_sql(writer, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT);")?
+        exec_sql(writer, "INSERT INTO items VALUES (1, 'alpha');")?
+
+        assert probe_active_writer(src_path, 0i32) == .Idle
+
+        // Hold an uncommitted BEGIN IMMEDIATE + INSERT write transaction open on `writer`.
+        exec_sql(writer, "BEGIN IMMEDIATE; INSERT INTO items VALUES (2, 'uncommitted');")?
+        assert probe_active_writer(src_path, 0i32) is .ActiveWriter { .. }
+
+        // Force sqlite3_backup_step to hit SQLITE_BUSY by locking dst_path on a separate connection
+        // while backing up with max_retries=0. Prove sqlite3_backup_finish is STILL called EXACTLY ONCE
+        // and is_complete_success() is strictly false even if finish_rc == SQLITE_OK!
+        let busy_rep = {
+            let dst_locker = open(dst_path, .ReadWriteCreate, 0i32)?
+            defer close(move dst_locker)?
+            exec_sql(dst_locker, "CREATE TABLE seed (k INTEGER PRIMARY KEY);")?
+            exec_sql(dst_locker, "BEGIN EXCLUSIVE;")?
+            let rep = {
+                let src_ro = open(src_path, .ReadOnlyWalSafe, 0i32)?
+                defer close(move src_ro)?
+                let dst_other = open(dst_path, .ReadWrite, 0i32)?
+                defer close(move dst_other)?
+                backup_connections(src_ro, dst_other, 4i32, 0i32, 0i32)
+            }
+            exec_sql(dst_locker, "ROLLBACK;")?
+            rep
+        }
+
+        assert busy_rep.init_ok
+        assert busy_rep.finish_calls == 1i32
+        assert busy_rep.step_rc != SQLITE_DONE
+        assert !busy_rep.is_complete_success()
+
+        // Once writer commits, probe returns Idle again and backup completes cleanly.
+        exec_sql(writer, "COMMIT;")?
+        assert probe_active_writer(src_path, 0i32) == .Idle
+    }
+}
+
+test "sqlite_ffi: integrity_check fails closed on truncated and bit-flipped database files" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-corrupt-")?
+        defer close_temp_dir(move tmp)
+
+        let good_path = tmp.join("good.sqlite")?
+        let trunc_path = tmp.join("truncated.sqlite")?
+        let flip_path = tmp.join("bitflipped.sqlite")?
+
+        {
+            let db = open(good_path, .ReadWriteCreate, 0i32)?
+            defer close(move db)?
+            exec_sql(db, "CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT);")?
+            for i in 0..40 {
+                exec_sql(db, "INSERT INTO notes VALUES ($i, 'payload_row_data_for_multiple_pages_$i');")?
+            }
+        }
+
+        let raw = std.sys.Fs.read(good_path)?
+        assert raw.len() >= 4096
+
+        // 1. Truncated DB file must fail integrity_check.
+        let half = raw.slice(0, raw.len() / 2)
+        std.sys.Fs.write(trunc_path, half)?
+        let trunc_check = try {
+            let c = open(trunc_path, .ReadOnly, 0i32)?
+            defer close_quiet(move c)
+            verify_integrity(c)?
+        }
+        assert trunc_check.is_err()
+
+        // 2. Bit-flipped DB header/page bytes must fail integrity_check.
+        let corrupted = raw.clone()
+        corrupted[0] = corrupted[0] ^ 255u8
+        corrupted[10] = corrupted[10] ^ 170u8
+        std.sys.Fs.write(flip_path, corrupted)?
+        let flip_check = try {
+            let c = open(flip_path, .ReadOnly, 0i32)?
+            defer close_quiet(move c)
+            verify_integrity(c)?
+        }
+        assert flip_check.is_err()
+    }
+}
+
+test "sqlite_ffi: canonical schema excludes sqlite_stat* and _btm_sentinels; PK-ordered snapshots and sentinels work" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-schema-")?
+        defer close_temp_dir(move tmp)
+
+        let db_path = tmp.join("schema.sqlite")?
+        let db = open(db_path, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move db)
+
+        exec_sql(db, "CREATE TABLE z_items (tenant TEXT NOT NULL, seq INTEGER NOT NULL, note TEXT, raw BLOB, PRIMARY KEY (tenant, seq));")?
+        exec_sql(db, "CREATE TABLE a_log (msg TEXT);")?
+        exec_sql(db, "CREATE INDEX idx_z_note ON z_items(note);")?
+        exec_sql(db, "INSERT INTO z_items VALUES ('b', 2, 'two', X'deadbeef'), ('a', 1, NULL, X'00ff'), ('a', 2, 'ok', X'');")?
+        exec_sql(db, "INSERT INTO a_log VALUES ('first'), ('second');")?
+        // ANALYZE creates sqlite_stat1 which MUST be excluded from canonical schema!
+        exec_sql(db, "ANALYZE;")?
+
+        // No sentinel yet -> read_sentinel cleanly returns .None.
+        assert read_sentinel(db, "k1")? is .None
+
+        // Write sentinel -> excluded from schema and user tables, readable via read_sentinel.
+        write_sentinel(db, SentinelWrite {
+            sentinel_key: "k1"
+            expected_value: "val1"
+            source_identity: "sqlite:local:src"
+            fork_identity: "sqlite:fork:fk1"
+        })?
+        let got_sent = read_sentinel(db, "k1")?
+        assert got_sent == .Some(SentinelRecord {
+            value: "val1"
+            source_identity: "sqlite:local:src"
+            fork_identity: "sqlite:fork:fk1"
+        })
+
+        let schema = extract_schema(db)?
+        for obj in schema {
+            assert !obj.name.starts_with("sqlite_stat")
+            assert obj.name != "_btm_sentinels"
+        }
+        assert schema.len() >= 3
+
+        let tables = list_user_tables(db)?
+        assert tables == ["a_log", "z_items"]
+
+        // Composite PK ordering: ('a', 1), ('a', 2), ('b', 2).
+        let z_rows = snapshot_table_rows(db, "z_items")?
+        assert z_rows.len() == 3
+        assert z_rows[0].pk == "[\"T:a\",\"I:1\"]"
+        assert z_rows[1].pk == "[\"T:a\",\"I:2\"]"
+        assert z_rows[2].pk == "[\"T:b\",\"I:2\"]"
+        assert z_rows[0].row_repr.contains("B:00ff")
+        assert z_rows[2].row_repr.contains("B:deadbeef")
+
+        // Keyless table uses deterministic _rowid_ ordering.
+        let a_rows = snapshot_table_rows(db, "a_log")?
+        assert a_rows.len() == 2
+        assert a_rows[0].pk == "[\"I:1\"]"
+        assert a_rows[1].pk == "[\"I:2\"]"
+    }
+}
+
+test "sqlite_ffi: read_write_watermark detects commits in rollback and WAL modes and stays stable across read-only probes" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-wm-")?
+        defer close_temp_dir(move tmp)
+
+        // 1. Rollback journal mode: file_change_counter advances on commit, unchanged by probe_active_writer.
+        let rb_path = tmp.join("rollback.sqlite")?
+        {
+            let c = open(rb_path, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")?
+        }
+        let wm_rb1 = read_write_watermark(rb_path)?
+        assert !wm_rb1.has_wal
+        assert probe_active_writer(rb_path, 0i32) == .Idle
+        let wm_rb1_after_probe = read_write_watermark(rb_path)?
+        assert wm_rb1_after_probe == wm_rb1
+
+        {
+            let c = open(rb_path, .ReadWrite, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "INSERT INTO t VALUES (2, 'b');")?
+        }
+        let wm_rb2 = read_write_watermark(rb_path)?
+        assert wm_rb2 != wm_rb1
+        assert wm_rb2.file_change_counter > wm_rb1.file_change_counter
+
+        // 2. WAL mode: wal_valid_frames / wal_commit_frames / checksums advance on commit and stay stable on probe.
+        let wal_path = tmp.join("wal_wm.sqlite")?
+        let keeper = open(wal_path, .ReadWriteCreate, 50i32)?
+        defer close_quiet(move keeper)
+        exec_sql(keeper, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+        exec_sql(keeper, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")?
+
+        let wm_w1 = read_write_watermark(wal_path)?
+        assert wm_w1.has_wal
+        assert wm_w1.wal_commit_frames >= 1
+        assert probe_active_writer(wal_path, 0i32) == .Idle
+        assert read_write_watermark(wal_path)? == wm_w1
+
+        exec_sql(keeper, "INSERT INTO t VALUES (2, 'wal_commit');")?
+        let wm_w2 = read_write_watermark(wal_path)?
+        assert wm_w2 != wm_w1
+        assert wm_w2.wal_commit_frames > wm_w1.wal_commit_frames
+
+        // 3. Cleanly closed WAL-mode DB: a transient 0-byte -wal file created by a read-only
+        //    Linux WAL attachment must produce the exact same watermark as an absent -wal.
+        let closed_wal_path = tmp.join("closed_wal.sqlite")?
+        {
+            let c = open(closed_wal_path, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "PRAGMA journal_mode=WAL; CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?
+        }
+        let wm_closed_absent = read_write_watermark(closed_wal_path)?
+        assert !wm_closed_absent.has_wal
+        assert wm_closed_absent.wal_file_size == 0
+        let empty_wal_sidecar = "${closed_wal_path}-wal"
+        std.sys.Fs.write(empty_wal_sidecar, std.bytes.of_str(""))?
+        let wm_closed_empty = read_write_watermark(closed_wal_path)?
+        assert wm_closed_empty == wm_closed_absent
+        assert !wm_closed_empty.has_wal
+    }
+}
+
+test "sqlite_ffi: probe_active_writer and ReadOnlyWalSafe never checkpoint uncheckpointed WAL or recover hot rollback journals, and nullable PKs get unique rowid keys" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-codex-")?
+        defer close_temp_dir(move tmp)
+
+        // 1a. Uncheckpointed WAL DB WITH -shm and zero open connections:
+        //     probing and ReadOnlyWalSafe reads MUST NOT checkpoint main DB or delete/mutate -wal!
+        let live_path = tmp.join("live_wal.sqlite")?
+        let unckpt_path = tmp.join("unckpt_wal.sqlite")?
+        let no_shm_path = tmp.join("unrecovered_wal_no_shm.sqlite")?
+        {
+            let w = open(live_path, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move w)
+            exec_sql(w, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            exec_sql(w, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT);")?
+            exec_sql(w, "INSERT INTO items VALUES (1, 'in_wal_1'), (2, 'in_wal_2');")?
+            let m_bytes = std.sys.Fs.read(live_path)?
+            let w_bytes = std.sys.Fs.read("${live_path}-wal")?
+            let s_bytes = std.sys.Fs.read("${live_path}-shm")?
+            // Copy 1: uncheckpointed WAL WITH -shm present (zero open connections).
+            std.sys.Fs.write(unckpt_path, m_bytes)?
+            std.sys.Fs.write("${unckpt_path}-wal", w_bytes)?
+            std.sys.Fs.write("${unckpt_path}-shm", s_bytes)?
+            // Copy 2: unrecovered non-empty -wal WITHOUT -shm.
+            std.sys.Fs.write(no_shm_path, m_bytes)?
+            std.sys.Fs.write("${no_shm_path}-wal", w_bytes)?
+        }
+
+        let main_before = std.sys.Fs.read(unckpt_path)?
+        let wal_before = std.sys.Fs.read("${unckpt_path}-wal")?
+        assert !wal_before.is_empty()
+        assert std.sys.Fs.exists("${unckpt_path}-shm")?
+
+        assert probe_active_writer(unckpt_path, 0i32) == .Idle
+        assert std.sys.Fs.read(unckpt_path)? == main_before
+        assert std.sys.Fs.read("${unckpt_path}-wal")? == wal_before
+        assert std.sys.Fs.exists("${unckpt_path}-shm")?
+
+        {
+            let ro = open(unckpt_path, .ReadOnlyWalSafe, 50i32)?
+            defer close_quiet(move ro)
+            let rows = snapshot_table_rows(ro, "items")?
+            assert rows.len() == 2
+            assert rows[1].row_repr.contains("in_wal_2")
+        }
+        assert std.sys.Fs.read(unckpt_path)? == main_before
+        assert std.sys.Fs.read("${unckpt_path}-wal")? == wal_before
+        assert std.sys.Fs.exists("${unckpt_path}-shm")?
+
+        // 1b. Unrecovered non-empty -wal WITHOUT -shm MUST be refused without creating -shm
+        //     or mutating main/-wal!
+        assert !std.sys.Fs.exists("${no_shm_path}-shm")?
+        assert probe_active_writer(no_shm_path, 0i32) is .ActiveWriter { .. }
+        assert !std.sys.Fs.exists("${no_shm_path}-shm")?
+        assert std.sys.Fs.read(no_shm_path)? == main_before
+        assert std.sys.Fs.read("${no_shm_path}-wal")? == wal_before
+        match try open(no_shm_path, .ReadOnlyWalSafe, 0i32) {
+            .Ok(c) => {
+                close_quiet(move c)
+                std.test.fail_msg("expected ReadOnlyWalSafe to refuse unrecovered -wal without -shm")
+            }
+            .Err(.Busy { .. }) => ()
+            .Err(e) => fail e
+        }
+        assert !std.sys.Fs.exists("${no_shm_path}-shm")?
+
+        // 2. Hot rollback journal detection refuses probe without running mutating journal recovery.
+        let hot_path = tmp.join("hot_journal.sqlite")?
+        {
+            let c = open(hot_path, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?
+        }
+        let hot_main_before = std.sys.Fs.read(hot_path)?
+        let jmagic: Vec<u8> = [0xd9u8, 0xd5u8, 0x05u8, 0xf9u8, 0x20u8, 0xa1u8, 0x63u8, 0xd7u8, 0x00u8, 0x00u8, 0x00u8, 0x01u8]
+        std.sys.Fs.write("${hot_path}-journal", jmagic)?
+        assert probe_active_writer(hot_path, 0i32) is .ActiveWriter { .. }
+        assert std.sys.Fs.read(hot_path)? == hot_main_before
+        assert std.sys.Fs.read("${hot_path}-journal")? == jmagic
+
+        // 3. Nullable non-INTEGER PRIMARY KEY rows get unique rowid-disambiguated snapshot keys.
+        let npk_path = tmp.join("nullable_pk.sqlite")?
+        let nc = open(npk_path, .ReadWriteCreate, 50i32)?
+        defer close_quiet(move nc)
+        exec_sql(nc, "CREATE TABLE nullable_pk (k TEXT PRIMARY KEY, v TEXT NOT NULL);")?
+        exec_sql(nc, "INSERT INTO nullable_pk VALUES (NULL, 'a'), (NULL, 'b'), ('k1', 'c');")?
+        let npk_rows = snapshot_table_rows(nc, "nullable_pk")?
+        assert npk_rows.len() == 3
+        assert npk_rows[0].pk != npk_rows[1].pk
+        assert npk_rows[0].pk.starts_with("[\"N\",\"R:")
+        assert npk_rows[1].pk.starts_with("[\"N\",\"R:")
+        assert npk_rows[2].pk == "[\"T:k1\"]"
+    }
+}
+
+test "sqlite_ffi: read_write_watermark fails closed on unreadable or corrupt WAL and validates cumulative frame checksums" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-wal-cksum-")?
+        defer close_temp_dir(move tmp)
+
+        // 1. Non-regular / unreadable -wal (directory at <db>-wal) MUST fail closed with SqliteFailed (never Ok/NotFound).
+        let dir_wal_db = tmp.join("dir_wal.sqlite")?
+        {
+            let c = open(dir_wal_db, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY); INSERT INTO t VALUES (1);")?
+        }
+        std.sys.Fs.create_dir("${dir_wal_db}-wal")?
+        assert (try read_write_watermark(dir_wal_db)) is .Err(.SqliteFailed { .. })
+        std.sys.Fs.remove("${dir_wal_db}-wal")?
+
+        // 2. Truncated < 32-byte -wal MUST fail closed with Corrupt.
+        std.sys.Fs.write("${dir_wal_db}-wal", std.bytes.of_str("short_wal_12345"))?
+        assert (try read_write_watermark(dir_wal_db)) is .Err(.Corrupt { .. })
+        std.sys.Fs.remove("${dir_wal_db}-wal")?
+
+        // 3. Real WAL file: corrupting the WAL header checksum fails closed with Corrupt;
+        //    corrupting frame 2's page bytes causes cumulative frame checksum validation to stop
+        //    before counting the tampered frame!
+        let live_db = tmp.join("live_cksum.sqlite")?
+        let copy_db = tmp.join("copy_cksum.sqlite")?
+        {
+            let w = open(live_db, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move w)
+            exec_sql(w, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            exec_sql(w, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT);")?
+            exec_sql(w, "INSERT INTO t VALUES (1, 'tx_one');")?
+            exec_sql(w, "INSERT INTO t VALUES (2, 'tx_two');")?
+            std.sys.Fs.write(copy_db, std.sys.Fs.read(live_db)?)?
+            std.sys.Fs.write("${copy_db}-wal", std.sys.Fs.read("${live_db}-wal")?)?
+        }
+        let good_wal = std.sys.Fs.read("${copy_db}-wal")?
+        let wm_good = read_write_watermark(copy_db)?
+        assert wm_good.has_wal
+        assert wm_good.wal_valid_frames >= 2
+        assert wm_good.wal_commit_frames >= 2
+
+        // 3a. Flip a byte inside the WAL header checksum (byte 24) -> Corrupt!
+        let bad_hdr_wal = good_wal.clone()
+        bad_hdr_wal[24] = bad_hdr_wal[24] ^ 255u8
+        std.sys.Fs.write("${copy_db}-wal", bad_hdr_wal)?
+        assert (try read_write_watermark(copy_db)) is .Err(.Corrupt { .. })
+
+        // 3b. Flip a byte inside the LAST frame's page payload (keeping header & earlier frames valid)
+        //     -> cumulative checksum verification MUST reject the tampered frame so valid frame count drops!
+        let bad_frame_wal = good_wal.clone()
+        let last_byte = bad_frame_wal.len() - 16
+        bad_frame_wal[last_byte] = bad_frame_wal[last_byte] ^ 255u8
+        std.sys.Fs.write("${copy_db}-wal", bad_frame_wal)?
+        let wm_tampered = read_write_watermark(copy_db)?
+        assert wm_tampered.wal_valid_frames < wm_good.wal_valid_frames
+        assert wm_tampered != wm_good
+    }
+}
+
+test "sqlite_ffi: literal sqlite_ prefix filtering preserves sqliteData and sqliteXstat_user, and table_xinfo handles generated _rowid_ columns" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-p21-")?
+        defer close_temp_dir(move tmp)
+
+        let db_path = tmp.join("prefix_and_xinfo.sqlite")?
+        let conn = open(db_path, .ReadWriteCreate, 50i32)?
+        defer close_quiet(move conn)
+
+        // User tables whose names would be falsely matched by SQL LIKE 'sqlite_%' / 'sqlite_stat%'
+        // because '_' is a single-char wildcard in SQL LIKE!
+        exec_sql(conn, "CREATE TABLE sqliteData (id INTEGER PRIMARY KEY, v TEXT);")?
+        exec_sql(conn, "CREATE TABLE sqliteXstat_user (id INTEGER PRIMARY KEY, v TEXT);")?
+        exec_sql(conn, "INSERT INTO sqliteData VALUES (1, 'keep_a');")?
+        exec_sql(conn, "INSERT INTO sqliteXstat_user VALUES (1, 'keep_b');")?
+
+        // Table with a VIRTUAL generated column named `_rowid_` AND a nullable non-INTEGER PK.
+        // Both NULL-PK rows have length(v) == 3, so generated `_rowid_` is identically 3 for both!
+        // PRAGMA table_xinfo MUST detect `_rowid_` as shadowed and fall back to true `rowid` (1, 2).
+        exec_sql(
+            conn,
+            "CREATE TABLE gen_shadow (k TEXT PRIMARY KEY, v TEXT NOT NULL, _rowid_ INTEGER GENERATED ALWAYS AS (length(v)) VIRTUAL);",
+        )?
+        exec_sql(conn, "INSERT INTO gen_shadow (k, v) VALUES (NULL, 'abc'), (NULL, 'def'), ('k1', 'xyz');")?
+        // Populate real internal sqlite_stat1 via ANALYZE so we prove internal tables stay excluded.
+        exec_sql(conn, "ANALYZE;")?
+
+        let tables = list_user_tables(conn)?
+        assert tables.contains("sqliteData")
+        assert tables.contains("sqliteXstat_user")
+        assert tables.contains("gen_shadow")
+        assert !tables.contains("sqlite_stat1")
+
+        let schema = extract_schema(conn)?
+        let has_sqlite_data = for o in schema {
+            if o.name == "sqliteData" { break true }
+        } else { false }
+        let has_sqlite_xstat = for o in schema {
+            if o.name == "sqliteXstat_user" { break true }
+        } else { false }
+        let has_stat1 = for o in schema {
+            if o.name == "sqlite_stat1" { break true }
+        } else { false }
+        assert has_sqlite_data && has_sqlite_xstat && !has_stat1
+
+        let gen_rows = snapshot_table_rows(conn, "gen_shadow")?
+        assert gen_rows.len() == 3
+        assert gen_rows[0].pk == "[\"N\",\"R:1\"]"
+        assert gen_rows[1].pk == "[\"N\",\"R:2\"]"
+        assert gen_rows[2].pk == "[\"T:k1\"]"
+    }
+}
+
+test "sqlite_ffi: fork-isolated read_write_watermark_with_digests computes exact SHA-256 and probe_exclusive_access catches readers, writers, and open WAL connections" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-excl-")?
+        defer close_temp_dir(move tmp)
+
+        // 1. DELETE mode: fork-isolated SHA-256 digests + probe_exclusive_access on idle/reader/writer.
+        let del_path = tmp.join("del_excl.sqlite")?
+        {
+            let c = open(del_path, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'a');")?
+        }
+        let wm_d1 = read_write_watermark_with_digests(del_path)?
+        assert !wm_d1.watermark.has_wal
+        assert wm_d1.main_sha256.starts_with("sha256:")
+        assert wm_d1.main_sha256.len() == 71
+        assert wm_d1.wal_sha256 == "none"
+
+        assert probe_exclusive_access(del_path, 0i32) == .Idle
+        {
+            let conn = open(del_path, .ReadWrite, 0i32)?
+            defer close_quiet(move conn)
+            // Idle open DELETE-mode connection allows exclusive probe.
+            assert probe_exclusive_access(del_path, 0i32) == .Idle
+            // Active reader MUST block probe_exclusive_access!
+            exec_sql(conn, "BEGIN DEFERRED; SELECT count(*) FROM t;")?
+            assert probe_exclusive_access(del_path, 0i32) is .ActiveWriter { .. }
+            exec_sql(conn, "ROLLBACK;")?
+            assert probe_exclusive_access(del_path, 0i32) == .Idle
+            // Active writer MUST block probe_exclusive_access!
+            exec_sql(conn, "BEGIN IMMEDIATE; INSERT INTO t VALUES (2, 'b');")?
+            assert probe_exclusive_access(del_path, 0i32) is .ActiveWriter { .. }
+            exec_sql(conn, "COMMIT;")?
+        }
+        let wm_d2 = read_write_watermark_with_digests(del_path)?
+        assert wm_d2.main_sha256 != wm_d1.main_sha256
+        assert wm_d2.watermark.file_change_counter > wm_d1.watermark.file_change_counter
+        assert probe_exclusive_access(del_path, 0i32) == .Idle
+
+        // 2. WAL mode: open WAL connection blocks probe_exclusive_access; closed uncheckpointed
+        //    WAL DB with -shm returns Idle WITHOUT checkpointing main or mutating -wal!
+        let wal_path = tmp.join("wal_excl.sqlite")?
+        let unckpt_wal = tmp.join("wal_excl_closed.sqlite")?
+        {
+            let wc = open(wal_path, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move wc)
+            exec_sql(wc, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")?
+            exec_sql(wc, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'w1');")?
+            let wm_w1 = read_write_watermark_with_digests(wal_path)?
+            assert wm_w1.watermark.has_wal
+            assert wm_w1.wal_sha256.starts_with("sha256:")
+            assert wm_w1.wal_sha256.len() == 71
+
+            // Any open WAL connection blocks probe_exclusive_access!
+            assert probe_exclusive_access(wal_path, 0i32) is .ActiveWriter { .. }
+
+            exec_sql(wc, "INSERT INTO t VALUES (2, 'w2');")?
+            let wm_w2 = read_write_watermark_with_digests(wal_path)?
+            assert wm_w2.wal_sha256 != wm_w1.wal_sha256
+
+            std.sys.Fs.write(unckpt_wal, std.sys.Fs.read(wal_path)?)?
+            std.sys.Fs.write("${unckpt_wal}-wal", std.sys.Fs.read("${wal_path}-wal")?)?
+            std.sys.Fs.write("${unckpt_wal}-shm", std.sys.Fs.read("${wal_path}-shm")?)?
+        }
+        let u_main_before = std.sys.Fs.read(unckpt_wal)?
+        let u_wal_before = std.sys.Fs.read("${unckpt_wal}-wal")?
+        assert probe_exclusive_access(unckpt_wal, 0i32) == .Idle
+        assert std.sys.Fs.read(unckpt_wal)? == u_main_before
+        assert std.sys.Fs.read("${unckpt_wal}-wal")? == u_wal_before
+        assert std.sys.Fs.exists("${unckpt_wal}-shm")?
+    }
+}
+
+test "sqlite_ffi: fork-isolated read_write_watermark_with_digests runs cleanly alongside active same-process reader" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-forkwm-")?
+        defer close_temp_dir(move tmp)
+
+        let db_path = tmp.join("reader_lock.sqlite")?
+        {
+            let c = open(db_path, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY, body TEXT); INSERT INTO t VALUES (1, 'row1'), (2, 'row2');")?
+        }
+        let reader = open(db_path, .ReadWrite, 0i32)?
+        defer close_quiet(move reader)
+        exec_sql(reader, "BEGIN DEFERRED; SELECT count(*) FROM t;")?
+
+        let wm1 = read_write_watermark_with_digests(db_path)?
+        let wm2 = read_write_watermark_with_digests(db_path)?
+        assert wm1 == wm2
+        assert wm1.watermark.main_file_size >= 4096
+
+        // Writer probe (BEGIN IMMEDIATE; ROLLBACK) coexists with SHARED reader lock in DELETE mode.
+        assert probe_active_writer(db_path, 0i32) == .Idle
+        // Exclusive probe MUST still see the active reader's SHARED lock!
+        assert probe_exclusive_access(db_path, 0i32) is .ActiveWriter { .. }
+
+        exec_sql(reader, "ROLLBACK;")?
+        assert probe_exclusive_access(db_path, 0i32) == .Idle
+    }
+}
+
+priv fn assert_open_refused(path: str, mode: OpenMode) needs { SqliteShim, std.test.Asserts } {
+    match try open(path, mode, 0i32) {
+        .Ok(c) => {
+            close_quiet(move c)
+            std.test.fail_msg("expected open($path, $mode) to be refused")
+        }
+        .Err(_) => ()
+    }
+}
+
+test "sqlite_ffi: P0-1 companion preflight refuses hard-linked main==shm, wal==shm, unrelated==shm (absent and nonempty WAL) with zero byte mutation" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-p01-")?
+        defer close_temp_dir(move tmp)
+
+        // (a) ABSENT WAL (DELETE mode): hard-link main -> -shm, then unrelated -> -shm.
+        let del_db = tmp.join("p01_del.sqlite")?
+        {
+            let c = open(del_db, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE items (id INTEGER PRIMARY KEY, label TEXT); INSERT INTO items VALUES (1, 'safe');")?
+        }
+        let del_orig_bytes = std.sys.Fs.read(del_db)?
+        assert !std.sys.Fs.exists("${del_db}-wal")?
+        assert !std.sys.Fs.exists("${del_db}-shm")?
+
+        // main == -shm with WAL absent: MUST refuse BEFORE opening SQLite, preserving main bytes verbatim!
+        std.sys.Fs.link_os(std.path.OsPath.from_str(del_db), std.path.OsPath.from_str("${del_db}-shm"))?
+        assert probe_active_writer(del_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(del_db, 0i32) is .Error { .. }
+        assert_open_refused(del_db, .ReadOnlyWalSafe)
+        assert_open_refused(del_db, .ReadWrite)
+        assert (try read_write_watermark_with_digests(del_db)).is_err()
+        assert std.sys.Fs.read(del_db)? == del_orig_bytes
+        std.sys.Fs.remove("${del_db}-shm")?
+
+        // unrelated file == -shm (st_nlink > 1) with WAL absent: MUST refuse with zero byte mutation!
+        let unrelated_a = tmp.join("unrelated_a.bin")?
+        let unrelated_a_bytes = std.bytes.of_str("UNRELATED_A_DO_NOT_MMAP_OVERWRITE_TO_32768_BYTES")
+        std.sys.Fs.write(unrelated_a, unrelated_a_bytes)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(unrelated_a), std.path.OsPath.from_str("${del_db}-shm"))?
+        assert probe_active_writer(del_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(del_db, 0i32) is .Error { .. }
+        assert_open_refused(del_db, .ReadOnlyWalSafe)
+        assert (try read_write_watermark_with_digests(del_db)).is_err()
+        assert std.sys.Fs.read(del_db)? == del_orig_bytes
+        assert std.sys.Fs.read(unrelated_a)? == unrelated_a_bytes
+        std.sys.Fs.remove("${del_db}-shm")?
+        assert probe_active_writer(del_db, 0i32) == .Idle
+
+        // (b) NONEMPTY WAL: capture a real uncheckpointed WAL DB snapshot, then plant hard-linked -shm!
+        let seed_wal = tmp.join("seed_wal.sqlite")?
+        let wal_db = tmp.join("p01_wal.sqlite")?
+        {
+            let c = open(seed_wal, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move c)
+            exec_sql(c, "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'wal_row');")?
+            // Copy main + nonempty -wal while connection is open so -wal has live committed frames!
+            std.sys.Fs.write(wal_db, std.sys.Fs.read(seed_wal)?)?
+            std.sys.Fs.write("${wal_db}-wal", std.sys.Fs.read("${seed_wal}-wal")?)?
+        }
+        let wal_main_bytes = std.sys.Fs.read(wal_db)?
+        let wal_frames_bytes = std.sys.Fs.read("${wal_db}-wal")?
+        assert wal_frames_bytes.len() > 32
+
+        // B1: main == -shm with nonempty WAL
+        std.sys.Fs.link_os(std.path.OsPath.from_str(wal_db), std.path.OsPath.from_str("${wal_db}-shm"))?
+        assert probe_active_writer(wal_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(wal_db, 0i32) is .Error { .. }
+        assert_open_refused(wal_db, .ReadOnlyWalSafe)
+        assert (try read_write_watermark_with_digests(wal_db)).is_err()
+        assert std.sys.Fs.read(wal_db)? == wal_main_bytes
+        assert std.sys.Fs.read("${wal_db}-wal")? == wal_frames_bytes
+        std.sys.Fs.remove("${wal_db}-shm")?
+
+        // B2: wal == -shm with nonempty WAL
+        std.sys.Fs.link_os(std.path.OsPath.from_str("${wal_db}-wal"), std.path.OsPath.from_str("${wal_db}-shm"))?
+        assert probe_active_writer(wal_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(wal_db, 0i32) is .Error { .. }
+        assert_open_refused(wal_db, .ReadOnlyWalSafe)
+        assert (try read_write_watermark_with_digests(wal_db)).is_err()
+        assert std.sys.Fs.read(wal_db)? == wal_main_bytes
+        assert std.sys.Fs.read("${wal_db}-wal")? == wal_frames_bytes
+        std.sys.Fs.remove("${wal_db}-shm")?
+
+        // B3: unrelated file == -shm (st_nlink > 1) with nonempty WAL
+        let unrelated_b = tmp.join("unrelated_b.bin")?
+        let unrelated_b_bytes = std.bytes.of_str("UNRELATED_B_WAL_PROTECTED_PAYLOAD")
+        std.sys.Fs.write(unrelated_b, unrelated_b_bytes)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(unrelated_b), std.path.OsPath.from_str("${wal_db}-shm"))?
+        assert probe_active_writer(wal_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(wal_db, 0i32) is .Error { .. }
+        assert_open_refused(wal_db, .ReadOnlyWalSafe)
+        assert (try read_write_watermark_with_digests(wal_db)).is_err()
+        assert std.sys.Fs.read(wal_db)? == wal_main_bytes
+        assert std.sys.Fs.read("${wal_db}-wal")? == wal_frames_bytes
+        assert std.sys.Fs.read(unrelated_b)? == unrelated_b_bytes
+        std.sys.Fs.remove("${wal_db}-shm")?
+
+        // (c) main == -wal and main == -journal
+        std.sys.Fs.link_os(std.path.OsPath.from_str(del_db), std.path.OsPath.from_str("${del_db}-wal"))?
+        assert probe_active_writer(del_db, 0i32) is .Error { .. }
+        assert (try read_write_watermark_with_digests(del_db)).is_err()
+        assert std.sys.Fs.read(del_db)? == del_orig_bytes
+        std.sys.Fs.remove("${del_db}-wal")?
+
+        std.sys.Fs.link_os(std.path.OsPath.from_str(del_db), std.path.OsPath.from_str("${del_db}-journal"))?
+        assert probe_active_writer(del_db, 0i32) is .Error { .. }
+        assert (try read_write_watermark_with_digests(del_db)).is_err()
+        assert std.sys.Fs.read(del_db)? == del_orig_bytes
+        std.sys.Fs.remove("${del_db}-journal")?
+    }
+}
+
+test "sqlite_ffi: P1-1 symlinked source DB and symlinked ancestor directory refused before SQLite open or watermark read without creating -shm" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-p11-")?
+        defer close_temp_dir(move tmp)
+
+        let real_dir = tmp.join("real_dir")?
+        std.sys.Fs.make_dir_all(real_dir)?
+        let seed_wal = tmp.join("seed_p11.sqlite")?
+        let real_db = std.path.normalize("$real_dir/orphan_wal.sqlite")
+        {
+            let c = open(seed_wal, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move c)
+            exec_sql(c, "PRAGMA journal_mode = WAL; PRAGMA wal_autocheckpoint = 0;")?
+            exec_sql(c, "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT); INSERT INTO t VALUES (1, 'orphan');")?
+            std.sys.Fs.write(real_db, std.sys.Fs.read(seed_wal)?)?
+            std.sys.Fs.write("${real_db}-wal", std.sys.Fs.read("${seed_wal}-wal")?)?
+        }
+        assert !std.sys.Fs.exists("${real_db}-shm")?
+
+        // (a) Direct symlink to orphan-WAL DB -> MUST refuse before opening SQLite and NEVER create -shm!
+        let sym_db = tmp.join("sym_orphan.sqlite")?
+        std.sys.Fs.symlink(real_db, sym_db)?
+        assert probe_active_writer(sym_db, 0i32) is .Error { .. }
+        assert probe_exclusive_access(sym_db, 0i32) is .Error { .. }
+        assert_open_refused(sym_db, .ReadOnlyWalSafe)
+        assert_open_refused(sym_db, .ReadOnly)
+        assert (try read_write_watermark_with_digests(sym_db)).is_err()
+        assert !std.sys.Fs.exists("${real_db}-shm")?
+        assert !std.sys.Fs.exists("${sym_db}-shm")?
+
+        // (b) Symlinked ancestor directory -> MUST refuse before opening SQLite and NEVER create -shm!
+        let sym_dir = tmp.join("sym_parent_dir")?
+        std.sys.Fs.symlink(real_dir, sym_dir)?
+        let via_sym_dir = std.path.normalize("$sym_dir/orphan_wal.sqlite")
+        assert probe_active_writer(via_sym_dir, 0i32) is .Error { .. }
+        assert probe_exclusive_access(via_sym_dir, 0i32) is .Error { .. }
+        assert_open_refused(via_sym_dir, .ReadOnlyWalSafe)
+        assert (try read_write_watermark_with_digests(via_sym_dir)).is_err()
+        assert !std.sys.Fs.exists("${real_db}-shm")?
+    }
+}
+
+test "sqlite_ffi: P1-2 fork-isolated read_file_isolated and validate_backup_isolated verify clean backups and reject source inode aliases, symlinks, WAL headers, and corruption" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-ffi-p12-")?
+        defer close_temp_dir(move tmp)
+
+        let src_db = tmp.join("src.sqlite")?
+        let backup_db = tmp.join("backup.sqlite")?
+        {
+            let c = open(src_db, .ReadWriteCreate, 50i32)?
+            defer close(move c)?
+            exec_sql(c, "CREATE TABLE widgets (id INTEGER PRIMARY KEY, name TEXT); INSERT INTO widgets VALUES (1, 'alpha');")?
+        }
+        {
+            let sc = open(src_db, .ReadOnly, 50i32)?
+            defer close_quiet(move sc)
+            let dc = open(backup_db, .ReadWriteCreate, 50i32)?
+            defer close_quiet(move dc)
+            let rep = backup_connections(sc, dc, 4i32, 4i32, 1i32)
+            assert rep.is_complete_success()
+        }
+
+        // Valid backup passes fork-isolated read + in-memory deserialize integrity_check + schema extraction!
+        let raw_bytes = read_file_isolated(IsolatedFileTarget {
+            artifact_path: backup_db.clone()
+            forbidden_source_path: src_db.clone()
+        })?
+        assert raw_bytes == std.sys.Fs.read(backup_db)?
+
+        let iso = validate_backup_isolated(IsolatedFileTarget {
+            artifact_path: backup_db.clone()
+            forbidden_source_path: src_db.clone()
+        })?
+        assert iso.file_size == raw_bytes.len()
+        assert iso.sha256.starts_with("sha256:")
+        assert iso.integrity_text == "ok"
+        assert iso.schema.len() == 1
+        assert iso.schema[0].name == "widgets"
+
+        // Hard-link to forbidden_source_path MUST be rejected inside the isolated child!
+        let alias_backup = tmp.join("alias_backup.sqlite")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(src_db), std.path.OsPath.from_str(alias_backup))?
+        assert (try read_file_isolated(IsolatedFileTarget {
+            artifact_path: alias_backup.clone()
+            forbidden_source_path: src_db.clone()
+        })).is_err()
+        assert (try validate_backup_isolated(IsolatedFileTarget {
+            artifact_path: alias_backup
+            forbidden_source_path: src_db.clone()
+        })).is_err()
+
+        // Symlinked backup MUST be rejected!
+        let sym_backup = tmp.join("sym_backup.sqlite")?
+        std.sys.Fs.symlink(backup_db, sym_backup)?
+        assert (try validate_backup_isolated(IsolatedFileTarget {
+            artifact_path: sym_backup
+            forbidden_source_path: src_db.clone()
+        })).is_err()
+
+        // WAL-mode header bytes on a standalone backup MUST be rejected!
+        let wal_hdr_bytes = raw_bytes.clone()
+        wal_hdr_bytes[18] = 2u8
+        wal_hdr_bytes[19] = 2u8
+        let wal_hdr_path = tmp.join("wal_hdr.sqlite")?
+        std.sys.Fs.write(wal_hdr_path, wal_hdr_bytes)?
+        assert (try validate_backup_isolated(IsolatedFileTarget {
+            artifact_path: wal_hdr_path
+            forbidden_source_path: src_db.clone()
+        })).is_err()
+
+        // Non-SQLite garbage MUST be rejected!
+        let bad_path = tmp.join("bad.sqlite")?
+        std.sys.Fs.write(bad_path, std.bytes.of_str("not-a-sqlite-database"))?
+        assert (try validate_backup_isolated(IsolatedFileTarget {
+            artifact_path: bad_path
+            forbidden_source_path: src_db
+        })).is_err()
+    }
+}
+
+test "sqlite_ffi: hard-linked WAL main refuses probes, open, and watermark without touching either family" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sqlite-linked-main-")?
+        defer close_temp_dir(move tmp)
+        let actual = tmp.join("actual.sqlite")?
+        let alias = tmp.join("alias.sqlite")?
+        let c = open(actual, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move c)
+        exec_sql(c, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE t(id INTEGER PRIMARY KEY);")?
+        exec_sql(c, "PRAGMA wal_checkpoint(TRUNCATE); INSERT INTO t VALUES (1);")?
+        let wal = std.sys.Fs.read("${actual}-wal")?
+        assert wal.len() > 32
+        let main = std.sys.Fs.read(actual)?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(actual), std.path.OsPath.from_str(alias))?
+        for path in [actual.clone(), alias.clone()] {
+            assert probe_active_writer(path, 0i32) is .Error { .. }
+            assert probe_exclusive_access(path, 0i32) is .Error { .. }
+            assert_open_refused(path, .ReadOnlyWalSafe)
+            assert_open_refused(path, .ReadOnly)
+            assert (try read_write_watermark_with_digests(path)).is_err()
+        }
+        assert !std.sys.Fs.exists("${alias}-wal")?
+        assert !std.sys.Fs.exists("${alias}-shm")?
+        assert std.sys.Fs.read(actual)? == main
+        assert std.sys.Fs.read("${actual}-wal")? == wal
+        std.sys.Fs.remove(alias)?
+        assert snapshot_table_rows(c, "t")?.len() == 1
+    }
+}
+
+test "sqlite_ffi: exclusive probe on standalone WAL main creates no companions" {
+    provide { std.sys.Host, SqliteShim } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-exclusive-wal-")?
+        defer close_temp_dir(move tmp)
+        let seed = tmp.join("seed.sqlite")?
+        let db = tmp.join("copy.sqlite")?
+        {
+            let c = open(seed, .ReadWriteCreate, 0i32)?
+            defer close_quiet(move c)
+            exec_sql(c, "PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY); PRAGMA wal_checkpoint(TRUNCATE);")?
+        }
+        let bytes = std.sys.Fs.read(seed)?
+        assert bytes[18] == 2u8 && bytes[19] == 2u8
+        std.sys.Fs.write(db, bytes)?
+        assert probe_exclusive_access(db, 0i32) == .Idle
+        assert !std.sys.Fs.exists("${db}-wal")?
+        assert !std.sys.Fs.exists("${db}-shm")?
+        assert std.sys.Fs.read(db)? == bytes
+    }
+}
+
+test "sqlite_ffi: moved open handle refuses backup and sentinel before mutating either database" {
+    provide { std.sys.Host, SqliteShim, SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-write-bound-")?
+        defer close_temp_dir(move tmp)
+        let src = tmp.join("source.sqlite")?
+        let target = tmp.join("target.sqlite")?
+        let moved = tmp.join("moved.sqlite")?
+        let c = open(src, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move c)
+        exec_sql(c, "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1);")?
+        let db = open(target, .ReadWriteCreate, 0i32)?
+        defer close_quiet(move db)
+        exec_sql(db, "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(2);")?
+        let .Some(fid) = std.sys.Fs.lstat(target)?.file_id() else {
+            std.test.fail_msg("missing file identity")
+            return
+        }
+        assert SqliteEngine.write_target_matches(db, fid.dev, fid.low)
+        assert !SqliteEngine.write_target_matches(db, fid.dev, fid.low ^ 1u64)
+        let bytes = std.sys.Fs.read(target)?
+        let replacement = std.sys.Fs.read(src)?
+        std.sys.Fs.rename(target, moved)?
+        std.sys.Fs.write(target, replacement)?
+        let .Some(other) = std.sys.Fs.lstat(target)?.file_id() else {
+            std.test.fail_msg("missing replacement identity")
+            return
+        }
+        assert !SqliteEngine.write_target_matches(db, other.dev, other.low)
+        let report = backup_connections(c, db, 4i32, 1i32, 1i32)
+        assert !report.init_ok && report.finish_calls == 0 && !report.is_complete_success()
+        assert (try write_sentinel(db, SentinelWrite {
+            sentinel_key: "moved"
+            expected_value: "forbidden"
+            source_identity: "sqlite:source"
+            fork_identity: "sqlite:fork"
+        })).is_err()
+        assert std.sys.Fs.read(moved)? == bytes
+        assert std.sys.Fs.read(target)? == replacement
+    }
+}

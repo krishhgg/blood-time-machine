@@ -109,6 +109,7 @@ BtmSqliteOpenResult btm_sqlite_open(
     int32_t busy_timeout_ms
 );
 int32_t btm_sqlite_close(uint64_t conn_handle);
+int32_t btm_sqlite_write_target_matches(uint64_t conn_handle, uint64_t dev, uint64_t ino);
 
 BtmSqliteProbeResult btm_sqlite_probe_writer(
     const uint8_t *path,

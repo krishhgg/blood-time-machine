@@ -7076,3 +7076,359 @@ test "sqlite adapter: handoff preserves foreign rollback entries, temporary link
         }
     }
 }
+
+// Mutation-boundary regressions use real SQLite files and change the filesystem only
+// at service boundaries, without relying on concurrent scheduling.
+priv struct BoundaryFault {
+    scenario: str
+    marker: str
+    replacement: str
+    temp: str = ""
+    changed: str = ""
+    marker_reads: u64 = 0
+}
+
+priv fn release_boundary_fault(move f: std.sync.Shared<std.sync.Mutex<BoundaryFault>>) {
+    std.sync.Shared.release_mutex(move f)
+}
+
+priv fn revoke_in_place(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Ok(sc) = try read_ownership_sidecar(path) else {
+        fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+    }
+    let lost = OwnershipSidecar { ownership_lost: true, ..sc.clone() }
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(std.json.encode(lost)))?
+}
+
+priv layer BoundaryFs(
+    move fault: std.sync.Shared<std.sync.Mutex<BoundaryFault>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_boundary_fault(move fault)
+
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open(path, how)?
+        if path.contains("/.btm-cap-") || path.contains("/.btm-rst-") {
+            std.sync.Shared.with_mutex(fault) { mut f => f.temp = path.clone() }
+        }
+        fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        std.sys.Fs.close(move fd)?
+        std.sync.Shared.with_mutex(fault) { mut f =>
+            if f.scenario.ends_with("-close") && !f.temp.is_empty() && f.changed.is_empty() {
+                std.sys.Fs.rename(f.replacement, f.temp)?
+                f.changed = f.temp.clone()
+            }
+        }
+    }
+
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } {
+        let text = std.sys.Fs.read_text(path)?
+        std.sync.Shared.with_mutex(fault) { mut f =>
+            if f.scenario == "handoff-bind" && path == f.marker {
+                f.marker_reads += 1
+                if f.marker_reads == 2 {
+                    revoke_in_place(path)?
+                    f.changed = path.clone()
+                }
+            }
+        }
+        text
+    }
+
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.link_os(from, to)?
+        std.sync.Shared.with_mutex(fault) { mut f =>
+            if f.scenario == "first-marker" && from.display_safe().contains("/.btm-rst-") {
+                revoke_in_place(f.marker)?
+                f.changed = f.marker.clone()
+            }
+        }
+    }
+
+    ..
+}
+
+priv layer BoundaryEngine(
+    move fault: std.sync.Shared<std.sync.Mutex<BoundaryFault>>,
+): btm.adapter.sqlite_ffi.SqliteEngine needs { btm.adapter.sqlite_ffi.SqliteEngine, std.sys.Fs } {
+    defer release_boundary_fault(move fault)
+
+    fn open(path: str, mode: btm.adapter.sqlite_ffi.OpenMode, busy_timeout_ms: i32)
+        -> btm.adapter.sqlite_ffi.SqliteConn fails { btm.adapter.sqlite_ffi.SqliteError }
+    {
+        if mode == .ReadWrite {
+            std.sync.Shared.with_mutex(fault) { mut f =>
+                if f.scenario.ends_with("-open") && path == f.temp && f.changed.is_empty() {
+                    if (try std.sys.Fs.rename(f.replacement, path)).is_ok() {
+                        f.changed = path.clone()
+                    }
+                }
+            }
+        }
+        btm.adapter.sqlite_ffi.SqliteEngine.open(path, mode, busy_timeout_ms)?
+    }
+
+    fn probe_exclusive_access(path: str, busy_timeout_ms: i32) -> btm.adapter.sqlite_ffi.WriterProbeOutcome {
+        let result = btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(path, busy_timeout_ms)
+        if result is .Idle {
+            let (scenario, replacement, marker) = std.sync.Shared.with_mutex(fault) { f =>
+                (f.scenario.clone(), f.replacement.clone(), f.marker.clone())
+            }
+            if scenario.ends_with("-probe-db") || scenario.ends_with("-probe-journal") {
+                let dst = if scenario.ends_with("-db") { path.clone() } else { "${path}-journal" }
+                if (try std.sys.Fs.rename(replacement, dst)).is_ok() {
+                    std.sync.Shared.with_mutex(fault) { mut f => f.changed = dst }
+                }
+            } else if scenario.ends_with("-probe-marker") && (try revoke_in_place(marker)).is_ok() {
+                std.sync.Shared.with_mutex(fault) { mut f => f.changed = marker }
+            }
+        }
+        result
+    }
+
+    ..
+}
+
+priv fn exercise_boundary(scenario: str)
+    needs { std.sys.Fs, std.sys.Env, std.test.Asserts, btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { std.sys.IoError, bdev.contract.Error, btm.core.AdapterError, btm.adapter.sqlite_ffi.SqliteError }
+{
+    let tmp = std.r#test.TempDir.with_prefix("btm-boundary-")?
+    defer close_test_temp_dir(move tmp)
+    let src = tmp.join("source.sqlite")?
+    let foreign = tmp.join("replacement.sqlite")?
+    seed_sample_sqlite_db(src, false)?
+    seed_sample_sqlite_db(foreign, false)?
+    {
+        let c = btm.adapter.sqlite_ffi.SqliteEngine.open(foreign, .ReadWrite, 0i32)?
+        defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move c)
+        btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(c, "INSERT INTO orders VALUES(4,'foreign',42);")?
+    }
+    let foreign_bytes = std.sys.Fs.read(foreign)?
+    let foreign_id = stat_bound_file_id(foreign)?
+    let id = "sqlite:local:boundary.db"
+    let fork = "sqlite:fork:boundary"
+    let cp = bdev.contract.CheckpointId.from_str("cp_boundary_01")?
+    let a = mk_owner("owner_boundary_a", "run_boundary_a", .Some("fk_boundary_0001"))
+    let b = mk_owner("owner_boundary_b", "run_boundary_b", .Some("fk_boundary_0002"))
+    let f3 = mk_fence(id, 3, "holder_boundary")
+    let stage = mk_dest(.StagingDir, "stage:boundary:01", id, a, 3)
+    let prior = mk_dest(.SqliteClone, fork, id, a, 3)
+    let next = mk_dest(.SqliteClone, fork, id, b, 4)
+    let st = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+        source_identity: id.clone()
+        source_db_path: src
+        staging_root_dir: tmp.join("staging")?
+        forks_root_dir: tmp.join("forks")?
+        current_generation: 3
+    })?)
+    defer std.sync.Shared.release_mutex(move st)
+    let dest = std.sync.Shared.with_mutex(st) { s => resolve_fork_file_path(s, fork) }
+    let marker = ownership_sidecar_path(dest)
+    let cap_req = btm.core.CaptureRequest {
+        checkpoint_id: cp.clone()
+        source_identity: id.clone()
+        staging_destination: stage.clone()
+        fencing: f3.clone()
+        require_quiesced: false
+    }
+    let fault = std.sync.Shared.new_mutex(BoundaryFault {
+        scenario: scenario.clone()
+        marker: marker.clone()
+        replacement: foreign
+    })
+    defer std.sync.Shared.release_mutex(move fault)
+    if scenario.starts_with("capture") {
+        let fs = std.sync.Shared.share(fault)
+        let engine = std.sync.Shared.share(fault)
+        let db = std.sync.Shared.share(st)
+        let result = provide { BoundaryEngine(move engine), BoundaryFs(move fs), DbAdapter.Sqlite(move db) } {
+            try btm.core.DbAdapter.capture(cap_req)
+        }
+        let changed = std.sync.Shared.with_mutex(fault) { f => f.changed.clone() }
+        assert !changed.is_empty()
+        assert std.sys.Fs.exists(changed)?
+        assert stat_bound_file_id(changed)? == foreign_id
+        assert std.sys.Fs.read(changed)? == foreign_bytes
+        assert !(result is .Ok(.Captured { .. }))
+        return
+    }
+    if scenario.starts_with("staging") {
+        let db = std.sync.Shared.share(st)
+        let art = provide { DbAdapter.Sqlite(move db) } {
+            let .Captured { artifact, .. } = btm.core.DbAdapter.capture(cap_req)? else {
+                std.test.fail_msg("setup capture failed")
+                return
+            }
+            artifact
+        }
+        let .StagedBlob { staging_root_id, relative_path, .. } = art.locator else {
+            std.test.fail_msg("missing staged backup")
+            return
+        }
+        let dir = std.sync.Shared.with_mutex(st) { s => resolve_staging_dir_path(s, staging_root_id) }
+        let path = std.path.normalize("$dir/$relative_path")
+        let claim = ownership_sidecar_path(dir)
+        let original = std.sys.Fs.read(path)?
+        let claim_id = stat_bound_file_id(claim)?
+        std.sync.Shared.with_mutex(fault) { mut f => f.marker = claim.clone() }
+        let engine = std.sync.Shared.share(fault)
+        let cleanup = std.sync.Shared.share(st)
+        let outcome = provide { BoundaryEngine(move engine), DbAdapter.Sqlite(move cleanup) } {
+            btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage.ownership
+                fencing: f3
+            })?
+        }
+        assert outcome is .RefusedForeignOrUnowned { .. }
+        assert std.sync.Shared.with_mutex(fault) { f => f.changed.clone() } == claim
+        assert stat_bound_file_id(claim)? == claim_id
+        assert read_ownership_sidecar(claim)?.ownership_lost
+        assert std.sys.Fs.read(path)? == original
+        return
+    }
+    let first = scenario.starts_with("first")
+    let setup = std.sync.Shared.share(st)
+    let request = provide { DbAdapter.Sqlite(move setup) } {
+        let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(cap_req)? else {
+            std.test.fail_msg("setup capture failed")
+            return
+        }
+        let initial = btm.core.RestoreRequest {
+            checkpoint_id: cp.clone()
+            materialized: materialize_staged_file(st, cp, artifact, "lease_boundary", 3)?
+            destination: prior.clone()
+            fencing: f3.clone()
+            expected_source_identity: id.clone()
+            expected_schema_fingerprint: .Some(schema_fingerprint)
+        }
+        if !first {
+            assert btm.core.DbAdapter.restore_to_disposable(initial)? is .Restored { .. }
+        }
+        btm.core.RestoreRequest {
+            destination: if first { prior.clone() } else { next.clone() }
+            fencing: if first { f3.clone() } else { mk_fence(id, 4, "holder_boundary") }
+            ownership_handoff: if first { .None } else { .Some(btm.core.OwnershipHandoff {
+                previous_ownership: prior.ownership.clone()
+                new_ownership: next.ownership
+                handoff_reason: "test authorization changes"
+            }) }
+            sentinel: .Some(btm.core.IsolationSentinel {
+                sentinel_key: "fork_marker"
+                expected_value: "boundary"
+                source_identity: id.clone()
+                fork_identity: fork
+            })
+            ..initial
+        }
+    }
+    let before = if first { [] } else { std.sys.Fs.read(dest)? }
+    let old_marker = if first { [] } else { std.sys.Fs.read(marker)? }
+    let old_fid = try stat_bound_file_id(marker)
+    if scenario.ends_with("-journal") {
+        std.sys.Fs.write("${dest}-journal", std.bytes.of_str("cold"))?
+    }
+    let fs = std.sync.Shared.share(fault)
+    let engine = std.sync.Shared.share(fault)
+    let db = std.sync.Shared.share(st)
+    let accepted = provide { BoundaryEngine(move engine), BoundaryFs(move fs), DbAdapter.Sqlite(move db) } {
+        if scenario.starts_with("cleanup") {
+            (try btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: prior.ownership
+                fencing: f3
+            })) is .Ok(.Cleaned { .. })
+        } else {
+            (try btm.core.DbAdapter.restore_to_disposable(request)) is .Ok(.Restored { .. })
+        }
+    }
+    let changed = std.sync.Shared.with_mutex(fault) { f => f.changed.clone() }
+    assert !changed.is_empty()
+    if changed == marker {
+        let revoked = read_ownership_sidecar(marker)?
+        assert revoked.ownership_lost
+        assert revoked.pending_commit == first
+        assert revoked.ownership.generation == 3
+        if first {
+            assert std.sys.Fs.exists(dest)?
+            assert revoked.file_id.is_none()
+        } else {
+            assert (try stat_bound_file_id(marker)) == old_fid
+        }
+    } else {
+        assert std.sys.Fs.exists(changed)?
+        assert stat_bound_file_id(changed)? == foreign_id
+        assert std.sys.Fs.read(changed)? == foreign_bytes
+        if !first {
+            assert std.sys.Fs.read(marker)? == old_marker
+        }
+    }
+    if !first && changed != dest {
+        assert std.sys.Fs.read(dest)? == before
+    }
+    assert !accepted
+    assert std.sync.Shared.with_mutex(st) { s => s.current_generation } == 3
+}
+
+test "sqlite boundary: capture refuses replacement before backup" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("capture-close")?
+        exercise_boundary("capture-open")?
+    }
+}
+
+test "sqlite boundary: first sentinel preserves a replacement" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("first-close")?
+        exercise_boundary("first-open")?
+    }
+}
+
+test "sqlite boundary: handoff sentinel preserves a replacement" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("handoff-close")?
+        exercise_boundary("handoff-open")?
+    }
+}
+
+test "sqlite boundary: pending marker cannot clear ownership loss" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("first-marker")?
+    }
+}
+
+test "sqlite boundary: handoff cannot rebind revoked ownership" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("handoff-bind")?
+        exercise_boundary("handoff-probe-marker")?
+    }
+}
+
+test "sqlite boundary: cleanup rechecks main after real idle probe" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("cleanup-probe-db")?
+    }
+}
+
+test "sqlite boundary: cleanup rechecks marker and companions after real idle probe" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("cleanup-probe-marker")?
+        exercise_boundary("cleanup-probe-journal")?
+    }
+}
+
+test "sqlite boundary: handoff rechecks the entire family after real idle probe" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("handoff-probe-db")?
+        exercise_boundary("handoff-probe-journal")?
+    }
+}
+
+test "sqlite boundary: staging cleanup preserves a revoked marker and backup after the probe" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        exercise_boundary("staging-probe-marker")?
+    }
+}

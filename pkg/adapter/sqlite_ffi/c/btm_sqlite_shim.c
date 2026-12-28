@@ -1070,6 +1070,36 @@ static int validate_sqlite_file_family(
     return 0;
 }
 
+/* BEGIN EXCLUSIVE on a WAL database can create an empty -wal, even after
+ * ROLLBACK. Ask the fresh connection's SQLite VFS for the same main-file
+ * exclusion instead. A WAL user holds a shared main-file lock. Use SQLite's
+ * own lock bookkeeping (never a raw fd) and release even a partial lock. */
+static int probe_wal_exclusion(sqlite3 *db, int timeout_ms, int *handled) {
+    sqlite3_file *file = NULL;
+    int rc = sqlite3_file_control(db, "main", SQLITE_FCNTL_FILE_POINTER, &file);
+    if (rc != SQLITE_OK || file == NULL || file->pMethods == NULL) {
+        return SQLITE_IOERR;
+    }
+    unsigned char header[20];
+    rc = file->pMethods->xRead(file, header, sizeof(header), 0);
+    if (rc == SQLITE_IOERR_SHORT_READ) return SQLITE_OK;
+    if (rc != SQLITE_OK) return rc;
+    if (memcmp(header, "SQLite format 3", 16) != 0 || header[18] != 2 || header[19] != 2) {
+        return SQLITE_OK;
+    }
+    *handled = 1;
+    for (int elapsed = 0; ; ++elapsed) {
+        rc = file->pMethods->xLock(file, SQLITE_LOCK_SHARED);
+        if (rc == SQLITE_OK) {
+            rc = file->pMethods->xLock(file, SQLITE_LOCK_EXCLUSIVE);
+        }
+        int unlock_rc = file->pMethods->xUnlock(file, SQLITE_LOCK_NONE);
+        if (unlock_rc != SQLITE_OK) return unlock_rc;
+        if (rc != SQLITE_BUSY || elapsed >= timeout_ms) return rc;
+        sqlite3_sleep(1);
+    }
+}
+
 static BtmSqliteProbeResult probe_lock_internal(
     const uint8_t *path,
     size_t path_len,
@@ -1147,6 +1177,21 @@ static BtmSqliteProbeResult probe_lock_internal(
     }
     sqlite3_wal_autocheckpoint(db, 0);
     sqlite3_busy_timeout(db, busy_timeout_ms < 0 ? 0 : busy_timeout_ms);
+
+    if (exclusive_mode) {
+        int handled = 0;
+        rc = probe_wal_exclusion(db, busy_timeout_ms, &handled);
+        if (handled || rc != SQLITE_OK) {
+            int close_rc = close_db_safely(db);
+            if (close_rc != SQLITE_OK) rc = close_rc;
+            res.rc = res.extended_rc = rc;
+            res.status = rc == SQLITE_OK ? BTM_SQLITE_PROBE_IDLE :
+                (rc == SQLITE_BUSY || rc == SQLITE_LOCKED) ? BTM_SQLITE_PROBE_ACTIVE_WRITER :
+                BTM_SQLITE_PROBE_ERROR;
+            if (rc != SQLITE_OK) res.err_buf = buf_from_cstr(sqlite3_errstr(rc));
+            return res;
+        }
+    }
 
     char *errmsg = NULL;
     if (exclusive_mode) {
@@ -1228,6 +1273,25 @@ BtmSqliteProbeResult btm_sqlite_probe_exclusive(
  * Online Backup API (bounded retries + EXACTLY ONE sqlite3_backup_finish)
  * ============================================================================ */
 
+/* Check the open VFS file as well as the path. A pathname-only check can be
+ * fooled if a different database was opened and the original name put back.
+ * Fail closed on VFSes without HAS_MOVED support. Never close a raw DB fd. */
+static int current_write_target(sqlite3 *db, struct stat *st) {
+    const char *name = sqlite3_db_filename(db, "main");
+    int moved = 1;
+    return name != NULL && name[0] != '\0'
+        && validate_sqlite_file_family(name, strlen(name), 1, 0, NULL) == 0
+        && lstat(name, st) == 0 && S_ISREG(st->st_mode) && st->st_nlink == 1
+        && sqlite3_file_control(db, "main", SQLITE_FCNTL_HAS_MOVED, &moved) == SQLITE_OK
+        && moved == 0;
+}
+
+int32_t btm_sqlite_write_target_matches(uint64_t conn_handle, uint64_t dev, uint64_t ino) {
+    struct stat st;
+    return conn_handle != 0 && current_write_target((sqlite3 *)(uintptr_t)conn_handle, &st)
+        && (uint64_t)st.st_dev == dev && (uint64_t)st.st_ino == ino;
+}
+
 BtmSqliteBackupResult btm_sqlite_backup_conns(
     uint64_t src_handle,
     uint64_t dst_handle,
@@ -1254,6 +1318,12 @@ BtmSqliteBackupResult btm_sqlite_backup_conns(
     int retry_limit = max_retries < 0 ? 0 : max_retries;
     int sleep_ms = retry_sleep_ms < 0 ? 0 : retry_sleep_ms;
 
+    struct stat target;
+    if (!current_write_target(dst_db, &target)) {
+        res.step_rc = res.finish_rc = res.extended_rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("SQLite backup target changed before backup_init");
+        return res;
+    }
     sqlite3_backup *bk = sqlite3_backup_init(dst_db, "main", src_db, "main");
     if (bk == NULL) {
         res.init_ok = 0;
@@ -2221,6 +2291,12 @@ BtmSqliteTextResult btm_sqlite_write_sentinel(
         return res;
     }
 
+    struct stat target;
+    if (!current_write_target((sqlite3 *)(uintptr_t)conn_handle, &target)) {
+        res.rc = res.extended_rc = SQLITE_IOERR;
+        res.err_buf = buf_from_cstr("SQLite sentinel target changed before write");
+        return res;
+    }
     char *ckey = copy_validated_cstr(key, key_len, 0);
     char *cval = copy_validated_cstr(val, val_len, 0);
     char *csrc = copy_validated_cstr(source_id, source_id_len, 0);

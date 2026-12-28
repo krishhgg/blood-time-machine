@@ -1,0 +1,927 @@
+namespace btm.adapter.browser
+
+/// Current schema version for the single durable atomic browser quiescence state file.
+pub const BROWSER_QUIESCENCE_STATE_VERSION: u32 = 1
+
+/// Default bounded wait (milliseconds) when acquiring cross-process quiescence transition locks
+/// for `resume` and `reconcile_after_restart` (`freeze` honors `req.timeout_ms`).
+pub const DEFAULT_QUIESCENCE_LOCK_TIMEOUT_MS: u64 = 5000
+
+/// Single durable atomic quiescence state record persisted on disk under bounded cross-process
+/// `flock` (zero two-file split crash windows!). Combines the frozen
+/// `btm.core.PersistedParticipantRecoveryState` with the freeze-time `freeze_profile_digest`
+/// so freeze, capture-drift detection, resume, and restart reconciliation commit atomically
+/// through a single file.
+@derive(Eq, Show, std.Json)
+pub struct PersistedBrowserQuiescenceRecord {
+    pub version: u32 = BROWSER_QUIESCENCE_STATE_VERSION
+    pub recovery_state: btm.core.PersistedParticipantRecoveryState
+    @std.Json(omit_empty) pub freeze_profile_digest: Option<str> = .None
+}
+
+pub fn PersistedBrowserQuiescenceRecord.validate(
+    rec: PersistedBrowserQuiescenceRecord,
+) fails { btm.core.AdapterError } {
+    if rec.version != BROWSER_QUIESCENCE_STATE_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: rec.recovery_state.participant_id.clone()
+            reason: "unsupported browser quiescence state version ${rec.version}"
+        }
+    }
+    rec.recovery_state.validate()?
+    if rec.recovery_state.participant_kind != .BrowserIngress {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: rec.recovery_state.participant_id.clone()
+            reason: "browser quiescence record must have participant_kind BrowserIngress"
+        }
+    }
+    if rec.freeze_profile_digest is .Some(d) && !bdev.contract.is_valid_digest(d) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: rec.recovery_state.participant_id.clone()
+            reason: "browser quiescence record has invalid freeze_profile_digest"
+        }
+    }
+    if !rec.recovery_state.frozen && rec.freeze_profile_digest.is_some() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: rec.recovery_state.participant_id.clone()
+            reason: "unfrozen browser quiescence record cannot carry dangling freeze_profile_digest"
+        }
+    }
+}
+
+/// Configuration for initializing a `BrowserQuiescenceState`.
+@derive(Eq, Show)
+pub struct QuiescenceConfig {
+    pub participant_id: str
+    pub target_identity: str
+    pub source_profile_path: str
+    pub current_generation: u64
+    pub quiescence_state_path: Option<str> = .None
+    pub lock_timeout_ms: u64 = DEFAULT_QUIESCENCE_LOCK_TIMEOUT_MS
+}
+
+/// Runtime and durable recovery state for `QuiescenceParticipant.Browser`
+/// (`participant_kind() == .BrowserIngress`).
+pub struct QuiescenceState {
+    pub participant_id: str
+    pub target_identity: str
+    pub source_profile_path: str
+    pub quiescence_state_path: Option<str>
+    pub current_generation: u64
+    pub next_token_seq: u64
+    pub frozen: bool
+    pub active_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub freeze_profile_digest: Option<str>
+    pub last_resumed_token: Option<btm.core.QuiescenceRecoveryToken>
+    pub ownership_lost: bool
+    pub active_page_operations: u64
+    pub migration_in_progress: bool
+    pub unavailable: bool
+    pub lock_timeout_ms: u64 = DEFAULT_QUIESCENCE_LOCK_TIMEOUT_MS
+}
+
+/// Validates and initializes a new `BrowserQuiescenceState`.
+pub fn QuiescenceState.new(
+    config: QuiescenceConfig,
+) -> QuiescenceState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !bdev.contract.is_valid_opaque_id(config.participant_id) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.participant_id"
+            reason: "participant_id must be a valid opaque identifier"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(config.target_identity) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.target_identity"
+            reason: "target_identity must be a valid target identity"
+        }
+    }
+    if config.source_profile_path.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.source_profile_path"
+            reason: "source_profile_path must be non-empty"
+        }
+    }
+    if config.current_generation == 0 {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.current_generation"
+            reason: "current_generation must be >= 1"
+        }
+    }
+    if has_untrusted_symlink_component(config.source_profile_path) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.source_profile_path"
+            reason: "source_profile_path '${config.source_profile_path}' traverses a symbolic link"
+        }
+    }
+    let norm_src = std.path.normalize(config.source_profile_path)
+    let norm_state_path: Option<str> = if config.quiescence_state_path is .Some(p) {
+        if p.is_empty() {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "browser_quiescence.quiescence_state_path"
+                reason: "quiescence_state_path cannot be empty when present"
+            }
+        }
+        let qp = std.path.normalize(p)
+        if has_untrusted_symlink_component(qp) || path_aliases_or_overlaps(qp, norm_src) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "browser_quiescence.quiescence_state_path"
+                reason: "quiescence_state_path '$qp' traverses a symlink or overlaps source browser profile"
+            }
+        }
+        .Some(qp)
+    } else {
+        .None
+    }
+    QuiescenceState {
+        participant_id: config.participant_id.clone()
+        target_identity: config.target_identity.clone()
+        source_profile_path: norm_src
+        quiescence_state_path: norm_state_path
+        current_generation: config.current_generation
+        next_token_seq: 1
+        frozen: false
+        active_token: .None
+        freeze_profile_digest: .None
+        last_resumed_token: .None
+        ownership_lost: false
+        active_page_operations: 0
+        migration_in_progress: false
+        unavailable: false
+        lock_timeout_ms: config.lock_timeout_ms
+    }
+}
+
+/// Projects `BrowserQuiescenceState` into the frozen `btm.core.PersistedParticipantRecoveryState`.
+pub fn QuiescenceState.to_persisted_state(
+    st: QuiescenceState,
+) -> btm.core.PersistedParticipantRecoveryState {
+    btm.core.PersistedParticipantRecoveryState {
+        participant_id: st.participant_id.clone()
+        participant_kind: .BrowserIngress
+        target_identity: st.target_identity.clone()
+        persisted_generation: st.current_generation
+        next_token_seq: st.next_token_seq
+        frozen: st.frozen
+        active_token: st.active_token.clone()
+        last_resumed_token: st.last_resumed_token.clone()
+        ownership_lost: st.ownership_lost
+    }
+}
+
+/// Encodes `BrowserQuiescenceState` as a single canonical `PersistedBrowserQuiescenceRecord` JSON.
+pub fn QuiescenceState.to_persisted_json(st: QuiescenceState) -> str {
+    let rec = PersistedBrowserQuiescenceRecord {
+        version: BROWSER_QUIESCENCE_STATE_VERSION
+        recovery_state: st.to_persisted_state()
+        freeze_profile_digest: st.freeze_profile_digest.clone()
+    }
+    std.json.encode(rec)
+}
+
+/// Reconstructs a brand-new post-restart `BrowserQuiescenceState` solely from serialized
+/// `PersistedBrowserQuiescenceRecord` (or raw `PersistedParticipantRecoveryState`) JSON at a
+/// strictly higher generation.
+pub fn QuiescenceState.from_persisted_json(
+    raw_json: str,
+    source_profile_path: str,
+    new_generation: u64,
+    quiescence_state_path: Option<str>,
+) -> QuiescenceState fails { btm.core.AdapterError } {
+    if source_profile_path.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.source_profile_path"
+            reason: "source_profile_path must be non-empty"
+        }
+    }
+    let (snap, freeze_digest): (btm.core.PersistedParticipantRecoveryState, Option<str>) =
+        match try std.json.decode<PersistedBrowserQuiescenceRecord>(raw_json) {
+            .Ok(rec) => {
+                rec.validate()?
+                (rec.recovery_state, rec.freeze_profile_digest)
+            }
+            .Err(_) => {
+                let raw_snap = try {
+                    std.json.decode<btm.core.PersistedParticipantRecoveryState>(raw_json)?
+                } catch {
+                    err => fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: "browser_quiescence_state"
+                        reason: "failed to decode persisted browser quiescence state: $err"
+                    }
+                }
+                raw_snap.validate()?
+                (raw_snap, .None)
+            }
+        }
+    if snap.participant_kind != .BrowserIngress {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: snap.participant_id.clone()
+            reason: "persisted browser quiescence state must have participant_kind BrowserIngress"
+        }
+    }
+    if new_generation <= snap.persisted_generation {
+        fail btm.core.AdapterError.StaleGeneration {
+            target_identity: snap.target_identity.clone()
+            expected: snap.persisted_generation + 1
+            actual: new_generation
+        }
+    }
+    let norm_src = std.path.normalize(source_profile_path)
+    let norm_qp: Option<str> = if quiescence_state_path is .Some(p) {
+        if p.is_empty() {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "browser_quiescence.quiescence_state_path"
+                reason: "quiescence_state_path cannot be empty when present"
+            }
+        }
+        let qp = std.path.normalize(p)
+        if normalized_paths_overlap(qp, norm_src) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "browser_quiescence.quiescence_state_path"
+                reason: "quiescence_state_path '$qp' overlaps live source browser profile"
+            }
+        }
+        .Some(qp)
+    } else {
+        .None
+    }
+    QuiescenceState {
+        participant_id: snap.participant_id
+        target_identity: snap.target_identity
+        source_profile_path: norm_src
+        quiescence_state_path: norm_qp
+        current_generation: new_generation
+        next_token_seq: snap.next_token_seq
+        frozen: snap.frozen
+        active_token: snap.active_token
+        freeze_profile_digest: freeze_digest
+        last_resumed_token: snap.last_resumed_token
+        ownership_lost: snap.ownership_lost
+        active_page_operations: 0
+        migration_in_progress: false
+        unavailable: false
+    }
+}
+
+/// Loads a brand-new post-restart `BrowserQuiescenceState` directly from its single durable
+/// persisted quiescence state file on disk.
+pub fn QuiescenceState.from_persisted_file(
+    quiescence_state_path: str,
+    source_profile_path: str,
+    new_generation: u64,
+) -> QuiescenceState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if has_untrusted_symlink_component(source_profile_path) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.source_profile_path"
+            reason: "source_profile_path '$source_profile_path' traverses a symbolic link"
+        }
+    }
+    if has_untrusted_symlink_component(quiescence_state_path)
+        || path_aliases_or_overlaps(quiescence_state_path, source_profile_path)
+    {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_quiescence.quiescence_state_path"
+            reason: "quiescence_state_path '$quiescence_state_path' traverses a symlink or overlaps source browser profile"
+        }
+    }
+    let raw = try {
+        std.sys.Fs.read_text(quiescence_state_path)?
+    } catch {
+        std.sys.IoError { .. } => fail btm.core.AdapterError.NotFound {
+            resource: quiescence_state_path.clone()
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: quiescence_state_path.clone()
+            reason: "persisted browser quiescence state contains invalid UTF-8"
+        }
+    }
+    QuiescenceState.from_persisted_json(
+        raw,
+        source_profile_path,
+        new_generation,
+        .Some(quiescence_state_path.clone()),
+    )?
+}
+
+/// Bound on-disk quiescence state snapshot read under the cross-process lock.
+priv struct DiskQuiescenceSnapshot {
+    fid: BoundFileId
+    bytes: Vec<u8>
+    record: PersistedBrowserQuiescenceRecord
+}
+
+/// Reads and verifies an existing single quiescence state file on disk (if present). Refuses
+/// symlinks, directories, unreadable/corrupt/foreign files, and records belonging to a
+/// different participant or target without touching the file.
+priv fn read_disk_quiescence_file(
+    path: str,
+    expected_participant_id: str,
+    expected_target_identity: str,
+) -> Option<DiskQuiescenceSnapshot> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if has_untrusted_symlink_component(path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "quiescence_state_path '$path' traverses a symbolic link; refusing access"
+        }
+    }
+    match try std.sys.Fs.lstat(path) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .None
+        .Err(err) => fail btm.core.AdapterError.Unavailable {
+            provider: "browser"
+            reason: "failed lstat on quiescence_state_path '$path': $err"
+        }
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "quiescence_state_path '$path' exists and is not a regular file; refusing overwrite"
+                }
+            }
+        }
+    }
+    let fid = stat_bound_file_id(path)?
+    let raw = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { .. } => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "pre-existing file at quiescence_state_path '$path' is unreadable; refusing overwrite"
+        }
+        std.Malformed { .. } => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "pre-existing file at quiescence_state_path '$path' is not valid UTF-8; refusing overwrite"
+        }
+    }
+    let bytes = std.bytes.of_str(raw)
+    if !file_matches_bound(path, fid, bytes) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "browser_quiescence.read_state"
+            reason: "quiescence_state_path '$path' changed during read; refusing overwrite"
+        }
+    }
+    let record: PersistedBrowserQuiescenceRecord =
+        match try std.json.decode<PersistedBrowserQuiescenceRecord>(raw) {
+            .Ok(rec) => rec
+            .Err(_) => {
+                match try std.json.decode<btm.core.PersistedParticipantRecoveryState>(raw) {
+                    .Ok(rs) => PersistedBrowserQuiescenceRecord {
+                        version: BROWSER_QUIESCENCE_STATE_VERSION
+                        recovery_state: rs
+                        freeze_profile_digest: .None
+                    }
+                    .Err(_) => fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "pre-existing file at quiescence_state_path '$path' is not a valid Time Machine browser quiescence record; refusing to overwrite foreign file"
+                    }
+                }
+            }
+        }
+    if (try record.validate()).is_err()
+        || record.recovery_state.participant_kind != .BrowserIngress
+        || record.recovery_state.participant_id != expected_participant_id
+        || record.recovery_state.target_identity != expected_target_identity
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "pre-existing quiescence file at '$path' belongs to a different participant or target; refusing overwrite"
+        }
+    }
+    .Some(DiskQuiescenceSnapshot { fid, bytes, record })
+}
+
+/// Persists the single atomic `PersistedBrowserQuiescenceRecord` using:
+/// - `create_exclusive_file_bytes_bound` (temp + fsync + no-clobber `hard_link`) on initial creation, OR
+/// - `replace_bound_file_atomic` (bound `(dev, ino)` + exact bytes verified atomic rename) on updates.
+/// Zero two-file split crash windows and zero 0-byte wedged files on crash!
+priv fn commit_single_quiescence_file(
+    state_path_opt: Option<str>,
+    expected_disk: Option<DiskQuiescenceSnapshot>,
+    next_record: PersistedBrowserQuiescenceRecord,
+    source_profile_path: str,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    next_record.validate()?
+    let .Some(path) = state_path_opt else {
+        return
+    }
+    if has_untrusted_symlink_component(path) || path_aliases_or_overlaps(path, source_profile_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "quiescence_state_path '$path' traverses a symlink or overlaps source browser profile"
+        }
+    }
+    if (try std.path.parent(path)) is .Ok(parent_dir) && !parent_dir.is_empty() {
+        try {
+            std.sys.Fs.make_dir_all(parent_dir)?
+        } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "browser_quiescence.mkdir"
+                reason: "failed creating quiescence state directory '$parent_dir': $err"
+            }
+        }
+    }
+    let bytes = std.bytes.of_str(std.json.encode(next_record))
+    match expected_disk {
+        .None => {
+            if create_exclusive_file_bytes_bound(path, bytes)?.is_none() {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "quiescence_state_path '$path' became occupied before initial commit; refusing overwrite"
+                }
+            }
+        }
+        .Some(df) => {
+            let _ = replace_bound_file_atomic(
+                path,
+                source_profile_path,
+                df.fid,
+                df.bytes,
+                bytes,
+            )?
+        }
+    }
+}
+
+/// Helper to read an active freeze profile digest from a persisted single quiescence state file
+/// (used by optional freeze-to-capture verification).
+pub fn read_active_freeze_digest_from_file(
+    quiescence_state_path: str,
+    expected_participant_id: str,
+    expected_target_identity: str,
+) -> Option<(btm.core.QuiescenceRecoveryToken, Option<str>)> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let .Some(df) = read_disk_quiescence_file(
+        quiescence_state_path,
+        expected_participant_id,
+        expected_target_identity,
+    )? else {
+        return .None
+    }
+    if df.record.recovery_state.ownership_lost || !df.record.recovery_state.frozen {
+        return .None
+    }
+    if df.record.recovery_state.active_token is .Some(tok) {
+        return .Some((tok, df.record.freeze_profile_digest))
+    }
+    .None
+}
+
+priv fn release_quiescence_mutex(
+    move s: std.sync.Shared<std.sync.Mutex<QuiescenceState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+/// Real crash-consistent Browser `QuiescenceParticipant` implementation
+/// (`participant_kind() == .BrowserIngress`).
+/// Uses a SINGLE durable atomic quiescence state file under bounded cross-process `flock`
+/// (honoring `req.timeout_ms`, zero two-file split crash windows), atomic temp+fsync+no-clobber
+/// link creation, and strict `ownership_lost` enforcement across `freeze`, `resume`, and
+/// `reconcile_after_restart`.
+pub layer QuiescenceParticipant.Browser(
+    move state: std.sync.Shared<std.sync.Mutex<QuiescenceState>>,
+): btm.core.QuiescenceParticipant needs { std.sys.Fs, std.sys.Clock } {
+    defer release_quiescence_mutex(move state)
+
+    fn participant_id() -> str fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { st => st.participant_id.clone() }
+    }
+
+    fn participant_kind() -> btm.core.BarrierParticipantKind fails { btm.core.AdapterError } {
+        btm.core.BarrierParticipantKind.BrowserIngress
+    }
+
+    fn freeze(
+        req: btm.core.QuiescenceRequest,
+    ) -> btm.core.QuiescenceOutcome fails { btm.core.AdapterError } {
+        req.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            req.fencing.verify_against(st.target_identity, st.current_generation)?
+            if req.participant_id != st.participant_id
+                || req.persisted_intent.participant_kind != .BrowserIngress
+            {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "quiescence request participant mismatch for browser participant '${st.participant_id}'"
+                }
+            }
+            if st.ownership_lost {
+                fail btm.core.AdapterError.OwnershipMismatch {
+                    resource_identity: st.target_identity.clone()
+                    reason: "browser participant '${st.participant_id}' ownership_lost=true; refusing freeze without mutating state or files"
+                }
+            }
+
+            let lock_guard_opt: Option<BoundedLockGuard> = if st.quiescence_state_path is .Some(qp) {
+                match acquire_bounded_lock_within(qp, st.source_profile_path, req.timeout_ms)? {
+                    .Acquired { guard } => .Some(move guard)
+                    .TimedOut { path } => {
+                        return btm.core.QuiescenceOutcome.Unavailable {
+                            reason: "timed out after ${req.timeout_ms}ms waiting for browser quiescence lock '$path'; no state or files were modified"
+                        }
+                    }
+                }
+            } else {
+                .None
+            }
+            defer match move lock_guard_opt {
+                .Some(g) => release_bounded_lock(move g)
+                .None => ()
+            }
+
+            let disk_snap: Option<DiskQuiescenceSnapshot> = if st.quiescence_state_path is .Some(qp) {
+                read_disk_quiescence_file(qp, st.participant_id, st.target_identity)?
+            } else {
+                .None
+            }
+            if disk_snap is .Some(df) {
+                let ds = df.record.recovery_state
+                if ds.ownership_lost {
+                    fail btm.core.AdapterError.OwnershipMismatch {
+                        resource_identity: st.target_identity.clone()
+                        reason: "persisted browser quiescence state has ownership_lost=true; refusing freeze with zero file mutation"
+                    }
+                }
+                if ds.persisted_generation > st.current_generation {
+                    fail btm.core.AdapterError.StaleGeneration {
+                        target_identity: st.target_identity.clone()
+                        expected: ds.persisted_generation
+                        actual: st.current_generation
+                    }
+                }
+                if ds.frozen {
+                    let active_id = if ds.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
+                    return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+                        active_token_id: active_id
+                        reason: "persisted browser quiescence state already holds active freeze token '$active_id'; refusing overwrite"
+                    }
+                }
+                if ds.next_token_seq != st.next_token_seq
+                    || ds.active_token != st.active_token
+                    || ds.last_resumed_token != st.last_resumed_token
+                {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "persisted browser quiescence state on disk diverged from local instance; refusing stale overwrite"
+                    }
+                }
+            }
+            if st.frozen {
+                let active_id = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
+                return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
+                    active_token_id: active_id
+                    reason: "browser participant '${st.participant_id}' is already frozen"
+                }
+            }
+            if st.unavailable {
+                return btm.core.QuiescenceOutcome.Unavailable {
+                    reason: "browser participant '${st.participant_id}' is currently unavailable"
+                }
+            }
+            if st.migration_in_progress {
+                return btm.core.QuiescenceOutcome.RefusedMigrationInProgress {
+                    reason: "browser storage migration is currently in progress"
+                }
+            }
+            if st.active_page_operations > 0 {
+                return btm.core.QuiescenceOutcome.RefusedActiveWork {
+                    active_count: st.active_page_operations
+                    reason: "browser profile has ${st.active_page_operations} active page operation(s) in flight"
+                }
+            }
+
+            // Read and validate the source browser profile twice to confirm stability and
+            // capture a freeze-time profile digest (rejecting symlink escapes or corrupt profiles).
+            let (_, _, digest_first) = match try read_managed_profile_from_disk(st.source_profile_path) {
+                .Ok(res) => res
+                .Err(err) => {
+                    return btm.core.QuiescenceOutcome.Unavailable {
+                        reason: "source browser profile failed freeze preflight: $err"
+                    }
+                }
+            }
+            let (_, _, digest_second) = match try read_managed_profile_from_disk(st.source_profile_path) {
+                .Ok(res) => res
+                .Err(err) => {
+                    return btm.core.QuiescenceOutcome.Unavailable {
+                        reason: "source browser profile became unavailable during freeze verification: $err"
+                    }
+                }
+            }
+            if digest_first != digest_second {
+                return btm.core.QuiescenceOutcome.RefusedActiveWork {
+                    active_count: 1
+                    reason: "source browser profile changed during freeze preflight stability check"
+                }
+            }
+
+            // Issue bounded recovery token ID: qtok_<16-hex>_g<gen>_s<seq>.
+            let seq = st.next_token_seq
+            let pid_digest = btm.core.sha256_str_digest(st.participant_id)
+            let pid_short = pid_digest[7..23]
+            let tok_id = "qtok_${pid_short}_g${st.current_generation}_s$seq"
+            let frozen_at_ms = if req.persisted_intent.created_at_ms <= std.u64.MAX - seq {
+                req.persisted_intent.created_at_ms + seq
+            } else {
+                req.persisted_intent.created_at_ms
+            }
+            let tok = btm.core.QuiescenceRecoveryToken {
+                token_id: tok_id
+                barrier_id: req.barrier_id.clone()
+                participant_id: st.participant_id.clone()
+                participant_kind: .BrowserIngress
+                target_identity: st.target_identity.clone()
+                persisted_intent_id: req.persisted_intent.intent_id.clone()
+                persisted_intent_digest: req.persisted_intent.intent_digest.clone()
+                fencing: req.fencing.clone()
+                frozen_at_ms
+            }
+            tok.validate()?
+
+            let next_record = PersistedBrowserQuiescenceRecord {
+                version: BROWSER_QUIESCENCE_STATE_VERSION
+                recovery_state: btm.core.PersistedParticipantRecoveryState {
+                    participant_id: st.participant_id.clone()
+                    participant_kind: .BrowserIngress
+                    target_identity: st.target_identity.clone()
+                    persisted_generation: st.current_generation
+                    next_token_seq: seq + 1
+                    frozen: true
+                    active_token: .Some(tok.clone())
+                    last_resumed_token: st.last_resumed_token.clone()
+                    ownership_lost: st.ownership_lost
+                }
+                freeze_profile_digest: .Some(digest_first.clone())
+            }
+            commit_single_quiescence_file(
+                st.quiescence_state_path,
+                disk_snap,
+                next_record,
+                st.source_profile_path,
+            )?
+
+            st.next_token_seq = seq + 1
+            st.frozen = true
+            st.active_token = .Some(tok.clone())
+            st.freeze_profile_digest = .Some(digest_first)
+            btm.core.QuiescenceOutcome.Frozen { recovery_token: tok }
+        }
+    }
+
+    fn resume(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            fencing.verify_against(st.target_identity, st.current_generation)?
+            if st.ownership_lost {
+                return btm.core.ResumeOutcome.OwnershipLost {
+                    participant_id: st.participant_id.clone()
+                    reason: "browser participant ownership_lost=true; refusing resume with zero file mutation"
+                }
+            }
+
+            let lock_guard_opt: Option<BoundedLockGuard> = if st.quiescence_state_path is .Some(qp) {
+                match acquire_bounded_lock_within(qp, st.source_profile_path, st.lock_timeout_ms)? {
+                    .Acquired { guard } => .Some(move guard)
+                    .TimedOut { path } => fail btm.core.AdapterError.TransientFailure {
+                        operation: "browser_quiescence.lock_timeout"
+                        reason: "timed out after ${st.lock_timeout_ms}ms waiting for browser quiescence lock '$path' during resume"
+                    }
+                }
+            } else {
+                .None
+            }
+            defer match move lock_guard_opt {
+                .Some(g) => release_bounded_lock(move g)
+                .None => ()
+            }
+
+            let disk_snap: Option<DiskQuiescenceSnapshot> = if st.quiescence_state_path is .Some(qp) {
+                read_disk_quiescence_file(qp, st.participant_id, st.target_identity)?
+            } else {
+                .None
+            }
+            if disk_snap is .Some(df) {
+                let ds = df.record.recovery_state
+                if ds.ownership_lost {
+                    return btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser quiescence state has ownership_lost=true; refusing resume and preserving state file"
+                    }
+                }
+                if ds.persisted_generation > st.current_generation {
+                    fail btm.core.AdapterError.StaleGeneration {
+                        target_identity: st.target_identity.clone()
+                        expected: ds.persisted_generation
+                        actual: st.current_generation
+                    }
+                }
+                if !ds.frozen {
+                    if ds.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                        st.frozen = false
+                        st.active_token = .None
+                        st.freeze_profile_digest = .None
+                        st.last_resumed_token = .Some(prev.clone())
+                        st.next_token_seq = ds.next_token_seq
+                        return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+                    }
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser quiescence state is not frozen under presented token"
+                    }
+                }
+                if ds.active_token != st.active_token {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser active freeze token diverged from local instance"
+                    }
+                }
+                if ds.next_token_seq != st.next_token_seq
+                    || ds.last_resumed_token != st.last_resumed_token
+                {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "persisted browser quiescence state diverged before resume; refusing stale overwrite"
+                    }
+                }
+            }
+
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "frozen browser participant missing active token"
+                    }
+                }
+                if !token.matches_binding(active) || active.fencing.holder_id != fencing.holder_id {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "presented token does not match active browser freeze token '${active.token_id}'"
+                    }
+                }
+                let resumed_tok = active.clone()
+                let next_record = PersistedBrowserQuiescenceRecord {
+                    version: BROWSER_QUIESCENCE_STATE_VERSION
+                    recovery_state: btm.core.PersistedParticipantRecoveryState {
+                        participant_id: st.participant_id.clone()
+                        participant_kind: .BrowserIngress
+                        target_identity: st.target_identity.clone()
+                        persisted_generation: st.current_generation
+                        next_token_seq: st.next_token_seq
+                        frozen: false
+                        active_token: .None
+                        last_resumed_token: .Some(resumed_tok.clone())
+                        ownership_lost: st.ownership_lost
+                    }
+                    freeze_profile_digest: .None
+                }
+                commit_single_quiescence_file(
+                    st.quiescence_state_path,
+                    disk_snap,
+                    next_record,
+                    st.source_profile_path,
+                )?
+
+                st.frozen = false
+                st.active_token = .None
+                st.freeze_profile_digest = .None
+                st.last_resumed_token = .Some(resumed_tok.clone())
+                return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+            }
+            btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                participant_id: st.participant_id.clone()
+                reason: "token does not match active or last-resumed browser freeze token"
+            }
+        }
+    }
+
+    fn reconcile_after_restart(
+        token: btm.core.QuiescenceRecoveryToken,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.ResumeOutcome fails { btm.core.AdapterError } {
+        token.validate()?
+        std.sync.Shared.with_mutex(state) { mut st =>
+            fencing.verify_against(st.target_identity, st.current_generation)?
+            if fencing.generation <= token.fencing.generation {
+                fail btm.core.AdapterError.StaleGeneration {
+                    target_identity: st.target_identity.clone()
+                    expected: token.fencing.generation + 1
+                    actual: fencing.generation
+                }
+            }
+            if st.ownership_lost {
+                return btm.core.ResumeOutcome.OwnershipLost {
+                    participant_id: st.participant_id.clone()
+                    reason: "browser participant ownership_lost=true across restart; preserving state file"
+                }
+            }
+
+            let lock_guard_opt: Option<BoundedLockGuard> = if st.quiescence_state_path is .Some(qp) {
+                match acquire_bounded_lock_within(qp, st.source_profile_path, st.lock_timeout_ms)? {
+                    .Acquired { guard } => .Some(move guard)
+                    .TimedOut { path } => fail btm.core.AdapterError.TransientFailure {
+                        operation: "browser_quiescence.lock_timeout"
+                        reason: "timed out after ${st.lock_timeout_ms}ms waiting for browser quiescence lock '$path' during restart reconciliation"
+                    }
+                }
+            } else {
+                .None
+            }
+            defer match move lock_guard_opt {
+                .Some(g) => release_bounded_lock(move g)
+                .None => ()
+            }
+
+            let disk_snap: Option<DiskQuiescenceSnapshot> = if st.quiescence_state_path is .Some(qp) {
+                read_disk_quiescence_file(qp, st.participant_id, st.target_identity)?
+            } else {
+                .None
+            }
+            if disk_snap is .Some(df) {
+                let ds = df.record.recovery_state
+                if ds.ownership_lost {
+                    return btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser quiescence state has ownership_lost=true; refusing restart reconciliation"
+                    }
+                }
+                if ds.persisted_generation > st.current_generation {
+                    fail btm.core.AdapterError.StaleGeneration {
+                        target_identity: st.target_identity.clone()
+                        expected: ds.persisted_generation
+                        actual: st.current_generation
+                    }
+                }
+                if !ds.frozen {
+                    if ds.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                        st.frozen = false
+                        st.active_token = .None
+                        st.freeze_profile_digest = .None
+                        st.last_resumed_token = .Some(prev.clone())
+                        st.next_token_seq = ds.next_token_seq
+                        return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+                    }
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser quiescence state is not frozen under presented restart token"
+                    }
+                }
+                if ds.active_token != st.active_token {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted browser active freeze token diverged from restarted instance"
+                    }
+                }
+                if ds.next_token_seq != st.next_token_seq
+                    || ds.last_resumed_token != st.last_resumed_token
+                {
+                    fail btm.core.AdapterError.PreconditionFailed {
+                        reason: "persisted browser quiescence state diverged before restart reconciliation"
+                    }
+                }
+            }
+
+            if st.frozen {
+                let .Some(active) = st.active_token else {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "persisted frozen browser participant missing active token"
+                    }
+                }
+                if !token.matches_binding(active) {
+                    return btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                        participant_id: st.participant_id.clone()
+                        reason: "restart token does not match persisted active browser freeze token"
+                    }
+                }
+                let resumed_tok = active.clone()
+                let next_record = PersistedBrowserQuiescenceRecord {
+                    version: BROWSER_QUIESCENCE_STATE_VERSION
+                    recovery_state: btm.core.PersistedParticipantRecoveryState {
+                        participant_id: st.participant_id.clone()
+                        participant_kind: .BrowserIngress
+                        target_identity: st.target_identity.clone()
+                        persisted_generation: st.current_generation
+                        next_token_seq: st.next_token_seq
+                        frozen: false
+                        active_token: .None
+                        last_resumed_token: .Some(resumed_tok.clone())
+                        ownership_lost: st.ownership_lost
+                    }
+                    freeze_profile_digest: .None
+                }
+                commit_single_quiescence_file(
+                    st.quiescence_state_path,
+                    disk_snap,
+                    next_record,
+                    st.source_profile_path,
+                )?
+
+                st.frozen = false
+                st.active_token = .None
+                st.freeze_profile_digest = .None
+                st.last_resumed_token = .Some(resumed_tok.clone())
+                return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
+            }
+            if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
+                return btm.core.ResumeOutcome.AlreadyResumed { token: prev.clone() }
+            }
+            btm.core.ResumeOutcome.StaleOrMismatchedToken {
+                participant_id: st.participant_id.clone()
+                reason: "restart token does not match persisted active or already-reconciled browser token"
+            }
+        }
+    }
+}

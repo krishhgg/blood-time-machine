@@ -342,7 +342,7 @@ BtmSqliteOpenResult btm_sqlite_open(
 
     /* Strictly validate main DB path, ancestor symlinks, and ALL companion files (-wal, -shm,
      * -journal) via lstat BEFORE calling sqlite3_open_v2 (rejecting symlinks, non-regular files,
-     * cross-family inode aliases, hard-linked companions with st_nlink > 1, and in WAL-safe RO
+     * cross-family inode aliases, hard-linked family members, and in WAL-safe RO
      * mode any hot journal or unrecovered non-empty -wal without -shm). */
     {
         const char *comp_reason = NULL;
@@ -739,7 +739,7 @@ static int check_no_untrusted_symlinks_raw(const char *cpath, size_t path_len) {
  *   1. No untrusted symlinks on main DB path or any ancestor directory.
  *   2. Every existing member of {main, -wal, -shm, -journal} is a regular file (S_ISREG).
  *   3. Zero pairwise (st_dev, st_ino) aliases among {main, -wal, -shm, -journal}.
- *   4. Every existing companion (-wal, -shm, -journal) has st_nlink == 1 (never hard-linked to
+ *   4. Every existing member (main, -wal, -shm, -journal) has st_nlink == 1 (never hard-linked to
  *      an unrelated file or another member that SQLite could mmap-overwrite).
  *   5. When `check_unrecovered` is non-zero, refuses hot rollback -journal (fork-isolated 8-byte
  *      magic check) and unrecovered non-empty -wal without -shm.
@@ -914,8 +914,18 @@ static int validate_sqlite_file_family(
         return -1;
     }
 
-    /* Reject unsafe hard-linked companions (st_nlink > 1) so SQLite never mmap-overwrites
-     * or truncates an unrelated hard-linked file via -shm, -wal, or -journal attachment. */
+    /* Reject hard-linked main DBs (st_nlink > 1) and hard-linked companions (st_nlink > 1) so
+     * SQLite can never read a stale main DB separated from its active WAL or mmap-overwrite an
+     * unrelated hard-linked file via -shm, -wal, or -journal attachment. */
+    if (has_m && mst.st_nlink > 1) {
+        free(jpath);
+        free(wpath);
+        free(spath);
+        if (reason_out != NULL) {
+            *reason_out = "SQLite main database file has multiple hard links (st_nlink > 1); refusing access to avoid stale WAL or aliased database reads";
+        }
+        return -1;
+    }
     if (has_w && wst.st_nlink > 1) {
         free(jpath);
         free(wpath);
@@ -2546,7 +2556,8 @@ enum BtmWmErrCode {
     BTM_WM_ERR_SYMLINK = 14,
     BTM_WM_ERR_COMPANION_INVALID = 15,
     BTM_WM_ERR_COMPANION_ALIAS = 16,
-    BTM_WM_ERR_COMPANION_NLINK = 17
+    BTM_WM_ERR_COMPANION_NLINK = 17,
+    BTM_WM_ERR_MAIN_NLINK = 18
 };
 
 typedef struct BtmWatermarkWire {
@@ -2595,6 +2606,7 @@ static const char *wm_err_message(int32_t code) {
         case BTM_WM_ERR_COMPANION_INVALID: return "SQLite companion (-wal/-shm/-journal) is not a readable regular file";
         case BTM_WM_ERR_COMPANION_ALIAS: return "SQLite companion (-wal/-shm/-journal) aliases another member of the database file family";
         case BTM_WM_ERR_COMPANION_NLINK: return "SQLite companion (-wal/-shm/-journal) has multiple hard links (st_nlink > 1)";
+        case BTM_WM_ERR_MAIN_NLINK:      return "SQLite main database file has multiple hard links (st_nlink > 1); refusing watermark read";
         default:                         return "failed reading SQLite write watermark";
     }
 }
@@ -2630,6 +2642,11 @@ static void child_compute_watermark(
         out->err_code = BTM_WM_ERR_MAIN_NOT_REG;
         return;
     }
+    if (lmst.st_nlink > 1) {
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_MAIN_NLINK;
+        return;
+    }
 
     errno = 0;
     int mfd = open(cpath, O_RDONLY | BTM_OPEN_NOFOLLOW);
@@ -2647,6 +2664,12 @@ static void child_compute_watermark(
         close(mfd);
         out->rc = SQLITE_IOERR;
         out->err_code = BTM_WM_ERR_MAIN_NOT_REG;
+        return;
+    }
+    if (mst.st_nlink > 1) {
+        close(mfd);
+        out->rc = SQLITE_IOERR;
+        out->err_code = BTM_WM_ERR_MAIN_NLINK;
         return;
     }
 

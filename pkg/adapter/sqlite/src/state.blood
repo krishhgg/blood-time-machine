@@ -433,7 +433,7 @@ pub fn has_untrusted_symlink_component(path: str) -> bool needs { std.sys.Fs } {
 
 /// Strict preflight validation for a live SQLite database file and its `-wal`/`-shm`/`-journal`
 /// companions BEFORE probing, watermark reading, or opening SQLite. Rejects symlinked DB paths,
-/// symlinked ancestor directories, non-regular companions, and any cross-family `(dev, ino)` alias.
+/// symlinked ancestors, non-regular files, multiple hard links, and cross-family inode aliases.
 pub fn validate_live_source_family(
     db_path: str,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
@@ -458,6 +458,12 @@ pub fn validate_live_source_family(
                     fail btm.core.AdapterError.Unavailable {
                         provider: "sqlite"
                         reason: "SQLite family path '$p' is not a regular file (refusing symlink, directory, or special file)"
+                    }
+                }
+                if st.nlink > 1 {
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "SQLite family path '$p' has multiple hard links (nlink=${st.nlink} > 1); refusing access to avoid stale WAL or aliased database reads"
                     }
                 }
                 if st.file_id() is .Some(fid) {
@@ -652,6 +658,17 @@ pub fn create_exclusive_file_bytes(
     dest_path: str,
     bytes: [u8],
 ) -> ExclusiveCommitResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    match create_exclusive_file_bytes_bound(dest_path, bytes)? {
+        .Some(_) => ExclusiveCommitResult.Committed
+        .None => ExclusiveCommitResult.AlreadyExists
+    }
+}
+
+/// Returns the identity of the file created by this call, or None on collision.
+pub fn create_exclusive_file_bytes_bound(
+    dest_path: str,
+    bytes: [u8],
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if has_untrusted_symlink_component(dest_path) {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "refusing exclusive file creation through symbolic link '$dest_path'"
@@ -659,13 +676,22 @@ pub fn create_exclusive_file_bytes(
     }
     match try std.sys.Fs.open(dest_path, std.sys.OpenHow.ReadWriteCreateNew) {
         .Ok(fd) => {
+            let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+                std.sys.Fs.close_quiet(move fd)
+                fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "cannot stat exclusive file '$dest_path'" }
+            }
+            let .Some(id) = st.file_id() else {
+                std.sys.Fs.close_quiet(move fd)
+                fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "missing identity for '$dest_path'" }
+            }
+            let fid = BoundFileId { dev: id.dev, ino_low: id.low, ino_high: id.high }
             let write_res = try {
                 std.sys.Fs.write_all(fd, bytes)?
                 std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
             }
             if write_res is .Err(io_err) {
                 std.sys.Fs.close_quiet(move fd)
-                let _ = try_remove_temp_file(dest_path)
+                let _ = try_remove_if_file_id(dest_path, fid)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "create_exclusive_file_bytes.write"
                     reason: "failed writing exclusive file '$dest_path': $io_err"
@@ -675,16 +701,16 @@ pub fn create_exclusive_file_bytes(
                 std.sys.Fs.close(move fd)?
             } catch {
                 io_err => {
-                    let _ = try_remove_temp_file(dest_path)
+                    let _ = try_remove_if_file_id(dest_path, fid)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "create_exclusive_file_bytes.close"
                         reason: "failed closing exclusive file '$dest_path': $io_err"
                     }
                 }
             }
-            ExclusiveCommitResult.Committed
+            .Some(fid)
         }
-        .Err(std.sys.IoError { kind: .Exists, .. }) => ExclusiveCommitResult.AlreadyExists
+        .Err(std.sys.IoError { kind: .Exists, .. }) => .None
         .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
             operation: "create_exclusive_file_bytes.open"
             reason: "failed creating exclusive file '$dest_path': $io_err"
@@ -693,16 +719,18 @@ pub fn create_exclusive_file_bytes(
 }
 
 /// Exclusively allocates a new temporary file inside `dir` using kernel `O_CREAT | O_EXCL`
-/// (`OpenHow.ReadWriteCreateNew`) and unpredictable hashed entropy (`Fs.temp_seed`).
+/// (`OpenHow.ReadWriteCreateNew`) and unpredictable hashed entropy (`Fs.temp_seed`), returning
+/// BOTH the allocated path AND its kernel-verified `(dev, ino)` `BoundFileId` captured directly
+/// from `stat_fd(fd)` before closing `fd`.
 /// Rejects symlinks, rejects source-DB aliasing (including device+inode checks on the opened fd),
 /// and NEVER overwrites or deletes pre-existing colliding files.
-pub fn allocate_exclusive_temp_file(
+pub fn allocate_exclusive_temp_file_bound(
     dir: str,
     prefix: str,
     salt: u64,
     source_db_path: str,
     initial_bytes: Option<Vec<u8>>,
-) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+) -> (str, BoundFileId) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let norm_dir = std.path.normalize(dir)
     if has_untrusted_symlink_component(norm_dir) {
         fail btm.core.AdapterError.PreconditionFailed {
@@ -726,16 +754,33 @@ pub fn allocate_exclusive_temp_file(
         }
         match try std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew) {
             .Ok(fd) => {
-                // Verify opened descriptor does not share device+inode with source DB.
-                let fd_alias = match (try std.sys.Fs.stat_fd(fd), src_file_id) {
-                    (.Ok(fs), .Some(src_id)) => fs.file_id() == .Some(src_id)
-                    _ => false
+                // Capture (dev, ino) directly from the opened exclusive descriptor and verify
+                // it does not share device+inode with the live source DB.
+                let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+                let .Ok(fs) = fd_stat_res else {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "failed stating exclusively allocated temp descriptor '$candidate'"
+                    }
                 }
-                if fd_alias {
+                let .Some(raw_fid) = fs.file_id() else {
+                    std.sys.Fs.close_quiet(move fd)
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "filesystem did not report file_id for exclusive temp descriptor '$candidate'"
+                    }
+                }
+                if src_file_id == .Some(raw_fid) {
                     std.sys.Fs.close_quiet(move fd)
                     fail btm.core.AdapterError.PreconditionFailed {
                         reason: "allocated temp descriptor aliases live source SQLite database"
                     }
+                }
+                let bound_fid = BoundFileId {
+                    dev: raw_fid.dev
+                    ino_low: raw_fid.low
+                    ino_high: raw_fid.high
                 }
                 if initial_bytes is .Some(bytes) {
                     let write_res = try {
@@ -744,7 +789,7 @@ pub fn allocate_exclusive_temp_file(
                     }
                     if write_res is .Err(io_err) {
                         std.sys.Fs.close_quiet(move fd)
-                        let _ = try_remove_temp_file(candidate)
+                        let _ = try_remove_if_file_id(candidate, bound_fid)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "allocate_exclusive_temp_file.write"
                             reason: "failed writing exclusive temp file '$candidate': $io_err"
@@ -755,14 +800,14 @@ pub fn allocate_exclusive_temp_file(
                     std.sys.Fs.close(move fd)?
                 } catch {
                     io_err => {
-                        let _ = try_remove_temp_file(candidate)
+                        let _ = try_remove_if_file_id(candidate, bound_fid)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "allocate_exclusive_temp_file.close"
                             reason: "failed closing exclusive temp file '$candidate': $io_err"
                         }
                     }
                 }
-                return candidate
+                return (candidate, bound_fid)
             }
             .Err(std.sys.IoError { kind: .Exists, .. }) => continue
             .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
@@ -775,6 +820,18 @@ pub fn allocate_exclusive_temp_file(
         operation: "allocate_exclusive_temp_file"
         reason: "exhausted exclusive temp file allocation attempts in '$norm_dir'"
     }
+}
+
+/// Convenience wrapper returning only the allocated temp path.
+pub fn allocate_exclusive_temp_file(
+    dir: str,
+    prefix: str,
+    salt: u64,
+    source_db_path: str,
+    initial_bytes: Option<Vec<u8>>,
+) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let (p, _) = allocate_exclusive_temp_file_bound(dir, prefix, salt, source_db_path, initial_bytes)?
+    p
 }
 
 /// Exclusively creates a brand-new sibling rollback backup directory inside `dir` via atomic
@@ -844,24 +901,25 @@ pub fn hard_link_no_clobber(
 
 /// Atomically publishes an exclusively created temp file to `dest_path` without overwriting
 /// any pre-existing file (`link(2)` fails with `EEXIST` if `dest_path` already exists).
-/// Always cleans up `tmp_path` on both success and failure while preserving any existing `dest_path`.
+/// Unlinks `tmp_path` ONLY when its live `(dev, ino)` still matches its pre-link identity.
 pub fn commit_exclusive_new_file(
     tmp_path: str,
     dest_path: str,
 ) -> ExclusiveCommitResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    match try hard_link_no_clobber(tmp_path, dest_path) {
-        .Ok(.Committed) => {
-            let _ = try_remove_temp_file(tmp_path)
-            ExclusiveCommitResult.Committed
+    let tmp_fid = stat_bound_file_id(tmp_path)?
+    let result = try hard_link_no_clobber(tmp_path, dest_path)
+    if !try_remove_if_file_id(tmp_path, tmp_fid) {
+        if result is .Ok(.Committed) {
+            let _ = try_remove_if_file_id(dest_path, tmp_fid)
         }
-        .Ok(.AlreadyExists) => {
-            let _ = try_remove_temp_file(tmp_path)
-            ExclusiveCommitResult.AlreadyExists
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "commit_exclusive_new_file"
+            reason: "cannot safely remove temporary file '$tmp_path'"
         }
-        .Err(err) => {
-            let _ = try_remove_temp_file(tmp_path)
-            fail err.clone()
-        }
+    }
+    match result {
+        .Ok(outcome) => outcome
+        .Err(err) => fail err.clone()
     }
 }
 
@@ -1137,11 +1195,40 @@ pub fn remove_file_if_exists(
     }
 }
 
-/// Best-effort removal of a temporary file created exclusively by this adapter.
-pub fn try_remove_temp_file(path: str) -> bool needs { std.sys.Fs } {
-    match try remove_file_if_exists(path) {
-        .Ok(_) => true
-        .Err(_) => false
+/// Strict typed outcome of identity-verified unlink (`remove_if_file_id_strict`).
+@derive(Eq, Show)
+pub enum RemoveBoundOutcome {
+    Removed
+    AlreadyAbsent
+    InodeMismatch { detail: str }
+    IoFailed { detail: str }
+}
+
+/// Strictly unlinks `path` ONLY if its live `lstat` `(dev, ino)` matches `expected_fid`.
+/// Distinguishes clean removal, absence, foreign inode replacement (never unlinked!), and I/O errors.
+pub fn remove_if_file_id_strict(
+    path: str,
+    expected_fid: BoundFileId,
+) -> RemoveBoundOutcome needs { std.sys.Fs } {
+    match try probe_path_exists_strict(path) {
+        .Ok(false) => return RemoveBoundOutcome.AlreadyAbsent
+        .Ok(true) => ()
+        .Err(err) => return RemoveBoundOutcome.IoFailed { detail: "$err" }
+    }
+    let live_fid = match try stat_bound_file_id(path) {
+        .Ok(fid) => fid
+        .Err(err) => return RemoveBoundOutcome.InodeMismatch {
+            detail: "path '$path' is not a regular file or failed stat ($err); refusing unlink"
+        }
+    }
+    if live_fid != expected_fid {
+        return RemoveBoundOutcome.InodeMismatch {
+            detail: "path '$path' (dev, ino) drifted from pre-bound identity; refusing to unlink foreign replacement"
+        }
+    }
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => RemoveBoundOutcome.Removed
+        .Err(io_err) => RemoveBoundOutcome.IoFailed { detail: "$io_err" }
     }
 }
 
@@ -1151,16 +1238,7 @@ pub fn try_remove_if_file_id(
     path: str,
     expected_fid: BoundFileId,
 ) -> bool needs { std.sys.Fs } {
-    let .Ok(live_fid) = try stat_bound_file_id(path) else {
-        return false
-    }
-    if live_fid != expected_fid {
-        return false
-    }
-    match try std.sys.Fs.remove(path) {
-        .Ok(_) => true
-        .Err(_) => false
-    }
+    remove_if_file_id_strict(path, expected_fid) is .Removed
 }
 
 /// Removes `marker_path` ONLY if it still decodes as our own `pending_commit: true, file_id: .None`

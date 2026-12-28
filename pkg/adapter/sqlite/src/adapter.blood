@@ -30,8 +30,12 @@ priv struct HandoffRollbackCtx {
     rbk_dir: str
     rbk_main: str
     rbk_marker: str
-    rbk_marker_written: bool
+    rbk_marker_fid: Option<BoundFileId>
+    prior_marker_fid: BoundFileId
     prior_marker_bytes: Vec<u8>
+    new_marker_fid: Option<BoundFileId>
+    new_marker_bytes: Vec<u8>
+    source_db_path: str
     prior_main_fid: Option<BoundFileId>
     moved_wal: Option<BoundFileId>
     moved_shm: Option<BoundFileId>
@@ -63,7 +67,7 @@ priv fn verify_and_cleanup_handoff_rollback_dir(
         }
     }
     let expected_names: Set<str> = Set.new()
-    if ctx.rbk_marker_written {
+    if ctx.rbk_marker_fid.is_some() {
         let _ = expected_names.insert("owner.json")
     }
     if ctx.prior_main_fid.is_some() {
@@ -129,8 +133,8 @@ priv fn verify_and_cleanup_handoff_rollback_dir(
             }
         }
     }
-    if ctx.rbk_marker_written {
-        if (try stat_bound_file_id(ctx.rbk_marker)).is_err() {
+    if ctx.rbk_marker_fid is .Some(fid) {
+        if (try stat_bound_file_id(ctx.rbk_marker)) != .Ok(fid) {
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore.rollback_dir_verify_marker_stat"
                 reason: "saved marker '${ctx.rbk_marker}' inside rollback_dir='${ctx.rbk_dir}' is missing or non-regular before discard; preserving rollback_dir intact"
@@ -164,8 +168,8 @@ priv fn verify_and_cleanup_handoff_rollback_dir(
     if ctx.moved_journal is .Some(fid) {
         let _ = try_remove_if_file_id("${ctx.rbk_main}-journal", fid)
     }
-    if ctx.rbk_marker_written {
-        let _ = try_remove_temp_file(ctx.rbk_marker)
+    if ctx.rbk_marker_fid is .Some(fid) {
+        let _ = try_remove_if_file_id(ctx.rbk_marker, fid)
     }
     if !try_remove_empty_dir(ctx.rbk_dir) {
         fail btm.core.AdapterError.TransientFailure {
@@ -290,13 +294,83 @@ priv fn format_incomplete_with_unwind(base_detail: str, unwind_warnings: Vec<str
     "$base_detail; incomplete unwind warnings: [$joined]"
 }
 
-priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std.sys.Fs } {
-    // Clean up our own unpromoted temp file if still present with our exact new_fid.
-    if (try probe_path_exists_strict(ctx.tmp_path)) is .Ok(true) {
-        if (try stat_bound_file_id(ctx.tmp_path)) is .Ok(tfid) && tfid == ctx.new_fid {
-            let _ = try_remove_temp_file(ctx.tmp_path)
+/// The original remains live until the new rollback link is verified. On any failure
+/// the unrecorded rollback entry prevents discard, including collisions at the backup path.
+priv fn move_prior_member(
+    from: str,
+    to: str,
+    fid: BoundFileId,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if hard_link_no_clobber(from, to)? is .AlreadyExists {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.backup_collision"
+            reason: "rollback entry '$to' already exists; preserved '$from'"
         }
     }
+    if (try stat_bound_file_id(to)) != .Ok(fid) || !try_remove_if_file_id(from, fid) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.backup_identity"
+            reason: "cannot safely move '$from' to '$to'; preserving both paths"
+        }
+    }
+}
+
+priv fn marker_matches(
+    path: str,
+    fid: BoundFileId,
+    bytes: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    if has_untrusted_symlink_component(path) || (try stat_bound_file_id(path)) != .Ok(fid) {
+        return false
+    }
+    let .Ok(live) = try std.sys.Fs.read(path) else { return false }
+    live == bytes && (try stat_bound_file_id(path)) == .Ok(fid)
+}
+
+/// Bind the replacement to its exclusive descriptor before rename. A post-rename
+/// path lookup alone could accidentally authorize rollback over a foreign marker.
+priv fn replace_handoff_marker(
+    ctx: HandoffRollbackCtx,
+    expected_fid: BoundFileId,
+    expected_bytes: Vec<u8>,
+    replacement: Vec<u8>,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let (temp, fid) = allocate_exclusive_temp_file_bound(
+        ctx.parent_dir, "btm-marker", 0, ctx.source_db_path, .Some(replacement.clone()),
+    )?
+    if !marker_matches(temp, fid, replacement)
+        || !marker_matches(ctx.marker_path, expected_fid, expected_bytes)
+    {
+        let _ = try_remove_if_file_id(temp, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.marker_changed"
+            reason: "handoff marker identity or contents changed; refusing overwrite"
+        }
+    }
+    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(temp), std.path.OsPath.from_str(ctx.marker_path))) is .Err(err) {
+        let _ = try_remove_if_file_id(temp, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.replace_marker"
+            reason: "failed committing handoff marker: $err"
+        }
+    }
+    fid
+}
+
+priv fn restore_prior_marker(ctx: HandoffRollbackCtx) -> bool needs { std.sys.Fs } {
+    if marker_matches(ctx.marker_path, ctx.prior_marker_fid, ctx.prior_marker_bytes) {
+        return true
+    }
+    let .Some(fid) = ctx.new_marker_fid else { return false }
+    let .Ok(restored_fid) = try replace_handoff_marker(
+        ctx, fid, ctx.new_marker_bytes, ctx.prior_marker_bytes,
+    ) else { return false }
+    marker_matches(ctx.marker_path, restored_fid, ctx.prior_marker_bytes)
+}
+
+priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std.sys.Fs } {
+    // Clean up our own unpromoted temp file if still present with our exact new_fid.
+    let _ = try_remove_if_file_id(ctx.tmp_path, ctx.new_fid)
 
     // 0. If we promoted tmp_path -> dest_path, positively verify dest_path STILL has new_fid
     //    via strict metadata check BEFORE unlinking it so we can never unlink a foreign file!
@@ -421,36 +495,14 @@ priv fn rollback_handoff(ctx: HandoffRollbackCtx) -> RollbackOutcome needs { std
         }
     }
 
-    // Restore exact prior ownership sidecar bytes ONLY if marker_path was modified, then
-    // positively re-read and confirm verbatim byte equality.
-    let marker_already_intact = match try std.sys.Fs.read(ctx.marker_path) {
-        .Ok(cur_bytes) => cur_bytes == ctx.prior_marker_bytes
-        .Err(_) => false
-    }
-    if !marker_already_intact {
-        if (try std.sys.Fs.write_atomic(ctx.marker_path, ctx.prior_marker_bytes)) is .Err(io_err) {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: format_incomplete_with_unwind(
-                    "failed restoring prior ownership sidecar '${ctx.marker_path}': $io_err",
-                    uw,
-                )
-            }
-        }
-        let verified_marker = match try std.sys.Fs.read(ctx.marker_path) {
-            .Ok(b) => b == ctx.prior_marker_bytes
-            .Err(_) => false
-        }
-        if !verified_marker {
-            let uw = unwind_newly_linked_phase1(newly_linked, ctx)
-            return RollbackOutcome.Incomplete {
-                rollback_dir: ctx.rbk_dir.clone()
-                detail: format_incomplete_with_unwind(
-                    "restored ownership sidecar '${ctx.marker_path}' failed post-write byte verification",
-                    uw,
-                )
-            }
+    if !restore_prior_marker(ctx) {
+        let uw = unwind_newly_linked_phase1(newly_linked, ctx)
+        return RollbackOutcome.Incomplete {
+            rollback_dir: ctx.rbk_dir.clone()
+            detail: format_incomplete_with_unwind(
+                "ownership sidecar '${ctx.marker_path}' changed or could not be safely restored",
+                uw,
+            )
         }
     }
 
@@ -566,20 +618,49 @@ priv fn check_integrity_and_schema_ro(
 
 priv fn cleanup_failed_capture_staging(
     tmp_backup_path: str,
+    tmp_backup_fid: Option<BoundFileId>,
     backup_dir: str,
     staging_dir: str,
     staging_dir_existed: bool,
 ) needs { std.sys.Fs } {
-    if !tmp_backup_path.is_empty() {
-        let _ = try_remove_temp_file(tmp_backup_path)
-        let _ = try_remove_temp_file("${tmp_backup_path}-wal")
-        let _ = try_remove_temp_file("${tmp_backup_path}-shm")
-        let _ = try_remove_temp_file("${tmp_backup_path}-journal")
+    if tmp_backup_fid is .Some(fid) {
+        let _ = try_remove_if_file_id(tmp_backup_path, fid)
     }
     let _ = try_remove_empty_dir(backup_dir)
     if !staging_dir_existed {
         let _ = try_remove_empty_dir(staging_dir)
     }
+}
+
+/// Capture creates only db/sqlite_backup_<seq>.sqlite. Inspect both levels before
+/// any SQLite probe (which could itself touch a foreign companion) and before unlink.
+priv fn staging_contents_owned(
+    root: str,
+    files: Vec<OwnedStagingFile>,
+) -> bool needs { std.sys.Fs } {
+    let expected: Set<str> = Set.new()
+    for file in files {
+        if !file.relative_path.starts_with("db/sqlite_backup_") || !file.relative_path.ends_with(".sqlite") {
+            return false
+        }
+        let _ = expected.insert(file.relative_path.clone())
+    }
+    if (try probe_path_exists_strict(root)) is .Ok(false) {
+        return true
+    }
+    let .Ok(entries) = try std.sys.Fs.list(root) else { return false }
+    for ent in entries {
+        if ent.name != "db" || has_untrusted_symlink_component("$root/db") {
+            return false
+        }
+        let .Ok(children) = try std.sys.Fs.list("$root/db") else { return false }
+        for child in children {
+            if !expected.contains("db/${child.name}") {
+                return false
+            }
+        }
+    }
+    true
 }
 
 priv fn check_staging_dir_unowned_contents(
@@ -1307,7 +1388,7 @@ pub layer DbAdapter.Sqlite(
             }
             let tmp_seq = st.next_tmp_seq
             st.next_tmp_seq = tmp_seq + 1
-            let tmp_backup_path = match try allocate_exclusive_temp_file(
+            let (tmp_backup_path, tmp_backup_fid) = match try allocate_exclusive_temp_file_bound(
                 backup_dir,
                 "btm-cap",
                 tmp_seq,
@@ -1316,7 +1397,7 @@ pub layer DbAdapter.Sqlite(
             ) {
                 .Ok(p) => p
                 .Err(err) => {
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     fail err.clone()
                 }
             }
@@ -1331,7 +1412,7 @@ pub layer DbAdapter.Sqlite(
                     btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
                 } catch {
                     err => {
-                        cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                         fail map_ffi_error("capture.open_source", err)
                     }
                 }
@@ -1341,12 +1422,18 @@ pub layer DbAdapter.Sqlite(
                     btm.adapter.sqlite_ffi.SqliteEngine.open(tmp_backup_path, .ReadWrite, 50i32)?
                 } catch {
                     err => {
-                        cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                         fail map_ffi_error("capture.open_dest", err)
                     }
                 }
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move dst_conn)
 
+                // A WAL source can otherwise leave a temporary -shm when SQLite switches
+                // the backup to DELETE mode. Keep its WAL index in memory on this private DB.
+                if (try btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(dst_conn, "PRAGMA locking_mode=EXCLUSIVE;")) is .Err(err) {
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    fail map_ffi_error("capture.configure_dest", err)
+                }
                 btm.adapter.sqlite_ffi.SqliteEngine.backup_connections(
                     src_conn,
                     dst_conn,
@@ -1357,7 +1444,7 @@ pub layer DbAdapter.Sqlite(
             }
 
             if !backup_report.is_complete_success() {
-                cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                 let step_primary = backup_report.step_rc & 255i32
                 let fin_primary = backup_report.finish_rc & 255i32
                 if step_primary == btm.adapter.sqlite_ffi.SQLITE_BUSY
@@ -1390,24 +1477,24 @@ pub layer DbAdapter.Sqlite(
             match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
                 .Idle => ()
                 .ActiveWriter { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
                         reason: "active SQLite writer detected immediately after online backup: $detail"
                     }
                 }
                 .Corrupt { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.CorruptSource {
                         reason: "source SQLite database reported corrupt on post-backup writer probe: $detail"
                     }
                 }
                 .NotFound { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     fail btm.core.AdapterError.NotFound { resource: detail }
                 }
                 .Error { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     fail btm.core.AdapterError.Unavailable {
                         provider: "sqlite"
                         reason: "post-backup SQLite writer probe failed: $detail"
@@ -1420,22 +1507,22 @@ pub layer DbAdapter.Sqlite(
             let wm_after_full = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(st.source_db_path) {
                 .Ok(w) => w
                 .Err(.NotFound { detail, .. }) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     fail btm.core.AdapterError.NotFound { resource: detail }
                 }
                 .Err(.Corrupt { detail, .. }) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.CorruptSource { reason: detail }
                 }
                 .Err(err) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     fail map_ffi_error("capture.read_watermark_after", err)
                 }
             }
             let wm_after = wm_after_full.watermark.clone()
             let digest_after = format_source_content_digest(wm_after_full)
             if wm_after != wm_before || digest_after != digest_before {
-                cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
                     reason: "source SQLite database changed during online backup (change_counter ${wm_before.file_change_counter}->${wm_after.file_change_counter}, wal_commits ${wm_before.wal_commit_frames}->${wm_after.wal_commit_frames})"
@@ -1446,7 +1533,7 @@ pub layer DbAdapter.Sqlite(
             //    on the self-contained temporary backup file BEFORE committing to backup_path.
             let check_res = try check_integrity_and_schema_ro(tmp_backup_path, true)
             let .Ok((_, schema_fp)) = check_res else {
-                cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup failed PRAGMA integrity_check"
                 }
@@ -1454,10 +1541,15 @@ pub layer DbAdapter.Sqlite(
 
             // 5. Compute real SHA-256 over the destination backup bytes.
             let backup_bytes = try {
-                std.sys.Fs.read(tmp_backup_path)?
+                btm.adapter.sqlite_ffi.SqliteEngine.read_file_isolated(
+                    btm.adapter.sqlite_ffi.IsolatedFileTarget {
+                        artifact_path: tmp_backup_path.clone()
+                        forbidden_source_path: st.source_db_path.clone()
+                    },
+                )?
             } catch {
                 err => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "capture.read_backup"
                         reason: "failed to read captured backup '$tmp_backup_path': $err"
@@ -1465,7 +1557,7 @@ pub layer DbAdapter.Sqlite(
                 }
             }
             if !has_sqlite3_header_magic(backup_bytes) {
-                cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup file is empty or missing SQLite 3 header magic"
                 }
@@ -1475,23 +1567,25 @@ pub layer DbAdapter.Sqlite(
 
             // 6. Atomically commit temp backup -> final backup_path WITHOUT overwriting any existing file,
             //    pre-binding tmp_backup_fid BEFORE link(2) so we can never claim or delete a foreign file.
-            let _ = try_remove_temp_file("${tmp_backup_path}-wal")
-            let _ = try_remove_temp_file("${tmp_backup_path}-shm")
-            let _ = try_remove_temp_file("${tmp_backup_path}-journal")
-            let tmp_backup_fid = match try stat_bound_file_id(tmp_backup_path) {
-                .Ok(fid) => fid
-                .Err(err) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, backup_dir, staging_dir, staging_dir_existed)
-                    fail err.clone()
+            if (try stat_bound_file_id(tmp_backup_path)) != .Ok(tmp_backup_fid) {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.verify_temp"
+                    reason: "temporary backup identity changed before publication"
                 }
             }
             match try hard_link_no_clobber(tmp_backup_path, backup_path) {
                 .Ok(.Committed) => {
-                    let _ = try_remove_if_file_id(tmp_backup_path, tmp_backup_fid)
+                    if !try_remove_if_file_id(tmp_backup_path, tmp_backup_fid) {
+                        let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "capture.unlink_temp"
+                            reason: "cannot safely unlink temporary backup '$tmp_backup_path'"
+                        }
+                    }
                 }
                 .Ok(.AlreadyExists) => {
                     let _ = try_remove_if_file_id(tmp_backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "foreign"
@@ -1500,19 +1594,19 @@ pub layer DbAdapter.Sqlite(
                 }
                 .Err(err) => {
                     let _ = try_remove_if_file_id(tmp_backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     fail err.clone()
                 }
             }
             let backup_fid = match try stat_bound_file_id(backup_path) {
                 .Ok(fid) => fid
                 .Err(err) => {
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     fail err.clone()
                 }
             }
             if backup_fid != tmp_backup_fid {
-                cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "capture.published_inode_drift"
                     reason: "staged backup '$backup_path' (dev, ino) drifted from pre-bound temp inode; refusing to claim or delete foreign file"
@@ -1542,7 +1636,7 @@ pub layer DbAdapter.Sqlite(
                 .Ok(.Committed) => ()
                 .Ok(.AlreadyExists) => {
                     let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "foreign"
@@ -1551,7 +1645,7 @@ pub layer DbAdapter.Sqlite(
                 }
                 .Err(err) => {
                     let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
                     fail err.clone()
                 }
             }
@@ -1837,7 +1931,7 @@ pub layer DbAdapter.Sqlite(
             }
             let tmp_seq = st.next_tmp_seq
             st.next_tmp_seq = tmp_seq + 1
-            let tmp_path = allocate_exclusive_temp_file(
+            let (tmp_path, tmp_fid) = allocate_exclusive_temp_file_bound(
                 parent_dir,
                 "btm-rst",
                 tmp_seq,
@@ -1848,14 +1942,14 @@ pub layer DbAdapter.Sqlite(
             // Run strictly SQLITE_OPEN_READONLY PRAGMA integrity_check and canonical schema check on temp file.
             let check_res = try check_integrity_and_schema_ro(tmp_path, true)
             let .Ok((_, actual_schema_fp)) = check_res else {
-                let _ = try_remove_temp_file(tmp_path)
+                let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
                     reason: "restored SQLite backup failed PRAGMA integrity_check"
                 }
             }
             if actual_schema_fp != art_schema {
-                let _ = try_remove_temp_file(tmp_path)
+                let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
                     reason: "restored SQLite schema_fingerprint diverges from artifact metadata"
@@ -1879,10 +1973,7 @@ pub layer DbAdapter.Sqlite(
                     )?
                 }
                 if write_res.is_err() {
-                    let _ = try_remove_temp_file(tmp_path)
-                    let _ = try_remove_temp_file("${tmp_path}-wal")
-                    let _ = try_remove_temp_file("${tmp_path}-shm")
-                    let _ = try_remove_temp_file("${tmp_path}-journal")
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "failed to persist isolation sentinel into disposable SQLite fork"
@@ -1894,10 +1985,7 @@ pub layer DbAdapter.Sqlite(
                     btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(rconn, s.sentinel_key)?
                 }
                 let .Ok(.Some(rec)) = verify_read else {
-                    let _ = try_remove_temp_file(tmp_path)
-                    let _ = try_remove_temp_file("${tmp_path}-wal")
-                    let _ = try_remove_temp_file("${tmp_path}-shm")
-                    let _ = try_remove_temp_file("${tmp_path}-journal")
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "isolation sentinel could not be read back from disposable SQLite fork"
@@ -1907,10 +1995,7 @@ pub layer DbAdapter.Sqlite(
                     || rec.source_identity != s.source_identity
                     || rec.fork_identity != s.fork_identity
                 {
-                    let _ = try_remove_temp_file(tmp_path)
-                    let _ = try_remove_temp_file("${tmp_path}-wal")
-                    let _ = try_remove_temp_file("${tmp_path}-shm")
-                    let _ = try_remove_temp_file("${tmp_path}-journal")
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "read-back isolation sentinel record did not match expected values"
@@ -1919,31 +2004,41 @@ pub layer DbAdapter.Sqlite(
                 sentinel_ok = true
             }
 
-            // Clean any temp journal sidecars before promoting temp DB atomically to dest_path.
-            let _ = try_remove_temp_file("${tmp_path}-wal")
-            let _ = try_remove_temp_file("${tmp_path}-shm")
-            let _ = try_remove_temp_file("${tmp_path}-journal")
+            // Never publish a replacement, or unlink an unrecorded companion.
+            if (try stat_bound_file_id(tmp_path)) != .Ok(tmp_fid) {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "restore.verify_temp"
+                    reason: "temporary restore file identity changed before publication"
+                }
+            }
 
             let marker_path = ownership_sidecar_path(dest_path)
             let final_schema_fp = if req.ownership_handoff is .Some(_) {
                 // Non-destructive, recoverable higher-generation handoff:
-                // 1. Re-verify live marker + (dev, ino), read exact prior marker bytes, stat new_fid,
+                // 1. Bind the live marker identity and bytes, verify the prior database,
                 //    and refuse if the existing fork is actively in use (reader, writer, or WAL conn).
+                let .Ok(prior_marker_fid) = try stat_bound_file_id(marker_path) else {
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                        destination_identity: dest_id.clone()
+                        reason: "cannot bind prior ownership marker before handoff"
+                    }
+                }
                 match try check_live_destination_occupancy(dest_id, dest_path, req.ownership_handoff) {
                     .Ok(.Some(refusal)) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         return refusal
                     }
                     .Ok(.None) => ()
                     .Err(err) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         fail err.clone()
                     }
                 }
                 let prior_sidecar = match try read_ownership_sidecar(marker_path) {
                     .Ok(sc) => sc
                     .Err(_) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "live ownership sidecar marker became unreadable before handoff; preserving prior fork"
@@ -1953,17 +2048,26 @@ pub layer DbAdapter.Sqlite(
                 let prior_marker_bytes = match try std.sys.Fs.read(marker_path) {
                     .Ok(b) => b
                     .Err(err) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.read_prior_marker"
                             reason: "failed reading prior ownership marker bytes for rollback protection: $err"
                         }
                     }
                 }
+                if !marker_matches(marker_path, prior_marker_fid, prior_marker_bytes)
+                    || (try read_ownership_sidecar(marker_path)) != .Ok(prior_sidecar.clone())
+                {
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                        destination_identity: dest_id.clone()
+                        reason: "ownership marker changed while binding handoff"
+                    }
+                }
                 let prior_main_fid = match try stat_bound_file_id(dest_path) {
                     .Ok(fid) => fid
                     .Err(_) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "failed verifying prior fork (dev, ino) before handoff; preserving prior fork"
@@ -1971,23 +2075,17 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 if prior_sidecar.file_id != .Some(prior_main_fid) {
-                    let _ = try_remove_temp_file(tmp_path)
+                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                     return btm.core.RestoreOutcome.RefusedOwnershipLost {
                         destination_identity: dest_id.clone()
                         reason: "prior fork (dev, ino) drifted before handoff backup; refusing handoff"
                     }
                 }
-                let new_fid = match try stat_bound_file_id(tmp_path) {
-                    .Ok(fid) => fid
-                    .Err(err) => {
-                        let _ = try_remove_temp_file(tmp_path)
-                        fail err.clone()
-                    }
-                }
+                let new_fid = tmp_fid
                 match btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(dest_path, 0i32) {
                     .Idle => ()
                     .ActiveWriter { detail, .. } => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: prior_sidecar.ownership.owner.owner_id.clone()
@@ -1995,7 +2093,7 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                     .Corrupt { detail, .. } | .NotFound { detail, .. } | .Error { detail, .. } => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "existing disposable SQLite fork '$dest_id' failed pre-handoff exclusive-access check; preserving prior fork: $detail"
@@ -2016,7 +2114,7 @@ pub layer DbAdapter.Sqlite(
                 ) {
                     .Ok(d) => d
                     .Err(err) => {
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         fail err.clone()
                     }
                 }
@@ -2030,8 +2128,12 @@ pub layer DbAdapter.Sqlite(
                     rbk_dir: rbk_dir.clone()
                     rbk_main: rbk_main.clone()
                     rbk_marker: rbk_marker.clone()
-                    rbk_marker_written: false
+                    rbk_marker_fid: .None
+                    prior_marker_fid
                     prior_marker_bytes: prior_marker_bytes.clone()
+                    new_marker_fid: .None
+                    new_marker_bytes: []
+                    source_db_path: st.source_db_path.clone()
                     prior_main_fid: .None
                     moved_wal: .None
                     moved_shm: .None
@@ -2039,9 +2141,9 @@ pub layer DbAdapter.Sqlite(
                     new_fid
                     promoted_new: false
                 }
-                match try create_exclusive_file_bytes(rbk_marker, prior_marker_bytes) {
-                    .Ok(.Committed) => rbk_ctx.rbk_marker_written = true
-                    .Ok(.AlreadyExists) => {
+                match try create_exclusive_file_bytes_bound(rbk_marker, prior_marker_bytes) {
+                    .Ok(.Some(fid)) => rbk_ctx.rbk_marker_fid = .Some(fid)
+                    .Ok(.None) => {
                         fail fail_handoff_with_rollback(
                             rbk_ctx,
                             "restore.backup_prior_marker",
@@ -2055,149 +2157,31 @@ pub layer DbAdapter.Sqlite(
                         fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_marker", err.clone())
                     }
                 }
-                match try std.sys.Fs.rename(dest_path, rbk_main) {
-                    .Ok(_) => ()
-                    .Err(io_err) => {
-                        fail fail_handoff_with_rollback(
-                            rbk_ctx,
-                            "restore.backup_prior_main",
-                            btm.core.AdapterError.TransientFailure {
-                                operation: "restore.backup_prior_main"
-                                reason: "failed moving prior fork '$dest_path' into rollback backup dir: $io_err"
-                            },
-                        )
-                    }
+                if (try move_prior_member(dest_path, rbk_main, prior_main_fid)) is .Err(err) {
+                    fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_main", err.clone())
                 }
-                // Immediately verify the file we actually moved into rbk_main still has
-                // prior_main_fid! If a foreign replacement appeared right before rename, STOP,
-                // NEVER delete rbk_dir or rbk_main, attempt non-destructive no-clobber link back
-                // while keeping rbk_dir intact, and fail closed naming rollback_dir!
-                match try stat_bound_file_id(rbk_main) {
-                    .Ok(moved_main_fid) => {
-                        if moved_main_fid != prior_main_fid {
-                            let _ = try_remove_if_file_id(tmp_path, new_fid)
-                            let relink_note = match try hard_link_no_clobber(rbk_main, dest_path) {
-                                .Ok(.Committed) => "relinked non-destructively to '$dest_path'"
-                                .Ok(.AlreadyExists) => "left '$dest_path' untouched (already occupied)"
-                                .Err(re_err) => "non-destructive relink skipped ($re_err)"
-                            }
-                            let _ = sync_dir_best_effort(rbk_dir)
-                            let _ = sync_dir_best_effort(parent_dir)
-                            fail btm.core.AdapterError.TransientFailure {
-                                operation: "restore.handoff_moved_main_inode_mismatch"
-                                reason: "moved file '$rbk_main' (dev, ino) does not match prior fork identity (concurrent foreign replacement detected before rename); $relink_note; refusing handoff and preserving unexpected file intact inside rollback_dir='$rbk_dir'"
-                            }
-                        }
-                        rbk_ctx.prior_main_fid = .Some(prior_main_fid)
+                rbk_ctx.prior_main_fid = .Some(prior_main_fid)
+                for suffix in ["-wal", "-shm", "-journal"] {
+                    let from = "$dest_path$suffix"
+                    let present = match try probe_path_exists_strict(from) {
+                        .Ok(b) => b
+                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_companion", err.clone())
                     }
-                    .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, new_fid)
-                        let _ = sync_dir_best_effort(rbk_dir)
-                        let _ = sync_dir_best_effort(parent_dir)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.handoff_moved_main_stat_failed"
-                            reason: "failed verifying moved '$rbk_main' identity after rename ($err); refusing handoff and preserving rollback_dir='$rbk_dir'"
-                        }
+                    if !present {
+                        continue
                     }
-                }
-                let wal_exists = match try probe_path_exists_strict("${dest_path}-wal") {
-                    .Ok(b) => b
-                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_wal", err.clone())
-                }
-                if wal_exists {
-                    let wal_fid = match try stat_bound_file_id("${dest_path}-wal") {
-                        .Ok(fid) => fid
-                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_wal", err.clone())
+                    let fid = match try stat_bound_file_id(from) {
+                        .Ok(f) => f
+                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_companion", err.clone())
                     }
-                    match try std.sys.Fs.rename("${dest_path}-wal", "${rbk_main}-wal") {
-                        .Ok(_) => ()
-                        .Err(io_err) => {
-                            fail fail_handoff_with_rollback(
-                                rbk_ctx,
-                                "restore.backup_prior_wal",
-                                btm.core.AdapterError.TransientFailure {
-                                    operation: "restore.backup_prior_wal"
-                                    reason: "failed moving prior -wal companion for '$dest_path': $io_err"
-                                },
-                            )
-                        }
+                    if (try move_prior_member(from, "$rbk_main$suffix", fid)) is .Err(err) {
+                        fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_companion", err.clone())
                     }
-                    if (try stat_bound_file_id("${rbk_main}-wal")) != .Ok(wal_fid) {
-                        let _ = try_remove_if_file_id(tmp_path, new_fid)
-                        let _ = sync_dir_best_effort(rbk_dir)
-                        let _ = sync_dir_best_effort(parent_dir)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.handoff_moved_wal_inode_mismatch"
-                            reason: "moved companion '${rbk_main}-wal' (dev, ino) drifted from pre-rename identity; refusing handoff and preserving complete backup family intact inside rollback_dir='$rbk_dir'"
-                        }
+                    match suffix {
+                        "-wal" => rbk_ctx.moved_wal = .Some(fid)
+                        "-shm" => rbk_ctx.moved_shm = .Some(fid)
+                        _ => rbk_ctx.moved_journal = .Some(fid)
                     }
-                    rbk_ctx.moved_wal = .Some(wal_fid)
-                }
-                let shm_exists = match try probe_path_exists_strict("${dest_path}-shm") {
-                    .Ok(b) => b
-                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_shm", err.clone())
-                }
-                if shm_exists {
-                    let shm_fid = match try stat_bound_file_id("${dest_path}-shm") {
-                        .Ok(fid) => fid
-                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_shm", err.clone())
-                    }
-                    match try std.sys.Fs.rename("${dest_path}-shm", "${rbk_main}-shm") {
-                        .Ok(_) => ()
-                        .Err(io_err) => {
-                            fail fail_handoff_with_rollback(
-                                rbk_ctx,
-                                "restore.backup_prior_shm",
-                                btm.core.AdapterError.TransientFailure {
-                                    operation: "restore.backup_prior_shm"
-                                    reason: "failed moving prior -shm companion for '$dest_path': $io_err"
-                                },
-                            )
-                        }
-                    }
-                    if (try stat_bound_file_id("${rbk_main}-shm")) != .Ok(shm_fid) {
-                        let _ = try_remove_if_file_id(tmp_path, new_fid)
-                        let _ = sync_dir_best_effort(rbk_dir)
-                        let _ = sync_dir_best_effort(parent_dir)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.handoff_moved_shm_inode_mismatch"
-                            reason: "moved companion '${rbk_main}-shm' (dev, ino) drifted from pre-rename identity; refusing handoff and preserving complete backup family intact inside rollback_dir='$rbk_dir'"
-                        }
-                    }
-                    rbk_ctx.moved_shm = .Some(shm_fid)
-                }
-                let jrn_exists = match try probe_path_exists_strict("${dest_path}-journal") {
-                    .Ok(b) => b
-                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.probe_prior_journal", err.clone())
-                }
-                if jrn_exists {
-                    let jrn_fid = match try stat_bound_file_id("${dest_path}-journal") {
-                        .Ok(fid) => fid
-                        .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.stat_prior_journal", err.clone())
-                    }
-                    match try std.sys.Fs.rename("${dest_path}-journal", "${rbk_main}-journal") {
-                        .Ok(_) => ()
-                        .Err(io_err) => {
-                            fail fail_handoff_with_rollback(
-                                rbk_ctx,
-                                "restore.backup_prior_journal",
-                                btm.core.AdapterError.TransientFailure {
-                                    operation: "restore.backup_prior_journal"
-                                    reason: "failed moving prior -journal companion for '$dest_path': $io_err"
-                                },
-                            )
-                        }
-                    }
-                    if (try stat_bound_file_id("${rbk_main}-journal")) != .Ok(jrn_fid) {
-                        let _ = try_remove_if_file_id(tmp_path, new_fid)
-                        let _ = sync_dir_best_effort(rbk_dir)
-                        let _ = sync_dir_best_effort(parent_dir)
-                        fail btm.core.AdapterError.TransientFailure {
-                            operation: "restore.handoff_moved_journal_inode_mismatch"
-                            reason: "moved companion '${rbk_main}-journal' (dev, ino) drifted from pre-rename identity; refusing handoff and preserving complete backup family intact inside rollback_dir='$rbk_dir'"
-                        }
-                    }
-                    rbk_ctx.moved_journal = .Some(jrn_fid)
                 }
                 if (try sync_dir(rbk_dir)) is .Err(io_err) {
                     fail fail_handoff_with_rollback(
@@ -2226,13 +2210,13 @@ pub layer DbAdapter.Sqlite(
                 match try hard_link_no_clobber(tmp_path, dest_path) {
                     .Ok(.Committed) => {
                         rbk_ctx.promoted_new = true
-                        if (try std.sys.Fs.remove(tmp_path)) is .Err(io_err) {
+                        if !try_remove_if_file_id(tmp_path, tmp_fid) {
                             fail fail_handoff_with_rollback(
                                 rbk_ctx,
                                 "restore.unlink_promoted_tmp",
                                 btm.core.AdapterError.TransientFailure {
                                     operation: "restore.unlink_promoted_tmp"
-                                    reason: "failed unlinking temporary handoff link '$tmp_path' after hard_link: $io_err"
+                                    reason: "failed unlinking temporary handoff link '$tmp_path' after hard_link: identity changed or unlink failed"
                                 },
                             )
                         }
@@ -2241,7 +2225,7 @@ pub layer DbAdapter.Sqlite(
                         // Another process created a file at dest_path during the vacancy window!
                         // Do NOT overwrite or unlink dest_path, do NOT attach prior companions,
                         // unlink only our own unpromoted tmp_path, and preserve rollback_dir intact!
-                        let _ = try_remove_temp_file(tmp_path)
+                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.handoff_dest_occupied_during_promote"
                             reason: "concurrent foreign file appeared at '$dest_path' during handoff promotion; refusing to overwrite foreign file and preserving prior fork backup intact at rollback_dir='$rbk_dir'"
@@ -2261,19 +2245,32 @@ pub layer DbAdapter.Sqlite(
                         },
                     )
                 }
-                if (try write_ownership_sidecar_atomic(
-                    marker_path,
-                    OwnershipSidecar {
-                        version: OWNERSHIP_SIDECAR_VERSION
-                        ownership: req.destination.ownership.clone()
-                        ownership_lost: false
-                        cleanup_attempts: 0
-                        pending_commit: false
-                        file_id: .Some(new_fid)
-                        owned_staging_files: []
-                    },
-                )) is .Err(err) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.write_handoff_marker", err.clone())
+                if (try stat_bound_file_id(dest_path)) != .Ok(new_fid) {
+                    fail fail_handoff_with_rollback(rbk_ctx, "restore.verify_promotion", btm.core.AdapterError.TransientFailure {
+                        operation: "restore.verify_promotion"
+                        reason: "promoted file identity changed before marker publication"
+                    })
+                }
+                let new_marker = OwnershipSidecar {
+                    ownership: req.destination.ownership.clone()
+                    file_id: .Some(new_fid)
+                }
+                if (try new_marker.validate()) is .Err(err) {
+                    fail fail_handoff_with_rollback(rbk_ctx, "restore.validate_marker", err.clone())
+                }
+                rbk_ctx.new_marker_bytes = std.bytes.of_str(std.json.encode(new_marker))
+                let marker_fid = match try replace_handoff_marker(
+                    rbk_ctx, prior_marker_fid, prior_marker_bytes, rbk_ctx.new_marker_bytes,
+                ) {
+                    .Ok(fid) => fid
+                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.write_handoff_marker", err.clone())
+                }
+                rbk_ctx.new_marker_fid = .Some(marker_fid)
+                if (try sync_dir(parent_dir)) is .Err(err) {
+                    fail fail_handoff_with_rollback(rbk_ctx, "restore.sync_marker", btm.core.AdapterError.TransientFailure {
+                        operation: "restore.sync_marker"
+                        reason: "failed syncing updated marker: $err"
+                    })
                 }
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
@@ -2379,20 +2376,17 @@ pub layer DbAdapter.Sqlite(
 
                 // 5. All post-promote checks passed: re-verify EVERY entry inside rollback_dir
                 //    against its recorded prior (dev, ino) & marker bytes BEFORE discarding!
+                if !marker_matches(marker_path, marker_fid, rbk_ctx.new_marker_bytes) {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.handoff_marker_drift"
+                        reason: "ownership marker replaced after publication; preserving rollback_dir='$rbk_dir'"
+                    }
+                }
                 verify_and_cleanup_handoff_rollback_dir(rbk_ctx)?
                 let _ = sync_dir_best_effort(parent_dir)
                 f_schema
             } else {
                 // First-time restore:
-                // 1. Pre-bind tmp_fid from the verified temporary DB BEFORE publication so we can
-                //    NEVER claim a foreign replacement inode or unlink a foreign file at dest_path!
-                let tmp_fid = match try stat_bound_file_id(tmp_path) {
-                    .Ok(fid) => fid
-                    .Err(err) => {
-                        let _ = try_remove_temp_file(tmp_path)
-                        fail err.clone()
-                    }
-                }
                 let wal_p = match try probe_path_exists_strict("${dest_path}-wal") {
                     .Ok(b) => b
                     .Err(err) => {
@@ -2453,13 +2447,13 @@ pub layer DbAdapter.Sqlite(
                 // 3. Publish via no-clobber hard_link(2) and unlink tmp_path ONLY if tmp_fid matches.
                 match try hard_link_no_clobber(tmp_path, dest_path) {
                     .Ok(.Committed) => {
-                        if (try std.sys.Fs.remove(tmp_path)) is .Err(io_err) {
+                        if !try_remove_if_file_id(tmp_path, tmp_fid) {
                             if try_remove_if_file_id(dest_path, tmp_fid) {
                                 let _ = try_remove_own_pending_marker(marker_path, req.destination.ownership)
                             }
                             fail btm.core.AdapterError.TransientFailure {
                                 operation: "restore.first_unlink_tmp"
-                                reason: "failed removing temporary restore link '$tmp_path' after hard_link: $io_err"
+                                reason: "failed removing temporary restore link '$tmp_path' after hard_link: identity changed or unlink failed"
                             }
                         }
                     }
@@ -2512,11 +2506,6 @@ pub layer DbAdapter.Sqlite(
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
                     let removed_ours = try_remove_if_file_id(dest_path, tmp_fid)
-                    if removed_ours {
-                        let _ = try_remove_temp_file("${dest_path}-wal")
-                        let _ = try_remove_temp_file("${dest_path}-shm")
-                        let _ = try_remove_temp_file("${dest_path}-journal")
-                    }
                     let _ = try_remove_own_pending_marker(marker_path, req.destination.ownership)
                     if !removed_ours {
                         fail btm.core.AdapterError.TransientFailure {
@@ -2531,11 +2520,6 @@ pub layer DbAdapter.Sqlite(
                 }
                 if f_schema != art_schema {
                     let removed_ours = try_remove_if_file_id(dest_path, tmp_fid)
-                    if removed_ours {
-                        let _ = try_remove_temp_file("${dest_path}-wal")
-                        let _ = try_remove_temp_file("${dest_path}-shm")
-                        let _ = try_remove_temp_file("${dest_path}-journal")
-                    }
                     let _ = try_remove_own_pending_marker(marker_path, req.destination.ownership)
                     if !removed_ours {
                         fail btm.core.AdapterError.TransientFailure {
@@ -2561,12 +2545,7 @@ pub layer DbAdapter.Sqlite(
                         _ => false
                     }
                     if !sent_matches {
-                        let removed_ours = try_remove_if_file_id(dest_path, tmp_fid)
-                        if removed_ours {
-                            let _ = try_remove_temp_file("${dest_path}-wal")
-                            let _ = try_remove_temp_file("${dest_path}-shm")
-                            let _ = try_remove_temp_file("${dest_path}-journal")
-                        }
+                        let _ = try_remove_if_file_id(dest_path, tmp_fid)
                         let _ = try_remove_own_pending_marker(marker_path, req.destination.ownership)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_post_publish_sentinel_drift"
@@ -2619,11 +2598,7 @@ pub layer DbAdapter.Sqlite(
                 ) {
                     .Ok(_) => ()
                     .Err(err) => {
-                        if try_remove_if_file_id(dest_path, tmp_fid) {
-                            let _ = try_remove_temp_file("${dest_path}-wal")
-                            let _ = try_remove_temp_file("${dest_path}-shm")
-                            let _ = try_remove_temp_file("${dest_path}-journal")
-                        }
+                        let _ = try_remove_if_file_id(dest_path, tmp_fid)
                         let _ = try_remove_own_pending_marker(marker_path, req.destination.ownership)
                         fail err.clone()
                     }
@@ -2905,6 +2880,18 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
+                let .Ok(marker_fid) = try stat_bound_file_id(marker_path) else {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "cannot verify staging marker identity"
+                    }
+                }
+                if !staging_contents_owned(target_path, sidecar.owned_staging_files) {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "unexpected or unreadable staging entry under '$target_path'; preserving all files"
+                    }
+                }
                 for entry in sidecar.owned_staging_files {
                     let full_file = std.path.normalize("${target_path}/${entry.relative_path}")
                     if has_untrusted_symlink_component(full_file)
@@ -3031,49 +3018,46 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
-                let del_res = try {
-                    for entry in sidecar.owned_staging_files {
-                        let full_file = std.path.normalize("${target_path}/${entry.relative_path}")
-                        remove_file_if_exists(full_file)?
-                        remove_sqlite_wal_sidecars(full_file)?
-                        if (try std.path.parent(full_file)) is .Ok(sub_dir)
-                            && !sub_dir.is_empty()
-                            && sub_dir != target_path
-                        {
-                            let _ = try_remove_empty_dir(sub_dir)
-                        }
+                if !staging_contents_owned(target_path, sidecar.owned_staging_files)
+                    || (try stat_bound_file_id(marker_path)) != .Ok(marker_fid)
+                    || (try read_ownership_sidecar(marker_path)) != .Ok(sidecar.clone())
+                {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "staging contents or marker changed during cleanup preflight"
                     }
-                    let _ = try_remove_empty_dir(target_path)
-                    remove_file_if_exists(marker_path)?
                 }
-                if del_res is .Err(io_err) {
-                    return btm.core.CleanupOutcome.TransientFailure {
-                        record: btm.core.UnresolvedCleanupRecord {
-                            resource_kind: sidecar.ownership.resource_kind
+                for entry in sidecar.owned_staging_files {
+                    let full_file = std.path.normalize("$target_path/${entry.relative_path}")
+                    match remove_if_file_id_strict(full_file, entry.file_id) {
+                        .Removed | .AlreadyAbsent => ()
+                        .InodeMismatch { detail } => return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                             resource_identity: rid.clone()
-                            owner: sidecar.ownership.owner.clone()
-                            generation: sidecar.ownership.generation
-                            reason: "transient filesystem error during owned SQLite staging cleanup: $io_err"
-                            cause: .TransientFailure {
-                                retryable: true
-                                retry_count: req.attempt_number
+                            reason: detail.clone()
+                        }
+                        .IoFailed { detail } => return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: sidecar.ownership.resource_kind
+                                resource_identity: rid.clone()
+                                owner: sidecar.ownership.owner.clone()
+                                generation: sidecar.ownership.generation
+                                reason: detail.clone()
+                                cause: .TransientFailure { retryable: true, retry_count: req.attempt_number }
                             }
                         }
                     }
                 }
-                let _ = st.staged_dirs.remove(rid)
-                if path_present_or_dangling(target_path) {
-                    return btm.core.CleanupOutcome.OwnershipLost {
-                        record: btm.core.UnresolvedCleanupRecord {
-                            resource_kind: sidecar.ownership.resource_kind
-                            resource_identity: rid.clone()
-                            owner: sidecar.ownership.owner.clone()
-                            generation: sidecar.ownership.generation
-                            reason: "removed recorded owned staging artifacts and marker, but preserved unexpected foreign entries inside '$target_path'"
-                            cause: .OwnershipLost { requires_operator_reclaim: true }
-                        }
+                let _ = try_remove_empty_dir("$target_path/db")
+                let _ = try_remove_empty_dir(target_path)
+                if (try probe_path_exists_strict(target_path)) != .Ok(false)
+                    || !try_remove_if_file_id(marker_path, marker_fid)
+                {
+                    return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                        resource_identity: rid.clone()
+                        reason: "staging directory still present or marker changed; preserving remaining entries"
                     }
                 }
+                let _ = st.staged_dirs.remove(rid)
                 let _ = st.cleaned_history.insert(rid.clone())
                 return btm.core.CleanupOutcome.Cleaned {
                     resource_identity: rid.clone()

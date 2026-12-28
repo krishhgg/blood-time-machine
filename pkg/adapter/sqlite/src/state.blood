@@ -88,6 +88,18 @@ pub struct BoundFreezeWatermark {
     pub token: btm.core.QuiescenceRecoveryToken
     pub watermark: btm.adapter.sqlite_ffi.WriteWatermark
     pub content_digest: str
+    @std.Json(omit_empty) pub recovery_state_path: Option<str> = .None
+}
+
+/// Explicit pruning policy when committing a new `BoundFreezeWatermark` entry into the ledger.
+@derive(Eq, Show)
+pub enum WatermarkPrunePolicy {
+    None
+    StrictlyLowerGeneration { max_gen_exclusive: u64 }
+    OwnedRecoveryOrLowerGeneration {
+        current_generation: u64
+        recovery_state_path: str
+    }
 }
 
 /// Persisted map of active freeze watermarks keyed by `token_id`.
@@ -544,6 +556,15 @@ pub fn canonicalize_with_existing_ancestor(path: str) -> str needs { std.sys.Fs 
     std.path.normalize(rebuilt)
 }
 
+/// Canonicalizes an optional filesystem path (even before the leaf exists) for durable equality checks.
+pub fn canonical_optional_path(path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    if path is .Some(p) {
+        .Some(canonicalize_with_existing_ancestor(p))
+    } else {
+        .None
+    }
+}
+
 /// Resolves the on-disk path for an existing database identity (source or restored fork).
 pub fn resolve_existing_db_path(
     st: AdapterState,
@@ -692,7 +713,11 @@ pub fn create_exclusive_file_bytes(
     }
 }
 
-/// Returns the identity of the file created by this call, or None on collision.
+/// Atomically creates a brand-new regular file at `dest_path` by writing and syncing the full
+/// payload into an exclusive hidden sibling temp file first (`O_CREAT | O_EXCL`), then publishing
+/// via no-clobber `hard_link(2)` and identity-checked temp unlink so a crash (`kill -9`),
+/// `stat_fd` failure, or write error can NEVER leave a 0-byte or partial file at `dest_path`.
+/// Returns `Some(fid)` on commit, or `None` without modifying anything if `dest_path` already exists.
 pub fn create_exclusive_file_bytes_bound(
     dest_path: str,
     bytes: [u8],
@@ -702,46 +727,130 @@ pub fn create_exclusive_file_bytes_bound(
             reason: "refusing exclusive file creation through symbolic link '$dest_path'"
         }
     }
-    match try std.sys.Fs.open(dest_path, std.sys.OpenHow.ReadWriteCreateNew) {
-        .Ok(fd) => {
-            let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
-                std.sys.Fs.close_quiet(move fd)
-                fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "cannot stat exclusive file '$dest_path'" }
+    if probe_path_exists_strict(dest_path)? {
+        return .None
+    }
+    let norm_dest = std.path.normalize(dest_path)
+    let parent_dir = match try std.path.parent(norm_dest) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+    if has_untrusted_symlink_component(parent_dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing exclusive file creation inside symbolic link directory '$parent_dir'"
+        }
+    }
+
+    let allocated: Option<(str, BoundFileId)> = .None
+    for attempt in 0u64..32u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed("btm-excl")
+        let tag = btm.core.sha256_str_digest("btm.sqlite.excl_file.v1|$norm_dest|$pid|$seed|$attempt")
+        let token = tag[7..27]
+        let candidate = std.path.normalize("${parent_dir}/.btm-excl-${token}.tmp")
+        if has_untrusted_symlink_component(candidate) || paths_alias_on_disk(candidate, norm_dest) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "temporary file path '$candidate' traverses a symlink or aliases '$norm_dest'"
             }
-            let .Some(id) = st.file_id() else {
-                std.sys.Fs.close_quiet(move fd)
-                fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "missing identity for '$dest_path'" }
-            }
-            let fid = BoundFileId { dev: id.dev, ino_low: id.low, ino_high: id.high }
-            let write_res = try {
-                std.sys.Fs.write_all(fd, bytes)?
-                std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
-            }
-            if write_res is .Err(io_err) {
-                std.sys.Fs.close_quiet(move fd)
-                let _ = try_remove_if_file_id(dest_path, fid)
-                fail btm.core.AdapterError.TransientFailure {
-                    operation: "create_exclusive_file_bytes.write"
-                    reason: "failed writing exclusive file '$dest_path': $io_err"
-                }
-            }
-            try {
-                std.sys.Fs.close(move fd)?
-            } catch {
-                io_err => {
-                    let _ = try_remove_if_file_id(dest_path, fid)
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "create_exclusive_file_bytes.close"
-                        reason: "failed closing exclusive file '$dest_path': $io_err"
+        }
+        match try std.sys.Fs.open(candidate, std.sys.OpenHow.ReadWriteCreateNew) {
+            .Ok(fd) => {
+                let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+                let .Ok(st) = fd_stat_res else {
+                    std.sys.Fs.close_quiet(move fd)
+                    if !is_symlink_path(candidate) {
+                        match try std.sys.Fs.remove(candidate) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "cannot stat exclusive temp file '$candidate' for '$dest_path'"
                     }
                 }
+                let .Some(id) = st.file_id() else {
+                    std.sys.Fs.close_quiet(move fd)
+                    if !is_symlink_path(candidate) {
+                        match try std.sys.Fs.remove(candidate) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
+                    fail btm.core.AdapterError.Unavailable {
+                        provider: "sqlite"
+                        reason: "missing identity for exclusive temp file '$candidate'"
+                    }
+                }
+                let fid = BoundFileId { dev: id.dev, ino_low: id.low, ino_high: id.high }
+                let write_res = try {
+                    std.sys.Fs.write_all(fd, bytes)?
+                    std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+                }
+                if write_res is .Err(io_err) {
+                    std.sys.Fs.close_quiet(move fd)
+                    let _ = try_remove_if_file_id(candidate, fid)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "create_exclusive_file_bytes.write"
+                        reason: "failed writing exclusive temp file '$candidate' for '$dest_path': $io_err"
+                    }
+                }
+                try {
+                    std.sys.Fs.close(move fd)?
+                } catch {
+                    io_err => {
+                        let _ = try_remove_if_file_id(candidate, fid)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "create_exclusive_file_bytes.close"
+                            reason: "failed closing exclusive temp file '$candidate' for '$dest_path': $io_err"
+                        }
+                    }
+                }
+                allocated = .Some((candidate, fid))
+                break
             }
-            .Some(fid)
+            .Err(std.sys.IoError { kind: .Exists, .. }) => continue
+            .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+                operation: "create_exclusive_file_bytes.open"
+                reason: "failed creating exclusive temp file '$candidate' for '$dest_path': $io_err"
+            }
         }
-        .Err(std.sys.IoError { kind: .Exists, .. }) => .None
-        .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+    }
+    let .Some((tmp_path, tmp_fid)) = allocated else {
+        fail btm.core.AdapterError.TransientFailure {
             operation: "create_exclusive_file_bytes.open"
-            reason: "failed creating exclusive file '$dest_path': $io_err"
+            reason: "exhausted exclusive temp file allocation attempts in '$parent_dir'"
+        }
+    }
+    let payload: Vec<u8> = []
+    for b in bytes {
+        payload.push(b)
+    }
+    if !file_matches_bound(tmp_path, tmp_fid, payload) {
+        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_file_bytes.verify_temp"
+            reason: "temporary file '$tmp_path' drifted before publication to '$dest_path'"
+        }
+    }
+    match try hard_link_no_clobber(tmp_path, norm_dest) {
+        .Ok(.Committed) => {
+            if !try_remove_if_file_id(tmp_path, tmp_fid) {
+                let _ = try_remove_if_file_id(norm_dest, tmp_fid)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "create_exclusive_file_bytes.unlink_temp"
+                    reason: "cannot safely remove temporary file '$tmp_path' after linking '$dest_path'"
+                }
+            }
+            let _ = sync_dir_best_effort(parent_dir)
+            .Some(tmp_fid)
+        }
+        .Ok(.AlreadyExists) => {
+            let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+            .None
+        }
+        .Err(err) => {
+            let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+            fail err.clone()
         }
     }
 }
@@ -787,6 +896,12 @@ pub fn allocate_exclusive_temp_file_bound(
                 let fd_stat_res = try std.sys.Fs.stat_fd(fd)
                 let .Ok(fs) = fd_stat_res else {
                     std.sys.Fs.close_quiet(move fd)
+                    if !is_symlink_path(candidate) {
+                        match try std.sys.Fs.remove(candidate) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
                     fail btm.core.AdapterError.Unavailable {
                         provider: "sqlite"
                         reason: "failed stating exclusively allocated temp descriptor '$candidate'"
@@ -794,6 +909,12 @@ pub fn allocate_exclusive_temp_file_bound(
                 }
                 let .Some(raw_fid) = fs.file_id() else {
                     std.sys.Fs.close_quiet(move fd)
+                    if !is_symlink_path(candidate) {
+                        match try std.sys.Fs.remove(candidate) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
                     fail btm.core.AdapterError.Unavailable {
                         provider: "sqlite"
                         reason: "filesystem did not report file_id for exclusive temp descriptor '$candidate'"
@@ -1166,14 +1287,14 @@ pub fn validate_persistence_target(
 }
 
 /// Persists a `BoundFreezeWatermark` entry safely for `entry.token.token_id`, optionally pruning
-/// orphaned/superseded entries for the same `(participant_id, target_identity)` up to
-/// `prune_max_generation` in the same identity-bound atomic write. Refuses symlinks, source-DB
-/// aliases, peer recovery aliases, and pre-existing unrelated files.
+/// orphaned/superseded entries for the same `(participant_id, target_identity)` according to
+/// `prune_policy` in the same identity-bound atomic write. Refuses symlinks, source-DB aliases,
+/// peer recovery aliases, and pre-existing unrelated files.
 pub fn upsert_bound_freeze_watermark_reconciled(
     store_path: str,
     entry: BoundFreezeWatermark,
     guard: PersistenceGuard,
-    prune_max_generation: Option<u64>,
+    prune_policy: WatermarkPrunePolicy,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     entry.token.validate()?
     validate_persistence_target(store_path, guard)?
@@ -1211,20 +1332,40 @@ pub fn upsert_bound_freeze_watermark_reconciled(
             }
         }
     }
-    if prune_max_generation is .Some(max_gen) {
-        let stale_keys: Vec<str> = []
-        for k in store.entries.keys_view() {
-            if store.entries.lookup(k) is .Some(existing)
-                && existing.token.participant_id == entry.token.participant_id
-                && existing.token.target_identity == entry.token.target_identity
-                && existing.token.fencing.generation <= max_gen
-            {
-                stale_keys.push(k.clone())
+    let stale_keys: Vec<str> = []
+    match prune_policy {
+        .None => ()
+        .StrictlyLowerGeneration { max_gen_exclusive } => {
+            for k in store.entries.keys_view() {
+                if store.entries.lookup(k) is .Some(existing)
+                    && existing.token.participant_id == entry.token.participant_id
+                    && existing.token.target_identity == entry.token.target_identity
+                    && existing.token.fencing.generation < max_gen_exclusive
+                {
+                    stale_keys.push(k.clone())
+                }
             }
         }
-        for sk in stale_keys {
-            let _ = store.entries.remove(sk)
+        .OwnedRecoveryOrLowerGeneration { current_generation, recovery_state_path } => {
+            let target_rec = canonicalize_with_existing_ancestor(recovery_state_path)
+            for k in store.entries.keys_view() {
+                if store.entries.lookup(k) is .Some(existing)
+                    && existing.token.participant_id == entry.token.participant_id
+                    && existing.token.target_identity == entry.token.target_identity
+                {
+                    let lower_gen = existing.token.fencing.generation < current_generation
+                    let same_gen_same_rec = existing.token.fencing.generation == current_generation
+                        && existing.recovery_state_path is .Some(ep)
+                        && canonicalize_with_existing_ancestor(ep) == target_rec
+                    if lower_gen || same_gen_same_rec {
+                        stale_keys.push(k.clone())
+                    }
+                }
+            }
         }
+    }
+    for sk in stale_keys {
+        let _ = store.entries.remove(sk)
     }
     store.entries.insert(entry.token.token_id.clone(), entry.clone())
     let bytes = std.bytes.of_str(std.json.encode(store))

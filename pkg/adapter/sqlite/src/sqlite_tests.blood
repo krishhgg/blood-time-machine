@@ -8268,3 +8268,843 @@ test "sqlite acceptance: stale second quiescence instance refuses to overwrite n
         assert std.sys.Fs.read(wm_path)? == wm_bytes_resumed
     }
 }
+
+// ============================================================================
+// Phase 4B Crash-Consistency, Self-Healing, Watermark-Only, & Bounded Lock Regressions
+// ============================================================================
+
+priv struct OneShotRenameFaultState {
+    target_path: str
+    remaining_failures: u64
+    triggered: u64
+}
+
+priv fn release_oneshot_rename_fault(
+    move s: std.sync.Shared<std.sync.Mutex<OneShotRenameFaultState>>,
+) {
+    std.sync.Shared.release_mutex(move s)
+}
+
+priv layer OneShotRenameFaultFs(
+    move fault: std.sync.Shared<std.sync.Mutex<OneShotRenameFaultState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_oneshot_rename_fault(move fault)
+
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        let shown = to.display_safe()
+        let should_fail = std.sync.Shared.with_mutex(fault) { mut f =>
+            if shown == f.target_path && f.remaining_failures > 0 {
+                f.remaining_failures -= 1
+                f.triggered += 1
+                true
+            } else {
+                false
+            }
+        }
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: shown }
+        }
+        std.sys.Fs.rename_os(from, to)?
+    }
+
+    ..
+}
+
+test "sqlite quiescence p1: crash between ledger commit and recovery commit in freeze recovers cleanly" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-frz-crash-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let rec_path = tmp.join("quiescence.json")?
+        let wm_path = tmp.join("watermarks.json")?
+        let source_id = "sqlite:local:qp1_frz_crash.db"
+        let pid = "part_qp1_frz_crash"
+        let f4 = mk_fence(source_id, 4, "holder_qp1_fc")
+        seed_sample_sqlite_db(src_path, false)?
+
+        // 1. Freeze and resume once so an authoritative unfrozen recovery file exists on disk.
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .Some(rec_path.clone())
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q_h)
+
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent1 = mk_quiescence_intent("int_qp1_fc_1", "bar_qp1_fc_1", pid, source_id, 4, "holder_qp1_fc", 1735270000000)
+            let .Frozen { recovery_token: tok1 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_fc_1"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent1
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected initial Frozen")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok1, f4)? == .Resumed { token: tok1 }
+        }
+
+        // 2. Simulate crash after ledger commit and before recovery commit: recovery on disk stays
+        //    unfrozen (next_token_seq=2), while watermark ledger holds a stranded entry for this participant.
+        let wm_live = btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(src_path)?
+        let stranded_intent = mk_quiescence_intent("int_qp1_fc_str", "bar_qp1_fc_str", pid, source_id, 4, "holder_qp1_fc", 1735270001000)
+        let stranded_tok = btm.core.QuiescenceRecoveryToken {
+            token_id: "qtok_aaaaaaaaaaaaaaaa_g4_s2"
+            barrier_id: "bar_qp1_fc_str"
+            participant_id: pid.clone()
+            participant_kind: .Database
+            target_identity: source_id.clone()
+            persisted_intent_id: stranded_intent.intent_id.clone()
+            persisted_intent_digest: stranded_intent.intent_digest.clone()
+            fencing: f4.clone()
+            frozen_at_ms: 1735270001002
+        }
+        upsert_bound_freeze_watermark(
+            wm_path,
+            BoundFreezeWatermark {
+                token: stranded_tok.clone()
+                watermark: wm_live.watermark.clone()
+                content_digest: format_source_content_digest(wm_live)
+            },
+            PersistenceGuard { source_db_path: src_path.clone(), peer_path: .Some(rec_path.clone()) },
+        )?
+
+        // Authoritative unfrozen recovery record MUST allow a subsequent freeze to self-heal the
+        // stranded ledger entry rather than wedging permanently with RefusedAlreadyFrozen!
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent2 = mk_quiescence_intent("int_qp1_fc_2", "bar_qp1_fc_2", pid, source_id, 4, "holder_qp1_fc", 1735270002000)
+            let out2 = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_fc_2"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent2
+                timeout_ms: 2000
+            })?
+            let .Frozen { recovery_token: tok2 } = out2 else {
+                std.test.fail_msg("expected subsequent freeze to self-heal stranded watermark and succeed")
+                return
+            }
+            let wm_after = read_freeze_watermark_store(wm_path)?
+            assert !wm_after.entries.contains(stranded_tok.token_id)
+            assert wm_after.entries.contains(tok2.token_id)
+            assert btm.core.QuiescenceParticipant.resume(tok2, f4)? == .Resumed { token: tok2 }
+        }
+
+        // 3. Real one-shot EIO on watermark ledger rename during freeze MUST roll back recovery
+        //    to its exact prior unfrozen bytes so an immediate retry succeeds cleanly!
+        let rec_before_io = std.sys.Fs.read(rec_path)?
+        let wm_before_io = std.sys.Fs.read(wm_path)?
+        let fault_h = std.sync.Shared.new_mutex(OneShotRenameFaultState {
+            target_path: std.path.normalize(wm_path)
+            remaining_failures: 1
+            triggered: 0
+        })
+        defer std.sync.Shared.release_mutex(move fault_h)
+        provide { OneShotRenameFaultFs(std.sync.Shared.share(fault_h)) } {
+            provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+                let intent_fail = mk_quiescence_intent("int_qp1_fc_3", "bar_qp1_fc_3", pid, source_id, 4, "holder_qp1_fc", 1735270003000)
+                assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_qp1_fc_3"
+                    participant_id: pid.clone()
+                    fencing: f4.clone()
+                    persisted_intent: intent_fail
+                    timeout_ms: 2000
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        assert std.sync.Shared.with_mutex(fault_h) { f => f.triggered } == 1
+        assert std.sys.Fs.read(rec_path)? == rec_before_io
+        assert std.sys.Fs.read(wm_path)? == wm_before_io
+        assert std.sync.Shared.with_mutex(q_h) { st => !st.frozen && st.active_token.is_none() }
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent_retry = mk_quiescence_intent("int_qp1_fc_4", "bar_qp1_fc_4", pid, source_id, 4, "holder_qp1_fc", 1735270004000)
+            let .Frozen { recovery_token: tok3 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_fc_4"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent_retry
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected retry freeze after rolled-back watermark EIO to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok3, f4)? == .Resumed { token: tok3 }
+        }
+    }
+}
+
+test "sqlite quiescence p1: crash during first-ever freeze without recovery file recovers cleanly" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-first-frz-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let rec_path = tmp.join("quiescence_first.json")?
+        let wm_path = tmp.join("watermarks_first.json")?
+        let source_id = "sqlite:local:qp1_first_frz.db"
+        let pid = "part_qp1_first_frz"
+        let f4 = mk_fence(source_id, 4, "holder_qp1_ff4")
+        let f5 = mk_fence(source_id, 5, "holder_qp1_ff5")
+        seed_sample_sqlite_db(src_path, false)?
+
+        // (a) Simulate crash during first-ever freeze where watermark ledger holds a stranded gen-4
+        //     entry and no recovery file exists yet. Restarting at gen 5 MUST recover cleanly!
+        let wm_live = btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(src_path)?
+        let stranded_intent = mk_quiescence_intent("int_qp1_ff_str", "bar_qp1_ff_str", pid, source_id, 4, "holder_qp1_ff4", 1735271000000)
+        let stranded_tok = btm.core.QuiescenceRecoveryToken {
+            token_id: "qtok_bbbbbbbbbbbbbbbb_g4_s1"
+            barrier_id: "bar_qp1_ff_str"
+            participant_id: pid.clone()
+            participant_kind: .Database
+            target_identity: source_id.clone()
+            persisted_intent_id: stranded_intent.intent_id.clone()
+            persisted_intent_digest: stranded_intent.intent_digest.clone()
+            fencing: f4.clone()
+            frozen_at_ms: 1735271000001
+        }
+        upsert_bound_freeze_watermark(
+            wm_path,
+            BoundFreezeWatermark {
+                token: stranded_tok.clone()
+                watermark: wm_live.watermark.clone()
+                content_digest: format_source_content_digest(wm_live)
+            },
+            PersistenceGuard { source_db_path: src_path.clone(), peer_path: .Some(rec_path.clone()) },
+        )?
+        assert !std.sys.Fs.exists(rec_path)?
+
+        let q_post_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 5
+            recovery_state_path: .Some(rec_path.clone())
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q_post_h)
+
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_post_h)) } {
+            let rec_out = btm.core.QuiescenceParticipant.reconcile_after_restart(stranded_tok, f5)?
+            assert rec_out == .Resumed { token: stranded_tok.clone() }
+            assert !read_freeze_watermark_store(wm_path)?.entries.contains(stranded_tok.token_id)
+
+            let intent_next = mk_quiescence_intent("int_qp1_ff_2", "bar_qp1_ff_2", pid, source_id, 5, "holder_qp1_ff5", 1735271001000)
+            let .Frozen { recovery_token: tok2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_ff_2"
+                participant_id: pid.clone()
+                fencing: f5.clone()
+                persisted_intent: intent_next
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected freeze after first-freeze crash reconciliation to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok2, f5)? == .Resumed { token: tok2 }
+        }
+
+        // (b) Also verify crash after first-ever recovery commit (frozen=true) before watermark write:
+        //     capture fails closed on missing watermark, reconcile_after_restart thaws cleanly, and next freeze succeeds!
+        let rec_path2 = tmp.join("quiescence_first_b.json")?
+        let wm_path2 = tmp.join("watermarks_first_b.json")?
+        let pid2 = "part_qp1_first_b"
+        let f6 = mk_fence(source_id, 6, "holder_qp1_ff6")
+        let tok_b = btm.core.QuiescenceRecoveryToken {
+            token_id: "qtok_cccccccccccccccc_g4_s1"
+            barrier_id: "bar_qp1_ffb_1"
+            participant_id: pid2.clone()
+            participant_kind: .Database
+            target_identity: source_id.clone()
+            persisted_intent_id: stranded_intent.intent_id.clone()
+            persisted_intent_digest: stranded_intent.intent_digest.clone()
+            fencing: f4
+            frozen_at_ms: 1735271002001
+        }
+        let rec_b = PersistedQuiescenceRecord {
+            recovery_state: btm.core.PersistedParticipantRecoveryState {
+                participant_id: pid2.clone()
+                participant_kind: .Database
+                target_identity: source_id.clone()
+                persisted_generation: 4
+                next_token_seq: 2
+                frozen: true
+                active_token: .Some(tok_b.clone())
+                last_resumed_token: .None
+                ownership_lost: false
+            }
+            watermark_path: .Some(wm_path2.clone())
+        }
+        std.sys.Fs.write_atomic(rec_path2, std.bytes.of_str(std.json.encode(rec_b)))?
+        assert !std.sys.Fs.exists(wm_path2)?
+
+        // Capture with require_quiesced=true MUST fail closed when watermark ledger is absent!
+        let db_b_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: tmp.join("stage_b")?
+            forks_root_dir: tmp.join("forks_b")?
+            current_generation: 4
+            quiescence_watermark_path: .Some(wm_path2.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move db_b_h)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(db_b_h)) } {
+            let plan_b = btm.core.QuiescencePlan.build(
+                "bar_qp1_ffb_1",
+                [btm.core.BarrierParticipantDescriptor {
+                    participant_id: pid2.clone()
+                    kind: .Database
+                    target_identity: source_id.clone()
+                }],
+            )?
+            let proof_b = plan_b.verify_complete_acquisition([tok_b.clone()])?
+            let owner_b = mk_owner("owner_qp1_ffb", "run_qp1_ffb", .None)
+            let cp_b = bdev.contract.CheckpointId.from_str("cp_qp1_ffb_0001")?
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_b
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:qp1:ffb", source_id, owner_b, 4)
+                fencing: mk_fence(source_id, 4, "holder_qp1_ff4")
+                require_quiesced: true
+                quiescence_proof: .Some(proof_b)
+            })) is .Err(.PreconditionFailed { .. })
+        }
+
+        let q_b_h = std.sync.Shared.new_mutex(QuiescenceState.from_persisted_file(rec_path2, src_path, 6)?)
+        defer std.sync.Shared.release_mutex(move q_b_h)
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_b_h)) } {
+            assert btm.core.QuiescenceParticipant.reconcile_after_restart(tok_b, f6)? == .Resumed { token: tok_b }
+            let intent_b2 = mk_quiescence_intent("int_qp1_ffb_2", "bar_qp1_ffb_2", pid2, source_id, 6, "holder_qp1_ff6", 1735271003000)
+            let .Frozen { recovery_token: tok_b2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_ffb_2"
+                participant_id: pid2.clone()
+                fencing: f6.clone()
+                persisted_intent: intent_b2
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected freeze after recovery-first crash thaw to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok_b2, f6)? == .Resumed { token: tok_b2 }
+        }
+    }
+}
+
+test "sqlite quiescence p1: crash between recovery commit and ledger removal in resume and reconcile recovers cleanly" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-res-crash-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let rec_path = tmp.join("quiescence_res.json")?
+        let wm_path = tmp.join("watermarks_res.json")?
+        let source_id = "sqlite:local:qp1_res_crash.db"
+        let pid = "part_qp1_res_crash"
+        let f4 = mk_fence(source_id, 4, "holder_qp1_rc4")
+        let f5 = mk_fence(source_id, 5, "holder_qp1_rc5")
+        seed_sample_sqlite_db(src_path, false)?
+
+        // Freeze cleanly at gen 4 so both recovery and watermark files hold tok1.
+        let q1_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .Some(rec_path.clone())
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q1_h)
+
+        let tok1 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q1_h)) } {
+            let intent1 = mk_quiescence_intent("int_qp1_rc_1", "bar_qp1_rc_1", pid, source_id, 4, "holder_qp1_rc4", 1735272000000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_rc_1"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent1
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected initial Frozen")
+                return
+            }
+            recovery_token
+        }
+
+        // Simulate crash right after recovery commit (frozen=false, last_resumed=Some(tok1)) and
+        // before ledger removal (tok1 still stranded in wm_path).
+        let crashed_rec = PersistedQuiescenceRecord {
+            recovery_state: btm.core.PersistedParticipantRecoveryState {
+                participant_id: pid.clone()
+                participant_kind: .Database
+                target_identity: source_id.clone()
+                persisted_generation: 4
+                next_token_seq: 2
+                frozen: false
+                active_token: .None
+                last_resumed_token: .Some(tok1.clone())
+                ownership_lost: false
+            }
+            watermark_path: .Some(wm_path.clone())
+        }
+        std.sys.Fs.write_atomic(rec_path, std.bytes.of_str(std.json.encode(crashed_rec)))?
+        assert read_freeze_watermark_store(wm_path)?.entries.contains(tok1.token_id)
+
+        // Post-restart reconcile_after_restart MUST finish removing tok1 from wm_path before
+        // returning AlreadyResumed, and subsequent freeze at gen 5 MUST succeed!
+        let q2_h = std.sync.Shared.new_mutex(QuiescenceState.from_persisted_file(rec_path, src_path, 5)?)
+        defer std.sync.Shared.release_mutex(move q2_h)
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q2_h)) } {
+            assert btm.core.QuiescenceParticipant.reconcile_after_restart(tok1, f5)? == .AlreadyResumed { token: tok1.clone() }
+            assert !read_freeze_watermark_store(wm_path)?.entries.contains(tok1.token_id)
+
+            let intent2 = mk_quiescence_intent("int_qp1_rc_2", "bar_qp1_rc_2", pid, source_id, 5, "holder_qp1_rc5", 1735272001000)
+            let .Frozen { recovery_token: tok2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_rc_2"
+                participant_id: pid.clone()
+                fencing: f5.clone()
+                persisted_intent: intent2
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected subsequent freeze after resume-crash reconciliation to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok2, f5)? == .Resumed { token: tok2 }
+        }
+
+        // Also test real one-shot EIO on watermark ledger removal during reconcile_after_restart!
+        let f6 = mk_fence(source_id, 6, "holder_qp1_rc6")
+        let tok_for_rec_io = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q2_h)) } {
+            let intent3 = mk_quiescence_intent("int_qp1_rc_3", "bar_qp1_rc_3", pid, source_id, 5, "holder_qp1_rc5", 1735272002000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_rc_3"
+                participant_id: pid.clone()
+                fencing: f5
+                persisted_intent: intent3
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected Frozen before reconcile EIO test")
+                return
+            }
+            recovery_token
+        }
+        let q3_h = std.sync.Shared.new_mutex(QuiescenceState.from_persisted_file(rec_path, src_path, 6)?)
+        defer std.sync.Shared.release_mutex(move q3_h)
+        let rec_fault_h = std.sync.Shared.new_mutex(OneShotRenameFaultState {
+            target_path: std.path.normalize(wm_path)
+            remaining_failures: 1
+            triggered: 0
+        })
+        defer std.sync.Shared.release_mutex(move rec_fault_h)
+        provide { OneShotRenameFaultFs(std.sync.Shared.share(rec_fault_h)) } {
+            provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q3_h)) } {
+                assert (try btm.core.QuiescenceParticipant.reconcile_after_restart(tok_for_rec_io, f6))
+                    is .Err(.TransientFailure { .. })
+            }
+        }
+        assert std.sync.Shared.with_mutex(rec_fault_h) { f => f.triggered } == 1
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q3_h)) } {
+            let r_retry = btm.core.QuiescenceParticipant.reconcile_after_restart(tok_for_rec_io, f6)?
+            assert r_retry == .Resumed { token: tok_for_rec_io.clone() }
+            assert !read_freeze_watermark_store(wm_path)?.entries.contains(tok_for_rec_io.token_id)
+            let intent4 = mk_quiescence_intent("int_qp1_rc_4", "bar_qp1_rc_4", pid, source_id, 6, "holder_qp1_rc6", 1735272003000)
+            let .Frozen { recovery_token: tok4 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_rc_4"
+                participant_id: pid.clone()
+                fencing: f6.clone()
+                persisted_intent: intent4
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected freeze after retried reconcile_after_restart to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok4, f6)? == .Resumed { token: tok4 }
+        }
+    }
+}
+
+test "sqlite quiescence p1: one-shot ledger removal I/O error in resume retries cleanly and unblocks future freezes" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-res-io-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let rec_path = tmp.join("quiescence_io.json")?
+        let wm_path = tmp.join("watermarks_io.json")?
+        let source_id = "sqlite:local:qp1_res_io.db"
+        let pid = "part_qp1_res_io"
+        let f4 = mk_fence(source_id, 4, "holder_qp1_io")
+        seed_sample_sqlite_db(src_path, false)?
+
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .Some(rec_path.clone())
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q_h)
+
+        let tok1 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent1 = mk_quiescence_intent("int_qp1_io_1", "bar_qp1_io_1", pid, source_id, 4, "holder_qp1_io", 1735273000000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_io_1"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent1
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected initial Frozen")
+                return
+            }
+            recovery_token
+        }
+
+        // Inject a one-shot EIO on watermark ledger rename during resume (no crash).
+        let fault_h = std.sync.Shared.new_mutex(OneShotRenameFaultState {
+            target_path: std.path.normalize(wm_path)
+            remaining_failures: 1
+            triggered: 0
+        })
+        defer std.sync.Shared.release_mutex(move fault_h)
+        provide { OneShotRenameFaultFs(std.sync.Shared.share(fault_h)) } {
+            provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+                assert (try btm.core.QuiescenceParticipant.resume(tok1, f4)) is .Err(.TransientFailure { .. })
+            }
+        }
+        assert std.sync.Shared.with_mutex(fault_h) { f => f.triggered } == 1
+        assert read_freeze_watermark_store(wm_path)?.entries.contains(tok1.token_id)
+
+        // Retry resume on the SAME live instance: MUST finish removing tok1 from wm_path, clear
+        // in-memory frozen state, and allow the next freeze to succeed!
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let retry_out = btm.core.QuiescenceParticipant.resume(tok1, f4)?
+            assert retry_out == .Resumed { token: tok1.clone() } || retry_out == .AlreadyResumed { token: tok1.clone() }
+            assert !read_freeze_watermark_store(wm_path)?.entries.contains(tok1.token_id)
+            assert std.sync.Shared.with_mutex(q_h) { st => !st.frozen && st.active_token.is_none() }
+
+            let intent2 = mk_quiescence_intent("int_qp1_io_2", "bar_qp1_io_2", pid, source_id, 4, "holder_qp1_io", 1735273001000)
+            let .Frozen { recovery_token: tok2 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_qp1_io_2"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent2
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected subsequent freeze after retried resume to succeed")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok2, f4)? == .Resumed { token: tok2 }
+        }
+    }
+}
+
+test "sqlite quiescence p1: watermark-only mode blocks stale same-gen overwrites and recovers stranded entries at higher generation" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-wmonly-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let wm_path = tmp.join("watermarks_only.json")?
+        let source_id = "sqlite:local:qp1_wmonly.db"
+        let pid = "part_qp1_wmonly"
+        let f3 = mk_fence(source_id, 3, "holder_wm_g3")
+        let f4 = mk_fence(source_id, 4, "holder_wm_g4")
+        let f5 = mk_fence(source_id, 5, "holder_wm_g5")
+        let f6 = mk_fence(source_id, 6, "holder_wm_g6")
+        seed_sample_sqlite_db(src_path, false)?
+
+        // 1. Freeze in watermark-only mode (recovery_state_path: .None) at gen 4.
+        let q4_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .None
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q4_h)
+        let tok4 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q4_h)) } {
+            let intent = mk_quiescence_intent("int_wm_1", "bar_wm_1", pid, source_id, 4, "holder_wm_g4", 1735274000000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_wm_1"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected gen-4 watermark-only Frozen")
+                return
+            }
+            recovery_token
+        }
+        let wm_bytes_g4 = std.sys.Fs.read(wm_path)?
+
+        // 2. Stale same-gen (gen 4) and lower-gen (gen 3) instances MUST still be rejected!
+        let q4_stale_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .None
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q4_stale_h)
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q4_stale_h)) } {
+            let intent = mk_quiescence_intent("int_wm_s4", "bar_wm_s4", pid, source_id, 4, "holder_wm_g4", 1735274001000)
+            let out = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_wm_s4"
+                participant_id: pid.clone()
+                fencing: f4
+                persisted_intent: intent
+                timeout_ms: 2000
+            })?
+            assert out is .RefusedAlreadyFrozen { active_token_id, .. } && active_token_id == tok4.token_id
+        }
+        let q3_stale_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 3
+            recovery_state_path: .None
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q3_stale_h)
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q3_stale_h)) } {
+            let intent = mk_quiescence_intent("int_wm_s3", "bar_wm_s3", pid, source_id, 3, "holder_wm_g3", 1735274002000)
+            assert (try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_wm_s3"
+                participant_id: pid.clone()
+                fencing: f3
+                persisted_intent: intent
+                timeout_ms: 2000
+            })) is .Err(.StaleGeneration { .. })
+        }
+        assert std.sys.Fs.read(wm_path)? == wm_bytes_g4
+
+        // 3. Recovery path A: restart at gen 5 with tok4 -> reconcile_after_restart clears stranded
+        //    entry and returns Resumed, then gen-5 freeze succeeds!
+        let q5_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 5
+            recovery_state_path: .None
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q5_h)
+        let tok5 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q5_h)) } {
+            assert btm.core.QuiescenceParticipant.reconcile_after_restart(tok4, f5)? == .Resumed { token: tok4.clone() }
+            assert btm.core.QuiescenceParticipant.reconcile_after_restart(tok4, f5)? == .AlreadyResumed { token: tok4.clone() }
+            assert !read_freeze_watermark_store(wm_path)?.entries.contains(tok4.token_id)
+
+            let intent5 = mk_quiescence_intent("int_wm_5", "bar_wm_5", pid, source_id, 5, "holder_wm_g5", 1735274003000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_wm_5"
+                participant_id: pid.clone()
+                fencing: f5.clone()
+                persisted_intent: intent5
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected gen-5 freeze after reconcile to succeed")
+                return
+            }
+            recovery_token
+        }
+
+        // 4. Recovery path B: gen-5 crashes without caller retaining tok5 -> strictly higher gen-6
+        //    freeze supersedes stranded gen-5 entry safely, and stale gen-5 resume fails StaleGeneration!
+        let q6_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path
+            current_generation: 6
+            recovery_state_path: .None
+            watermark_path: .Some(wm_path.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move q6_h)
+        let tok6 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q6_h)) } {
+            let intent6 = mk_quiescence_intent("int_wm_6", "bar_wm_6", pid, source_id, 6, "holder_wm_g6", 1735274004000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_wm_6"
+                participant_id: pid.clone()
+                fencing: f6.clone()
+                persisted_intent: intent6
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected gen-6 freeze to supersede stranded gen-5 watermark entry")
+                return
+            }
+            recovery_token
+        }
+        let wm_g6 = read_freeze_watermark_store(wm_path)?
+        assert !wm_g6.entries.contains(tok5.token_id)
+        assert wm_g6.entries.contains(tok6.token_id)
+        let wm_bytes_g6 = std.sys.Fs.read(wm_path)?
+
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q5_h)) } {
+            assert (try btm.core.QuiescenceParticipant.resume(tok5, f5)) is .Err(.StaleGeneration { .. })
+        }
+        assert std.sys.Fs.read(wm_path)? == wm_bytes_g6
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q6_h)) } {
+            assert btm.core.QuiescenceParticipant.resume(tok6, f6)? == .Resumed { token: tok6 }
+        }
+    }
+}
+
+test "sqlite quiescence p1: bounded lock wait respects timeout_ms against external lock holder without mutating files" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-qp1-lock-to-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let rec_path = tmp.join("quiescence_to.json")?
+        let wm_path = tmp.join("watermarks_to.json")?
+        let source_id = "sqlite:local:qp1_lock_to.db"
+        let pid = "part_qp1_lock_to"
+        let f4 = mk_fence(source_id, 4, "holder_qp1_to")
+        seed_sample_sqlite_db(src_path, false)?
+
+        // First freeze+resume so recovery and watermark files exist to verify byte-for-byte preservation.
+        let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(QuiescenceConfig {
+            participant_id: pid.clone()
+            target_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            current_generation: 4
+            recovery_state_path: .Some(rec_path.clone())
+            watermark_path: .Some(wm_path.clone())
+            lock_timeout_ms: 150
+        })?)
+        defer std.sync.Shared.release_mutex(move q_h)
+
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent1 = mk_quiescence_intent("int_to_1", "bar_to_1", pid, source_id, 4, "holder_qp1_to", 1735275000000)
+            let .Frozen { recovery_token: tok1 } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_to_1"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent1
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected initial Frozen")
+                return
+            }
+            assert btm.core.QuiescenceParticipant.resume(tok1, f4)? == .Resumed { token: tok1 }
+        }
+        let rec_before = std.sys.Fs.read(rec_path)?
+        let wm_before = std.sys.Fs.read(wm_path)?
+
+        // External OS process holds LOCK_EX on the recovery lock sentinel until stdin closes (1.5s safety cap).
+        let lock_file = quiescence_lock_sentinel_path(rec_path)
+        let py_holder = "import fcntl, os, select, sys\nfd = os.open(sys.argv[1], os.O_RDWR | os.O_CREAT, 0o600)\ntry:\n    fcntl.flock(fd, fcntl.LOCK_EX)\n    sys.stdout.write('LOCKED\\n')\n    sys.stdout.flush()\n    select.select([sys.stdin], [], [], 1.5)\nfinally:\n    fcntl.flock(fd, fcntl.LOCK_UN)\n    os.close(fd)\n"
+        let base_cmd = std.sys.command("python3")
+        let child_cmd = std.sys.Command {
+            args: ["-c", py_holder, lock_file]
+            ..base_cmd
+        }
+        let child = std.sys.spawn_io(child_cmd, std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: false
+        })?
+        let ready_buf = std.bytes.Bytes.new()
+        let got_locked = false
+        for _ in 0u64..40u64 {
+            let r = try child.read_stdout_within(mut ready_buf, 250_000_000u64)
+            if r is .Ok(n) && n > 0 && (ready_buf.to_str() ?? "").contains("LOCKED") {
+                got_locked = true
+                break
+            }
+        }
+        let started_ns = std.sys.Clock.now()
+        let freeze_res: Result<btm.core.QuiescenceOutcome, btm.core.AdapterError> = if got_locked {
+            provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+                let intent2 = mk_quiescence_intent("int_to_2", "bar_to_2", pid, source_id, 4, "holder_qp1_to", 1735275001000)
+                try btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_to_2"
+                    participant_id: pid.clone()
+                    fencing: f4.clone()
+                    persisted_intent: intent2
+                    timeout_ms: 150
+                })
+            }
+        } else {
+            .Err(btm.core.AdapterError.Unavailable { provider: "test", reason: "lock holder did not signal LOCKED" })
+        }
+        let elapsed_ms = (std.sys.Clock.now() - started_ns) / 1_000_000u64
+        child.close_stdin()
+        let child_out = child.close()?
+
+        assert got_locked
+        assert child_out.status is .Code { code: 0 }
+        assert freeze_res is .Ok(.Unavailable { .. })
+        assert elapsed_ms < 1000
+        assert std.sync.Shared.with_mutex(q_h) { st => !st.frozen && st.active_token.is_none() && st.next_token_seq == 2 }
+        assert std.sys.Fs.read(rec_path)? == rec_before
+        assert std.sys.Fs.read(wm_path)? == wm_before
+
+        // Once the external holder releases the lock, freeze succeeds; then verify resume ALSO
+        // bounds lock wait via lock_timeout_ms without mutating state or files!
+        let tok3 = provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            let intent3 = mk_quiescence_intent("int_to_3", "bar_to_3", pid, source_id, 4, "holder_qp1_to", 1735275002000)
+            let .Frozen { recovery_token } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                barrier_id: "bar_to_3"
+                participant_id: pid.clone()
+                fencing: f4.clone()
+                persisted_intent: intent3
+                timeout_ms: 2000
+            })? else {
+                std.test.fail_msg("expected freeze after external lock release to succeed")
+                return
+            }
+            recovery_token
+        }
+        let rec_frozen = std.sys.Fs.read(rec_path)?
+        let wm_frozen = std.sys.Fs.read(wm_path)?
+
+        let child2 = std.sys.spawn_io(child_cmd, std.sys.SpawnOptions {
+            stdin: .Pipe
+            stdout: .Capture
+            stderr: .Capture
+            own_group: false
+            reset_sigpipe: false
+        })?
+        let ready_buf2 = std.bytes.Bytes.new()
+        let got_locked2 = false
+        for _ in 0u64..40u64 {
+            let r = try child2.read_stdout_within(mut ready_buf2, 250_000_000u64)
+            if r is .Ok(n) && n > 0 && (ready_buf2.to_str() ?? "").contains("LOCKED") {
+                got_locked2 = true
+                break
+            }
+        }
+        let res_started_ns = std.sys.Clock.now()
+        let resume_res: Result<btm.core.ResumeOutcome, btm.core.AdapterError> = if got_locked2 {
+            provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+                try btm.core.QuiescenceParticipant.resume(tok3, f4)
+            }
+        } else {
+            .Err(btm.core.AdapterError.Unavailable { provider: "test", reason: "lock holder 2 did not signal LOCKED" })
+        }
+        let res_elapsed_ms = (std.sys.Clock.now() - res_started_ns) / 1_000_000u64
+        child2.close_stdin()
+        let child2_out = child2.close()?
+
+        assert got_locked2
+        assert child2_out.status is .Code { code: 0 }
+        assert resume_res is .Err(.TransientFailure { operation: "quiescence.lock_timeout", .. })
+        assert res_elapsed_ms < 1000
+        assert std.sync.Shared.with_mutex(q_h) { st => st.frozen && st.active_token == .Some(tok3.clone()) }
+        assert std.sys.Fs.read(rec_path)? == rec_frozen
+        assert std.sys.Fs.read(wm_path)? == wm_frozen
+
+        provide { QuiescenceParticipant.Sqlite(std.sync.Shared.share(q_h)) } {
+            assert btm.core.QuiescenceParticipant.resume(tok3, f4)? == .Resumed { token: tok3 }
+        }
+    }
+}

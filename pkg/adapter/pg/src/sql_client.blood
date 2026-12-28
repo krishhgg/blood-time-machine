@@ -61,8 +61,8 @@ pub fn map_pg_err(operation: str, err: pg.Error) -> btm.core.AdapterError {
     }
 }
 
-/// Opens a dedicated administrative/maintenance connection strictly to `config.maintenance_database`
-/// (NEVER `config.source_database`).
+/// PostgreSQL session advisory locks are per database. Every adapter uses the same
+/// maintenance session for locking and DDL, regardless of the configured protected name.
 pub fn connect_admin_maintenance(
     config: AdapterConfig,
 ) -> pg.Conn needs {
@@ -74,7 +74,7 @@ pub fn connect_admin_maintenance(
     std.sys.TlsRoots,
 } fails { btm.core.AdapterError } {
     config.validate()?
-    let pg_cfg = build_pg_config(config, config.admin_role, config.maintenance_database, "btm-pg-admin")
+    let pg_cfg = build_pg_config(config, config.admin_role, "postgres", "btm-pg-admin")
     try {
         pg.connect(pg_cfg)?
     } catch {
@@ -383,13 +383,13 @@ priv fn is_btm_recovery_db_name(datname: str) -> bool {
 }
 
 priv fn looks_like_btm_marker(raw: str) -> bool {
-    raw.contains("\"marker_version\"")
-        || raw.contains("\"recovery_reservation\"")
-        || raw.contains("\"verification_digest\"")
-        || raw.contains("\"resource_identity\"")
-        || raw.contains("\"cluster_identity\"")
-        || raw.contains("\"database_oid\"")
-        || raw.contains("\"ownership_generation\"")
+    // Recognize a truncated canonical header as well as a formatted top-level field.
+    if raw.trim().starts_with("{\"owner_tool\":\"blood-time-machine\"") {
+        return true
+    }
+    let cursor = std.json.Cursor.new(raw)
+    let .Ok(tool) = (try cursor.field("owner_tool")) else { return false }
+    (tool.as_str() ?? "") == "blood-time-machine"
 }
 
 /// Scans `pg_database` + `pg_shdescription` under the cluster advisory lock for ALL active
@@ -397,7 +397,7 @@ priv fn looks_like_btm_marker(raw: str) -> bool {
 /// 1. Explicit `ClusterRecoveryReservation` stamped in `DatabaseOwnershipMarker.recovery_reservation`
 ///    BEFORE retiring/renaming a canonical or staged database; AND
 /// 2. Implicit displaced/retired databases whose live `datname` diverges from their canonical
-///    `marker.database_name` (e.g., `btm_ret_*` or `btm_drp_*` carrying a canonical DB marker).
+///    `marker.database_name`, plus unpromoted source-scoped staging databases.
 ///
 /// FAILS CLOSED (`CorruptArtifact`) on ANY malformed BTM ownership/recovery metadata or
 /// stripped comment on a BTM recovery database (`btm_ret_*`/`btm_drp_*`/`btm_stg_*`/`btm_tmp_*`)
@@ -424,9 +424,10 @@ pub fn scan_cluster_recovery_reservations(
         let rv = row.view_of()
         let oid = cell_req_u64(rv, 0u64, "oid")?
         let datname = cell_req_str(rv, 1u64, "datname")?
+        let scoped_recovery = is_btm_recovery_db_name(datname) && datname.contains(src_tag)
         let maybe_comment = cell_opt_str(rv, 2u64, "comment")?
         let .Some(raw) = maybe_comment else {
-            if is_btm_recovery_db_name(datname) && datname.contains(src_tag) {
+            if scoped_recovery {
                 fail btm.core.AdapterError.CorruptArtifact {
                     artifact_id: datname.clone()
                     reason: "BTM recovery database '$datname' (oid=$oid) has missing/NULL ownership metadata; refusing to ignore or permit canonical reclamation"
@@ -437,7 +438,6 @@ pub fn scan_cluster_recovery_reservations(
         let marker = match (try DatabaseOwnershipMarker.decode_json(raw)) {
             .Ok(m) => m
             .Err(decode_err) => {
-                let is_scoped_recovery_db = is_btm_recovery_db_name(datname) && datname.contains(src_tag)
                 let is_btm_like = looks_like_btm_marker(raw)
                 let mentions_target = if scope.target_database_name is .Some(tdb) {
                     datname == tdb || raw.contains(tdb)
@@ -448,7 +448,7 @@ pub fn scan_cluster_recovery_reservations(
                     || raw.contains(scope.source_database)
                     || raw.contains(src_tag)
                     || raw.contains(scope.source_identity)
-                if is_scoped_recovery_db || (is_btm_like && (mentions_target || mentions_source)) {
+                if scoped_recovery || (is_btm_like && (mentions_target || mentions_source)) {
                     fail btm.core.AdapterError.CorruptArtifact {
                         artifact_id: datname.clone()
                         reason: "malformed BTM ownership/recovery metadata on database '$datname' (oid=$oid): $decode_err; refusing to ignore or permit canonical reclamation"
@@ -458,6 +458,12 @@ pub fn scan_cluster_recovery_reservations(
             }
         }
         if marker.cluster_identity != scope.cluster_identity {
+            if scoped_recovery {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: datname.clone()
+                    reason: "recovery database '$datname' (oid=$oid) carries a marker for a different cluster"
+                }
+            }
             continue
         }
         if marker.recovery_reservation is .Some(r) {
@@ -473,7 +479,11 @@ pub fn scan_cluster_recovery_reservations(
                 source_identity: r.source_identity
                 source_database: r.source_database
             })
-        } else if datname != marker.database_name {
+        } else if datname != marker.database_name
+            || (scoped_recovery && datname.starts_with("btm_stg_"))
+        {
+            // A stage exists before the old fork is stamped. Its source-tagged live
+            // name is itself evidence, even when its marker still names the stage.
             out.push(LiveClusterReservation {
                 live_db_name: datname.clone()
                 live_oid: oid
@@ -745,15 +755,21 @@ pub fn acquire_pg_advisory_lock(
     source_database: str,
 ) needs { std.sys.Net, std.sys.Poll } fails { btm.core.AdapterError } {
     let lock_key = "btm.pg.mgmt.v1:${cluster_identity}:${source_database}"
-    try {
-        let _ = conn.query(
-            "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+    let wrong_database = try {
+        let res = conn.query(
+            "SELECT pg_catalog.pg_advisory_lock(pg_catalog.hashtextextended($1, 0)) WHERE pg_catalog.current_database() = 'postgres'",
             [pg.Param.text(lock_key)],
             0u64,
             .None,
         )?
+        res.rows.is_empty()
     } catch {
         err => fail map_pg_err("pg_advisory_lock", err)
+    }
+    if wrong_database {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "PostgreSQL advisory locks require a postgres maintenance session"
+        }
     }
 }
 
@@ -767,7 +783,7 @@ pub fn try_acquire_pg_advisory_lock(
     let lock_key = "btm.pg.mgmt.v1:${cluster_identity}:${source_database}"
     let res = try {
         conn.query(
-            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0))",
+            "SELECT pg_catalog.pg_try_advisory_lock(pg_catalog.hashtextextended($1, 0)) WHERE pg_catalog.current_database() = 'postgres'",
             [pg.Param.text(lock_key)],
             0u64,
             .None,

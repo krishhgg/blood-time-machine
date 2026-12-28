@@ -154,7 +154,7 @@ priv fn random_intent_nonce() -> str needs { std.sys.Random } fails { btm.core.A
 }
 
 /// Borrows or reconnects the dedicated administrative connection targeting
-/// `config.maintenance_database` (NEVER `config.source_database`).
+/// `postgres` (NEVER `config.source_database`).
 priv fn checkout_admin_conn(
     slot: view std.sync.Mutex<Option<pg.Conn>>,
     config: AdapterConfig,
@@ -2254,6 +2254,7 @@ pub enum HandoffExecutionHook {
     FailPostCommitOldForkDrop
     FailPostCommitCatalogRemove
     FailPostCommitJournalClear
+    FailBeforeOldReservation
     FailPersistPromotingNewJournal
     FailEarlyRefusalWorkDropAfterPrivateRename
     FailPromoteRenameAndWorkDropAfterPrivateRename
@@ -3728,7 +3729,7 @@ priv fn ensure_no_conflicting_recovery_records_for_target(
         match complete_pending_cleanup_retirement_with_conn(config, mut admin, entry)? {
             .CompletedDisposal { .. }
             | .AlreadyGoneCleared
-            | .UnstartedOrReplacedCleared => ()
+            | .UnstartedCleared => ()
             .ObjectInUse { sqlstate, message } => fail btm.core.AdapterError.PreconditionFailed {
                 reason: "unfinished standalone cleanup retirement '${entry.retirement_id}' for '${target.database_name}' could not dispose '${entry.private_drop_db_name}' (SQLSTATE $sqlstate: $message); refusing to create database or overwrite catalog proof"
             }
@@ -3806,6 +3807,7 @@ priv fn ensure_no_source_wide_active_recovery(
     let src_tag = "_${src_hash[7..15]}_"
     for live_res in live_reservations {
         let binds_source = live_res.source_database == config.source_database
+            || live_res.live_db_name.contains(src_tag)
             || live_res.source_identity == config.source_identity
             || live_res.canonical_db.contains(src_tag)
             || live_res.retire_db.contains(src_tag)
@@ -4113,6 +4115,12 @@ priv fn finalize_restored_fork(
             phase: .RetiringOld
         }
         save_handoff_journal(config.state_dir, journal_retiring)?
+        if spec.execution_hook is .FailBeforeOldReservation {
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "stamp_old_reservation"
+                reason: "injected interruption after RetiringOld journal persistence"
+            }
+        }
 
         // Stamp cluster-visible recovery reservation on `final_fork_db_name` under the cluster
         // advisory lock BEFORE vacating the canonical DB name so callers with a DIFFERENT
@@ -5043,7 +5051,7 @@ priv fn mk_ownership_lost_cleanup(
 priv enum StandaloneRetirementResult {
     CompletedDisposal { disposed_oid: u64 }
     AlreadyGoneCleared
-    UnstartedOrReplacedCleared
+    UnstartedCleared
     ObjectInUse { sqlstate: str, message: str }
     OwnershipLost { reason: str }
 }
@@ -5173,40 +5181,52 @@ priv fn complete_pending_cleanup_retirement_with_conn(
     // `private_drop_db_name` does not exist in PostgreSQL.
     match query_database_info(mut admin, entry.original_database_name)? {
         .Some(orig_info) => {
-            if orig_info.oid == entry.expected_oid {
-                // Crash occurred strictly BEFORE `ALTER DATABASE ... RENAME TO btm_drp_*`:
-                // original DB is still live and untouched; REQUIRE verified reservation removal
-                // + live readback BEFORE clearing the unstarted retirement record!
-                if orig_info.comment is .Some(raw_c) {
-                    if (try DatabaseOwnershipMarker.decode_json(raw_c)) is .Ok(om) {
-                        if om.recovery_reservation is .Some(res) && res.operation_id == entry.retirement_id {
-                            match clear_reservation_comment_verified(
-                                mut admin,
-                                entry.original_database_name,
-                                entry.expected_oid,
-                                om.without_reservation().encode_json(),
-                                false,
-                            ) {
-                                .ClearedVerified => ()
-                                .Failed { detail } => return StandaloneRetirementResult.OwnershipLost {
-                                    reason: "failed to clear unstarted cleanup reservation on '${entry.original_database_name}' ($detail); retaining pending retirement record"
-                                }
-                            }
-                        }
+            // A live canonical name alone cannot prove the rename never started.
+            // Preserve both records on replacement, missing evidence or ownership drift.
+            let lost = StandaloneRetirementResult.OwnershipLost {
+                reason: "unstarted retirement '${entry.retirement_id}' lacks matching live ownership or reservation evidence on '${entry.original_database_name}'"
+            }
+            let .Some(raw) = orig_info.comment else { return lost }
+            let .Ok(marker) = (try DatabaseOwnershipMarker.decode_json(raw)) else { return lost }
+            if orig_info.oid != entry.expected_oid
+                || orig_info.owner_role != entry.expected_owner_role
+                || marker.database_oid != entry.expected_oid
+                || marker.database_name != entry.original_database_name
+                || marker.owner_role != entry.expected_owner_role
+                || marker.cluster_identity != entry.cluster_identity
+                || marker.source_identity != entry.source_identity
+                || marker.checkpoint_id != entry.expected_checkpoint_id
+                || marker.verification_digest != entry.expected_verification_digest
+                || !marker.to_ownership_marker().matches(entry.expected_ownership)
+                || !verify_marker_digest_for_db(config, entry.cluster_identity, orig_info, marker, entry.original_database_name, false)
+            {
+                return lost
+            }
+            if marker.recovery_reservation is .Some(res) {
+                if !(res.kind is .StandaloneCleanupRetirement)
+                    || res.operation_id != entry.retirement_id
+                    || res.canonical_db != entry.original_database_name
+                    || res.retire_db != entry.private_drop_db_name
+                    || res.work_db.is_some()
+                    || res.source_database != config.source_database
+                {
+                    return lost
+                }
+                match clear_reservation_comment_verified(
+                    mut admin,
+                    entry.original_database_name,
+                    entry.expected_oid,
+                    marker.without_reservation().encode_json(),
+                    false,
+                ) {
+                    .ClearedVerified => ()
+                    .Failed { detail } => return StandaloneRetirementResult.OwnershipLost {
+                        reason: "failed to clear unstarted cleanup reservation on '${entry.original_database_name}' ($detail); retaining pending retirement record"
                     }
                 }
-                remove_pending_cleanup_retirement(config.state_dir, ret_key)?
-                return StandaloneRetirementResult.UnstartedOrReplacedCleared
-            }
-            // Original DB was dropped and a different OID now occupies the name: clear stale
-            // catalog ONLY if it still points at our dropped `expected_oid`, then clear record.
-            if lookup_owned_catalog_record(config.state_dir, orig_cat_key)? is .Some(cat)
-                && cat.database_oid == entry.expected_oid
-            {
-                remove_owned_catalog_record(config.state_dir, orig_cat_key)?
             }
             remove_pending_cleanup_retirement(config.state_dir, ret_key)?
-            StandaloneRetirementResult.UnstartedOrReplacedCleared
+            StandaloneRetirementResult.UnstartedCleared
         }
         .None => {
             // Neither `private_drop_db_name` nor `original_database_name` exists (crash occurred
@@ -5254,7 +5274,7 @@ priv fn reconcile_pending_cleanup_retirements_with_conn(
                     disposed_oid
                 },
             )
-            .AlreadyGoneCleared | .UnstartedOrReplacedCleared => outcomes.push(
+            .AlreadyGoneCleared | .UnstartedCleared => outcomes.push(
                 CleanupRetirementReconcileOutcome.AbsentCleared {
                     retirement_id: entry.retirement_id.clone()
                     original_database_name: entry.original_database_name.clone()
@@ -5336,7 +5356,7 @@ priv fn cleanup_with_admin(
             .AlreadyGoneCleared => return btm.core.CleanupOutcome.AlreadyCleaned {
                 resource_identity: rid.clone()
             }
-            .UnstartedOrReplacedCleared => ()
+            .UnstartedCleared => ()
             .ObjectInUse { sqlstate, message } => return btm.core.CleanupOutcome.TransientFailure {
                 record: btm.core.UnresolvedCleanupRecord {
                     resource_kind: req.ownership.resource_kind
@@ -5826,7 +5846,7 @@ pub fn execute_cleanup_with_hook_on_state(
 /// Real PostgreSQL 16 implementation of `btm.core.DbAdapter` over Blood's `pkg/pg`.
 ///
 /// Maintains a dedicated administrative/maintenance connection strictly to
-/// `config.maintenance_database` (NEVER connected to `config.source_database`), separate from
+/// `postgres` (NEVER connected to `config.source_database`), separate from
 /// `config.app_role` connections used for application state, fork grants, and sentinel checks.
 /// All mutating operations are serialized cross-process via BOTH host-side `pg_mutation.lock`
 /// AND cluster-scoped `pg_advisory_lock`.
@@ -5895,7 +5915,7 @@ pub layer DbAdapter.Postgres(
         let admin_res = try checkout_admin_conn(admin_slot, config)
         let .Ok(admin) = admin_res else {
             return btm.core.DbQuiesceReadiness.Unavailable {
-                reason: "unable to reach PostgreSQL maintenance database '${config.maintenance_database}'"
+                reason: "unable to reach PostgreSQL maintenance database 'postgres'"
             }
         }
         let cnt_res = try count_active_sessions(mut admin, config.source_database)
@@ -6722,7 +6742,7 @@ pub fn execute_freeze_with_hook_on_state(
     let admin = match (try connect_admin_maintenance(config)) {
         .Ok(c) => c
         .Err(_) => return btm.core.QuiescenceOutcome.Unavailable {
-            reason: "unable to connect to PostgreSQL maintenance database '${config.maintenance_database}'"
+            reason: "unable to connect to PostgreSQL maintenance database 'postgres'"
         }
     }
     defer admin.close()
@@ -6791,7 +6811,7 @@ pub layer QuiescenceParticipant.Postgres(
         let admin_res = try checkout_admin_conn(admin_slot, config)
         let .Ok(admin) = admin_res else {
             return btm.core.QuiescenceOutcome.Unavailable {
-                reason: "unable to connect to PostgreSQL maintenance database '${config.maintenance_database}'"
+                reason: "unable to connect to PostgreSQL maintenance database 'postgres'"
             }
         }
         let freeze_res = try freeze_on_state_with_admin(

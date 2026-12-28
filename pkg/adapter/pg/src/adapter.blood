@@ -326,6 +326,9 @@ pub fn verify_db_before_private_retire(
     }
     let info_opt = query_database_info(mut admin, spec.live_database_name)?
     let .Some(live_info) = info_opt else {
+        if query_database_name_by_oid(mut admin, spec.expected_oid)? is .Some(moved) {
+            return PreRetireCheck.OwnershipLost { reason: "expected database moved to '$moved' before retirement" }
+        }
         return PreRetireCheck.DoesNotExist
     }
     if live_info.oid != spec.expected_oid {
@@ -384,7 +387,7 @@ pub fn verify_db_before_private_retire(
     )
     let reservation_ok = match (live_marker.recovery_reservation, spec.expected_reservation_operation_id) {
         (.None, _) => true
-        (.Some(res), .Some(exp_op)) => res.operation_id == exp_op
+        (.Some(res), .Some(exp_op)) => res.operation_id == exp_op && res.source_database == config.source_database
         (.Some(_), .None) => false
     }
     let verified = live_marker.database_oid == live_info.oid
@@ -548,6 +551,9 @@ pub fn verify_private_retired_and_drop(
     }
     let info_opt = query_database_info(mut admin, private_retire_name)?
     let .Some(post_info) = info_opt else {
+        if query_database_name_by_oid(mut admin, spec.expected_oid)? is .Some(moved) {
+            return VerifiedDropOutcome.OwnershipLost { reason: "expected private database moved to '$moved'" }
+        }
         return VerifiedDropOutcome.DoesNotExist
     }
     if post_info.oid != spec.expected_oid {
@@ -600,7 +606,7 @@ pub fn verify_private_retired_and_drop(
     )
     let reservation_ok = match (post_marker.recovery_reservation, spec.expected_reservation_operation_id) {
         (.None, _) => true
-        (.Some(res), .Some(exp_op)) => res.operation_id == exp_op
+        (.Some(res), .Some(exp_op)) => res.operation_id == exp_op && res.source_database == config.source_database
         (.Some(_), .None) => false
     }
     let verified = post_marker.database_oid == post_info.oid
@@ -630,7 +636,10 @@ pub fn verify_private_retired_and_drop(
     // Plain DROP DATABASE (NEVER WITH (FORCE)) after private isolation + post-rename OID proof.
     match exec_drop_database(mut admin, private_retire_name)? {
         .Dropped => VerifiedDropOutcome.Dropped
-        .DoesNotExist => VerifiedDropOutcome.DoesNotExist
+        .DoesNotExist => match query_database_name_by_oid(mut admin, spec.expected_oid)? {
+            .None => VerifiedDropOutcome.DoesNotExist
+            .Some(moved) => VerifiedDropOutcome.OwnershipLost { reason: "expected database still exists at '$moved'" }
+        }
         .ObjectInUse { sqlstate, message } => VerifiedDropOutcome.ObjectInUse { sqlstate, message }
     }
 }
@@ -973,6 +982,95 @@ pub fn reconcile_pending_creates(
     report.intent_outcomes
 }
 
+/// With no outstanding handoff journal, a stage is never a published fork. Its
+/// private name and catalog OID remain the recovery key until DROP is confirmed.
+/// Do not rename it a second time and introduce another unjournaled crash window.
+priv fn reconcile_orphan_stage(
+    config: AdapterConfig,
+    mut admin: pg.Conn,
+    intent: PendingCreateIntent,
+) -> IntentReconcileOutcome needs {
+    std.sys.Net, std.sys.Poll, std.sys.Fs,
+} fails { btm.core.AdapterError } {
+    let key = OwnedCatalogKey {
+        cluster_identity: intent.cluster_identity.clone()
+        database_name: intent.database_name.clone()
+    }
+    let catalog = lookup_owned_catalog_record(config.state_dir, key)?
+    let live = query_database_info(mut admin, intent.database_name)?
+    let oid = if catalog is .Some(rec) { rec.database_oid }
+        else if live is .Some(info) { info.oid } else { 0u64 }
+    let preserve = IntentReconcileOutcome.NeedsManualInspection {
+        database_name: intent.database_name.clone()
+        resource_identity: intent.resource_identity.clone()
+        database_oid: oid
+        record: btm.core.UnresolvedCleanupRecord {
+            resource_kind: intent.kind
+            resource_identity: intent.resource_identity.clone()
+            owner: intent.ownership.owner.clone()
+            generation: intent.ownership.generation
+            reason: "orphan stage '${intent.database_name}' could not be verified or safely disposed, preserving recovery evidence"
+            cause: .OwnershipLost { requires_operator_reclaim: true }
+        }
+    }
+    if !(intent.kind is .PostgresClone) || !(intent.ownership.resource_kind is .PostgresClone)
+        || intent.ownership.resource_identity != intent.resource_identity
+        || intent.created_by_run != intent.ownership.owner.run_id.value
+        || !has_source_prefix(intent.database_name, "btm_stg", config.source_database)
+        || (intent.physical_source_database.is_none() && !has_source_prefix(intent.source_database, "btm_tpl", config.source_database))
+        || is_reserved_database(intent.database_name, config)
+    {
+        return preserve
+    }
+    if catalog is .Some(cat) {
+        if cat.resource_kind != intent.kind || cat.resource_identity != intent.resource_identity
+            || cat.owner_role != intent.owner_role || cat.checkpoint_id != intent.checkpoint_id
+            || cat.generation != intent.ownership.generation || cat.run_id != intent.created_by_run
+            || cat.owner_id != intent.ownership.owner.owner_id
+            || query_database_name_by_oid(mut admin, cat.database_oid)? is .Some(name) && name != intent.database_name
+        {
+            return preserve
+        }
+    }
+    let .Some(info) = live else {
+        if catalog.is_some() { remove_owned_catalog_record(config.state_dir, key)? }
+        return IntentReconcileOutcome.IntentAbsentCleaned {
+            database_name: intent.database_name.clone()
+            resource_identity: intent.resource_identity.clone()
+        }
+    }
+    let .Some(raw) = info.comment else { return preserve }
+    let .Ok(marker) = (try DatabaseOwnershipMarker.decode_json(raw)) else { return preserve }
+    if marker.recovery_reservation.is_some() || catalog != .Some(marker.to_catalog_record()) {
+        return preserve
+    }
+    let spec = VerifiedDropSpec {
+        live_database_name: intent.database_name.clone()
+        expected_marker_database_name: intent.database_name.clone()
+        expected_cluster_identity: intent.cluster_identity.clone()
+        expected_oid: oid
+        expected_owner_role: intent.owner_role.clone()
+        expected_checkpoint_id: intent.checkpoint_id.clone()
+        expected_ownership: intent.ownership.clone()
+        require_admin_template_owner: false
+        allow_provisional: marker.provisional
+    }
+    if !(verify_db_before_private_retire(config, mut admin, spec)? is .Verified { .. }) {
+        return preserve
+    }
+    match verify_private_retired_and_drop(config, mut admin, intent.database_name, spec, .KeepConnectionPolicy)? {
+        .Dropped | .DoesNotExist => {
+            remove_owned_catalog_record(config.state_dir, key)?
+            IntentReconcileOutcome.OrphanStageRolledBack {
+                database_name: intent.database_name.clone()
+                resource_identity: intent.resource_identity.clone()
+                database_oid: oid
+            }
+        }
+        .OwnershipLost { .. } | .ObjectInUse { .. } => preserve
+    }
+}
+
 priv fn reconcile_pending_creates_with_conn_advisory_held(
     config: AdapterConfig,
     mut conn: pg.Conn,
@@ -992,21 +1090,49 @@ priv fn reconcile_pending_creates_with_conn_advisory_held(
     let manual_intent_keys: Set<str> = Set.new()
 
     for intent in ledger.intents {
-        if intent.cluster_identity != live_cluster_id {
+        if intent.cluster_identity != live_cluster_id || intent.source_identity != config.source_identity
+            || (intent.physical_source_database is .Some(src) && src != config.source_database)
+            || ((intent.kind is .PostgresTemplate) && intent.source_database != config.source_database)
+        {
             continue
         }
         let ikey = encode_intent_key(intent.intent_id, intent.database_name)
-        if is_reserved_database(intent.database_name, config) {
-            let _ = removed_intent_keys.insert(ikey)
+        if intent.database_name.starts_with("btm_stg_") {
+            let outcome = reconcile_orphan_stage(config, mut conn, intent)?
+            if outcome is .OrphanStageRolledBack { .. } | .IntentAbsentCleaned { .. } {
+                let _ = removed_intent_keys.insert(ikey)
+            }
+            outcomes.push(outcome)
+            continue
+        }
+        if is_reserved_database(intent.database_name, config)
+            || ((intent.kind is .PostgresClone) && intent.database_name != derive_managed_db_name(
+                .PostgresClone, config.source_database, intent.resource_identity,
+            ))
+        {
             outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
                 database_name: intent.database_name.clone()
                 resource_identity: intent.resource_identity.clone()
-                reason: "pre-create intent names a reserved database; refusing to touch"
+                reason: "pre-create intent names a reserved or foreign database, preserving evidence"
             })
             continue
         }
         let info_opt = query_database_info(mut conn, intent.database_name)?
         let .Some(info) = info_opt else {
+            let key = OwnedCatalogKey {
+                cluster_identity: live_cluster_id.clone()
+                database_name: intent.database_name.clone()
+            }
+            if lookup_owned_catalog_record(config.state_dir, key)? is .Some(cat)
+                && query_database_name_by_oid(mut conn, cat.database_oid)? is .Some(moved)
+            {
+                outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                    database_name: intent.database_name.clone()
+                    resource_identity: intent.resource_identity.clone()
+                    reason: "expected database still exists at '$moved', preserving create intent"
+                })
+                continue
+            }
             let _ = removed_intent_keys.insert(ikey)
             outcomes.push(IntentReconcileOutcome.IntentAbsentCleaned {
                 database_name: intent.database_name.clone()
@@ -1044,6 +1170,14 @@ priv fn reconcile_pending_creates_with_conn_advisory_held(
                                 database_name: intent.database_name.clone()
                             },
                         )?
+                        if marker.source_identity != config.source_identity || marker.recovery_reservation.is_some() {
+                            outcomes.push(IntentReconcileOutcome.RefusedForeignConflict {
+                                database_name: intent.database_name.clone()
+                                resource_identity: intent.resource_identity.clone()
+                                reason: "create intent conflicts with a different source or a live recovery reservation"
+                            })
+                            continue
+                        }
                         // P2.2: Explicitly distinguish provisional vs finalized markers!
                         if marker.provisional {
                             let prov_cat_ok = if cat_opt is .Some(cat) {
@@ -1230,7 +1364,9 @@ priv fn reconcile_pending_creates_with_conn_advisory_held(
         }
     }
 
-    apply_reconcile_intent_updates(config.state_dir, removed_intent_keys, manual_intent_keys)?
+    if !removed_intent_keys.is_empty() || !manual_intent_keys.is_empty() {
+        apply_reconcile_intent_updates(config.state_dir, removed_intent_keys, manual_intent_keys)?
+    }
     outcomes
 }
 
@@ -2011,6 +2147,7 @@ priv fn capture_with_admin(
         database_name: tpl_db_name.clone()
     }
     let pending_intent = PendingCreateIntent {
+        physical_source_database: .Some(config.source_database.clone())
         intent_id: intent_id.clone()
         kind: .PostgresTemplate
         cluster_identity: cluster_id.clone()
@@ -2291,6 +2428,7 @@ priv fn clear_reservation_comment_verified(
     mut admin: pg.Conn,
     db_name: str,
     expected_oid: u64,
+    expected_comment: str,
     clean_marker_json: str,
     inject_fail: bool,
 ) -> ReservationClearResult needs { std.sys.Net, std.sys.Poll } {
@@ -2298,6 +2436,12 @@ priv fn clear_reservation_comment_verified(
         return ReservationClearResult.Failed {
             detail: "injected failure clearing cluster recovery reservation on '$db_name'"
         }
+    }
+    let .Ok(.Some(before)) = (try query_database_info(mut admin, db_name)) else {
+        return ReservationClearResult.Failed { detail: "could not verify '$db_name' before clearing reservation" }
+    }
+    if before.oid != expected_oid || before.comment != .Some(expected_comment.clone()) {
+        return ReservationClearResult.Failed { detail: "database or reservation changed before clearing '$db_name'" }
     }
     match (try exec_comment_on_database(mut admin, db_name, clean_marker_json)) {
         .Ok(_) => ()
@@ -2404,11 +2548,12 @@ priv fn live_db_matches_exact_clone_marker(
 }
 
 /// Checks that `live_info` carries a decodable ownership marker whose optional explicit
-/// `ClusterRecoveryReservation` (if present) belongs strictly to `expected_operation_id`.
+/// `ClusterRecoveryReservation` (if present) matches the journal and locked physical source.
 /// Returns `false` if comment is missing, corrupt, or carries ANY other operation's reservation!
 priv fn live_db_reservation_matches_operation(
     live_info: CatalogDbInfo,
-    expected_operation_id: str,
+    journal: HandoffJournalEntry,
+    source_database: str,
 ) -> bool {
     let .Some(raw_comment) = live_info.comment else {
         return false
@@ -2417,7 +2562,17 @@ priv fn live_db_reservation_matches_operation(
         return false
     }
     if live_marker.recovery_reservation is .Some(res) {
-        return res.operation_id == expected_operation_id
+        if res.operation_id != journal.handoff_id || res.source_database != source_database
+            || res.canonical_db != journal.final_fork_db_name
+            || res.work_db != .Some(journal.work_db_name.clone())
+        {
+            return false
+        }
+        if live_info.oid == journal.old_oid {
+            return (res.kind is .HandoffRetiringOld) && res.retire_db == journal.retire_db_name
+        }
+        return live_info.oid == journal.work_oid && (res.kind is .HandoffRollbackDrop)
+            && journal.pending_drop_db_name == .Some(res.retire_db.clone())
     }
     true
 }
@@ -2524,7 +2679,7 @@ priv fn verify_uncommitted_handoff_rollback_plan(
     match retire_opt {
         .Some(ret_info) => {
             if !live_db_matches_exact_clone_marker(config, ret_info, journal.old_marker)
-                || !live_db_reservation_matches_operation(ret_info, journal.handoff_id)
+                || !live_db_reservation_matches_operation(ret_info, journal, config.source_database)
             {
                 return .Err("retired database '${journal.retire_db_name}' (oid=${ret_info.oid}) failed live ownership marker/OID/reservation/digest verification; preserving database and journal for manual inspection")
             }
@@ -2533,7 +2688,7 @@ priv fn verify_uncommitted_handoff_rollback_plan(
         .None => match canon_opt {
             .Some(ci) => {
                 if !live_db_matches_exact_clone_marker(config, ci, journal.old_marker)
-                    || !live_db_reservation_matches_operation(ci, journal.handoff_id)
+                    || !live_db_reservation_matches_operation(ci, journal, config.source_database)
                 {
                     return .Err("retired database '${journal.retire_db_name}' missing and canonical '${journal.final_fork_db_name}' (oid=${ci.oid}) does not hold verified previous fork; preserving for manual inspection")
                 }
@@ -2557,7 +2712,7 @@ priv fn verify_uncommitted_handoff_rollback_plan(
             // (after COMMENT update) OR exact `work_marker_expected` (before COMMENT update),
             // MUST NOT carry another operation's cluster recovery reservation, AND matching
             // durable catalog evidence MUST ALREADY exist!
-            if !live_db_reservation_matches_operation(ci, journal.handoff_id) {
+            if !live_db_reservation_matches_operation(ci, journal, config.source_database) {
                 return .Err("promoted database '${journal.final_fork_db_name}' (oid=${ci.oid}) carries a foreign or mismatched cluster recovery reservation (expected operation_id='${journal.handoff_id}'); refusing rollback and preserving database and journal for manual inspection")
             }
             if live_db_matches_exact_clone_marker(config, ci, journal.new_marker) {
@@ -2594,7 +2749,7 @@ priv fn verify_uncommitted_handoff_rollback_plan(
 
     if work_opt is .Some(wi) {
         // Reject any staged replacement carrying another operation's cluster recovery reservation!
-        if !live_db_reservation_matches_operation(wi, journal.handoff_id) {
+        if !live_db_reservation_matches_operation(wi, journal, config.source_database) {
             return .Err("staged database '${journal.work_db_name}' (oid=${wi.oid}) carries a foreign or mismatched cluster recovery reservation (expected operation_id='${journal.handoff_id}'); refusing rollback and preserving database and journal for manual inspection")
         }
         // Accept genuine pre-promotion work_marker_expected at work_db_name, OR — during
@@ -2649,7 +2804,7 @@ priv fn verify_uncommitted_handoff_rollback_plan(
             if pi.oid != journal.work_oid {
                 return .Err("rollback private drop database '$pdb' live OID ${pi.oid} != expected work_oid ${journal.work_oid}; preserving database and journal")
             }
-            if !live_db_reservation_matches_operation(pi, journal.handoff_id) {
+            if !live_db_reservation_matches_operation(pi, journal, config.source_database) {
                 return .Err("rollback private drop database '$pdb' (oid=${pi.oid}) carries a foreign or mismatched cluster recovery reservation (expected operation_id='${journal.handoff_id}'); refusing to drop and preserving database and journal for manual inspection")
             }
             if live_db_matches_exact_clone_marker(config, pi, work_marker_expected) {
@@ -2823,7 +2978,7 @@ priv fn rollback_verifying_canonical_handoff(
         .Ok(.Some(live_restored)) => {
             if !live_restored.allow_connections
                 || !live_db_matches_exact_clone_marker(config, live_restored, journal.old_marker)
-                || !live_db_reservation_matches_operation(live_restored, journal.handoff_id)
+                || !live_db_reservation_matches_operation(live_restored, journal, config.source_database)
             {
                 return HandoffRollbackOutcome.RollbackFailed {
                     canonical_db_name: journal.final_fork_db_name.clone()
@@ -3178,7 +3333,7 @@ priv fn rollback_verifying_canonical_handoff(
         .Ok(.Some(live_final)) => {
             if !live_final.allow_connections
                 || !live_db_matches_exact_clone_marker(config, live_final, journal.old_marker)
-                || !live_db_reservation_matches_operation(live_final, journal.handoff_id)
+                || !live_db_reservation_matches_operation(live_final, journal, config.source_database)
             {
                 return HandoffRollbackOutcome.RollbackFailed {
                     canonical_db_name: journal.final_fork_db_name.clone()
@@ -3191,6 +3346,7 @@ priv fn rollback_verifying_canonical_handoff(
                     mut admin,
                     journal.final_fork_db_name,
                     journal.old_oid,
+                    live_final.comment ?? "",
                     clean_old_json,
                     false,
                 ) {
@@ -3235,16 +3391,30 @@ priv fn reconcile_handoff_journal_with_conn(
     let .Some(journal) = load_handoff_journal(config.state_dir)? else {
         return HandoffReconcileOutcome.Clean
     }
-    if journal.cluster_identity != live_cluster_id || journal.source_identity != config.source_identity {
+    let committed = journal.phase is .CommittedReadyToDisposeOld
+    let old_name = query_database_name_by_oid(mut admin, journal.old_oid)?
+    let work_name = query_database_name_by_oid(mut admin, journal.work_oid)?
+    let old_moved = old_name is .Some(old) && old != journal.final_fork_db_name
+        && old != journal.retire_db_name && !(committed && journal.pending_drop_db_name == old_name)
+    let work_moved = work_name is .Some(work) && work != journal.final_fork_db_name
+        && work != journal.work_db_name && (committed || journal.pending_drop_db_name != work_name)
+    if journal.cluster_identity != live_cluster_id || journal.source_identity != config.source_identity
+        || (journal.physical_source_database is .Some(src) && src != config.source_database)
+        || !has_source_prefix(journal.work_db_name, "btm_stg", config.source_database)
+        || !has_source_prefix(journal.retire_db_name, "btm_ret", config.source_database)
+        || journal.final_fork_db_name != derive_managed_db_name(.PostgresClone, config.source_database, journal.new_ownership.resource_identity)
+        || (journal.pending_drop_db_name is .Some(drop) && !has_source_prefix(drop, "btm_drp", config.source_database))
+        || old_moved || work_moved
+    {
         return HandoffReconcileOutcome.NeedsManualInspection {
             handoff_id: journal.handoff_id.clone()
-            reason: "handoff journal cluster/source identity does not match this adapter"
+            reason: "handoff journal cluster, physical source or database OID location mismatch"
             record: btm.core.UnresolvedCleanupRecord {
                 resource_kind: .PostgresClone
                 resource_identity: journal.new_ownership.resource_identity.clone()
                 owner: journal.new_ownership.owner.clone()
                 generation: journal.new_generation
-                reason: "handoff journal cluster_identity '${journal.cluster_identity}' does not match live '$live_cluster_id'"
+                reason: "handoff recovery identity mismatch, preserving journal and databases"
                 cause: .OwnershipLost { requires_operator_reclaim: true }
             }
         }
@@ -3299,6 +3469,7 @@ priv fn reconcile_handoff_journal_with_conn(
             let canon_opt = query_database_info(mut admin, journal.final_fork_db_name)?
             let canon_ok = if canon_opt is .Some(ci) {
                 live_db_matches_exact_clone_marker(config, ci, journal.new_marker)
+                    && live_db_reservation_matches_operation(ci, journal, config.source_database)
             } else {
                 false
             }
@@ -3322,7 +3493,7 @@ priv fn reconcile_handoff_journal_with_conn(
             // Finding 4: Check pre-persisted private drop name (`btm_drp_*`) FIRST!
             if journal.pending_drop_db_name is .Some(pdb) {
                 if query_database_info(mut admin, pdb)? is .Some(pdb_info) {
-                    if !live_db_reservation_matches_operation(pdb_info, journal.handoff_id) {
+                    if !live_db_reservation_matches_operation(pdb_info, journal, config.source_database) {
                         return HandoffReconcileOutcome.NeedsManualInspection {
                             handoff_id: journal.handoff_id.clone()
                             reason: "pre-persisted private drop database '$pdb' carries mismatched cluster recovery reservation; preserving database and journal"
@@ -3417,7 +3588,7 @@ priv fn reconcile_handoff_journal_with_conn(
             // If `retire_db_name` still exists (crash before rename), persist `btm_drp_*` first
             // (if not already persisted) and execute the verified private-retire drop gate!
             if query_database_info(mut admin, journal.retire_db_name)? is .Some(ret_info) {
-                if !live_db_reservation_matches_operation(ret_info, journal.handoff_id) {
+                if !live_db_reservation_matches_operation(ret_info, journal, config.source_database) {
                     return HandoffReconcileOutcome.NeedsManualInspection {
                         handoff_id: journal.handoff_id.clone()
                         reason: "retired fork '${journal.retire_db_name}' carries mismatched cluster recovery reservation; preserving database and journal"
@@ -3880,7 +4051,7 @@ priv fn dispose_staged_work_db_journaled(
     match (try query_database_info(mut admin, journal.work_db_name)) {
         .Ok(.Some(live_w)) => {
             if live_w.oid != journal.work_oid
-                || !live_db_reservation_matches_operation(live_w, journal.handoff_id)
+                || !live_db_reservation_matches_operation(live_w, journal, config.source_database)
             {
                 return JournaledWorkDisposalOutcome.PendingCleanupRetained {
                     detail: "staged replacement '${journal.work_db_name}' (oid=${live_w.oid}) diverged or carries foreign reservation; handoff journal retained"
@@ -4096,6 +4267,7 @@ priv fn finalize_restored_fork(
         final_marker.validate()?
 
         let journal_retiring = HandoffJournalEntry {
+            physical_source_database: .Some(config.source_database.clone())
             journal_version: 1
             handoff_id: old_fork.handoff_id.clone()
             cluster_identity: spec.live_cluster_id.clone()
@@ -4154,6 +4326,7 @@ priv fn finalize_restored_fork(
                     mut admin,
                     spec.final_fork_db_name,
                     old_fork.old_oid,
+                    reserved_old_marker.encode_json(),
                     clean_old_marker_json,
                     fail_clear_early,
                 ) {
@@ -4181,6 +4354,7 @@ priv fn finalize_restored_fork(
                     mut admin,
                     spec.final_fork_db_name,
                     old_fork.old_oid,
+                    reserved_old_marker.encode_json(),
                     clean_old_marker_json,
                     fail_clear_early,
                 ) {
@@ -4240,6 +4414,7 @@ priv fn finalize_restored_fork(
                     mut admin,
                     spec.final_fork_db_name,
                     old_fork.old_oid,
+                    reserved_old_marker.encode_json(),
                     clean_old_marker_json,
                     fail_clear_early,
                 ) {
@@ -4578,17 +4753,7 @@ priv fn restore_with_admin(
         },
     )?
 
-    // Source-wide active-recovery guard for ALL generation-advancing ownership handoffs!
-    // Blocks starting or committing ANY handoff on physical source `config.source_database`
-    // (even on a disjoint fork destination or from a different `state_dir`) while ANY local
-    // recovery record OR cluster-visible recovery reservation is active for that physical source!
     if req.ownership_handoff.is_some() {
-        ensure_no_source_wide_active_recovery(
-            config,
-            mut admin,
-            live_cluster_id,
-            "start ownership handoff",
-        )?
         if load_persisted_quiescence_bundle(config.state_dir)? is .Some(qb) {
             if qb.participant.participant_id != config.participant_id
                 || qb.participant.target_identity != config.source_identity
@@ -4730,6 +4895,17 @@ priv fn restore_with_admin(
         })
     }
 
+    // Report a lost destination marker as RefusedOwnershipLost above. Still under the same
+    // advisory lock, exclude recovery anywhere on this source before the first durable write.
+    if req.ownership_handoff.is_some() {
+        ensure_no_source_wide_active_recovery(
+            config,
+            mut admin,
+            live_cluster_id,
+            "start ownership handoff",
+        )?
+    }
+
     // Choose target DB name to clone into: fresh staged temp DB during OwnershipHandoff,
     // or canonical fork_db_name when destination is unoccupied.
     let work_db_name = if handoff_old.is_some() {
@@ -4747,6 +4923,7 @@ priv fn restore_with_admin(
         database_name: work_db_name.clone()
     }
     let pending_intent = PendingCreateIntent {
+        physical_source_database: .Some(config.source_database.clone())
         intent_id: work_intent_id.clone()
         kind: .PostgresClone
         cluster_identity: live_cluster_id.clone()
@@ -5074,6 +5251,17 @@ priv fn complete_pending_cleanup_retirement_with_conn(
     std.sys.Poll,
     std.sys.Fs,
 } fails { btm.core.AdapterError } {
+    if entry.source_identity != config.source_identity
+        || (entry.physical_source_database is .Some(src) && src != config.source_database)
+        || !has_source_prefix(entry.private_drop_db_name, "btm_drp", config.source_database)
+        || (entry.physical_source_database.is_some() && entry.original_database_name != derive_managed_db_name(
+            entry.expected_ownership.resource_kind, config.source_database, entry.expected_ownership.resource_identity,
+        ))
+    {
+        return StandaloneRetirementResult.OwnershipLost {
+            reason: "retirement '${entry.retirement_id}' does not belong to the locked physical source"
+        }
+    }
     let orig_cat_key = OwnedCatalogKey {
         cluster_identity: entry.cluster_identity.clone()
         database_name: entry.original_database_name.clone()
@@ -5120,7 +5308,9 @@ priv fn complete_pending_cleanup_retirement_with_conn(
                 reason: "retired database '${entry.private_drop_db_name}' (oid=${priv_info.oid}) carries a corrupt COMMENT ON DATABASE; preserving database and retirement record"
             }
         }
-        if live_marker.verification_digest != entry.expected_verification_digest {
+        if live_marker.verification_digest != entry.expected_verification_digest
+            || !catalog_record_matches_marker(cat, entry.original_database_name, live_marker)
+        {
             return StandaloneRetirementResult.OwnershipLost {
                 reason: "retired database '${entry.private_drop_db_name}' verification_digest diverged from pending retirement record; preserving database and retirement record"
             }
@@ -5128,6 +5318,8 @@ priv fn complete_pending_cleanup_retirement_with_conn(
         if live_marker.recovery_reservation is .Some(res) {
             let res_ok = (res.kind is .StandaloneCleanupRetirement)
                 && res.operation_id == entry.retirement_id
+                && res.source_database == config.source_database
+                && res.work_db.is_none()
                 && res.canonical_db == entry.original_database_name
                 && res.retire_db == entry.private_drop_db_name
                 && res.resource_identity == entry.expected_ownership.resource_identity
@@ -5139,6 +5331,11 @@ priv fn complete_pending_cleanup_retirement_with_conn(
             }
         }
 
+        if entry.physical_source_database.is_some() && live_marker.recovery_reservation.is_none() {
+            return StandaloneRetirementResult.OwnershipLost {
+                reason: "private retirement lost its required reservation"
+            }
+        }
         let drop_spec = VerifiedDropSpec {
             live_database_name: entry.private_drop_db_name.clone()
             expected_marker_database_name: entry.original_database_name.clone()
@@ -5216,6 +5413,7 @@ priv fn complete_pending_cleanup_retirement_with_conn(
                     mut admin,
                     entry.original_database_name,
                     entry.expected_oid,
+                    raw,
                     marker.without_reservation().encode_json(),
                     false,
                 ) {
@@ -5229,6 +5427,11 @@ priv fn complete_pending_cleanup_retirement_with_conn(
             StandaloneRetirementResult.UnstartedCleared
         }
         .None => {
+            if query_database_name_by_oid(mut admin, entry.expected_oid)? is .Some(moved) {
+                return StandaloneRetirementResult.OwnershipLost {
+                    reason: "retirement OID ${entry.expected_oid} still exists at '$moved'"
+                }
+            }
             // Neither `private_drop_db_name` nor `original_database_name` exists (crash occurred
             // after `DROP DATABASE <btm_drp_*>` and before removing catalog/retirement records).
             if lookup_owned_catalog_record(config.state_dir, orig_cat_key)? is .Some(cat)
@@ -5574,7 +5777,8 @@ priv fn cleanup_with_admin(
         live_info.database_name,
         false,
     )
-    let live_intact = live_marker.database_oid == live_info.oid
+    let live_intact = live_info.database_name == derived_name
+        && live_marker.database_oid == live_info.oid
         && live_marker.cluster_identity == live_cluster_id
         && live_marker.database_name == live_info.database_name
         && live_marker.owner_role == live_info.owner_role
@@ -5616,6 +5820,7 @@ priv fn cleanup_with_admin(
     record_pending_cleanup_retirement(
         config.state_dir,
         PendingCleanupRetirement {
+            physical_source_database: .Some(config.source_database.clone())
             retirement_id: retirement_id.clone()
             cluster_identity: live_cluster_id.clone()
             source_identity: config.source_identity.clone()
@@ -5697,6 +5902,7 @@ priv fn cleanup_with_admin(
                                 mut admin,
                                 live_info.database_name,
                                 live_info.oid,
+                                reserved_cleanup_marker.encode_json(),
                                 clean_marker_json,
                                 fail_clear_cleanup,
                             ) {
@@ -5743,6 +5949,7 @@ priv fn cleanup_with_admin(
                                 mut admin,
                                 live_info.database_name,
                                 live_info.oid,
+                                reserved_cleanup_marker.encode_json(),
                                 clean_marker_json,
                                 fail_clear_cleanup,
                             ) {
@@ -5776,6 +5983,7 @@ priv fn cleanup_with_admin(
                         mut admin,
                         live_info.database_name,
                         live_info.oid,
+                        reserved_cleanup_marker.encode_json(),
                         clean_marker_json,
                         fail_clear_cleanup,
                     ) is .ClearedVerified {

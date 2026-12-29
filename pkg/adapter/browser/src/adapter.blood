@@ -17,8 +17,12 @@ pub enum HandoffFaultPoint {
     CrashAfterPromoteBeforeMarkerCommit
     /// Simulates abrupt crash (NO in-process rollback!) after committing new marker, before removing rbk_path/journal.
     CrashAfterMarkerCommitBeforeCleanup
+    /// Simulates backup directory deletion failure after committing new marker (journal MUST stay!).
+    BackupDeleteFailureAfterCommit
     /// Simulates abrupt crash (NO in-process rollback!) during first-time restore with pending_commit=true.
     CrashDuringPendingFirstRestore
+    /// Simulates hard-kill during first-time restore leaving a pre-recorded `.btm-br-excl-*.tmp` file inside dest_dir.
+    CrashDuringPendingFirstRestoreWithTmp
     /// Simulates source profile becoming unreadable right before capture's final verification read.
     CaptureFinalReadFailure
 }
@@ -751,10 +755,12 @@ priv fn reconcile_single_handoff_journal(
             }
         }
         if path_present_or_dangling(j.rbk_path) {
-            if !remove_verified_owned_dir(j.rbk_path, j.prior_dir_fid, j.prior_owned_files) {
+            if !remove_verified_owned_dir(j.rbk_path, j.prior_dir_fid, j.prior_owned_files)
+                || path_present_or_dangling(j.rbk_path)
+            {
                 return StartupReconcileAction.NeedsManualInspection {
                     destination_identity: j.destination_identity.clone()
-                    reason: "failed verified removal of backup dir '${j.rbk_path}' during handoff roll-forward"
+                    reason: "failed verified removal of backup dir '${j.rbk_path}' during handoff roll-forward; retaining journal"
                 }
             }
         }
@@ -888,10 +894,17 @@ priv fn reconcile_pending_first_restore(
         })
     }
     if path_present_or_dangling(dest_dir) {
-        if sc.dir_id is .Some(expected_dfid) && (try stat_bound_dir_id(dest_dir)) != .Ok(expected_dfid) {
+        // NEVER delete anything when `dir_id` is missing or mismatches the live directory's (dev, ino)!
+        let .Some(expected_dfid) = sc.dir_id else {
             return .Some(StartupReconcileAction.NeedsManualInspection {
                 destination_identity: rid
-                reason: "pending restore directory (dev, ino) drifted; refusing deletion"
+                reason: "pending restore ownership sidecar is missing bound dir_id; refusing deletion to protect unverified directory"
+            })
+        }
+        if (try stat_bound_dir_id(dest_dir)) != .Ok(expected_dfid) {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending restore directory (dev, ino) drifted from bound dir_id; refusing deletion"
             })
         }
         let .Ok(entries) = try std.sys.Fs.list(dest_dir) else {
@@ -900,35 +913,88 @@ priv fn reconcile_pending_first_restore(
                 reason: "cannot list pending restore directory '$dest_dir'"
             })
         }
-        // Only remove regular profile files (`storage_state.json`, `profile_meta.json`); never touch foreign files!
+        let owned_by_name: Map<str, BoundFileId> = Map.new()
+        for f in sc.owned_files {
+            owned_by_name.insert(f.relative_path.clone(), f.file_id)
+        }
+        let allowed_tmps: Set<str> = Set.new()
+        for tf in sc.pending_tmp_files {
+            let _ = allowed_tmps.insert(tf.clone())
+        }
+
+        // Verify EVERY entry before deleting anything:
+        // 1. Owned file already recorded -> exact (dev, ino) match required.
+        // 2. Recorded pending `.btm-br-excl-*.tmp` leaf -> regular file inside our (dev, ino)-bound dir.
+        // 3. `storage_state.json` / `profile_meta.json` linked right before marker update -> exact SHA-256 match required.
+        // 4. Anything else -> refuse with NeedsManualInspection, zero deletions!
+        let verified_targets: Vec<(str, BoundFileId)> = []
         for ent in entries {
-            if ent.name != STORAGE_STATE_FILENAME && ent.name != PROFILE_META_FILENAME {
-                return .Some(StartupReconcileAction.NeedsManualInspection {
-                    destination_identity: rid
-                    reason: "unexpected entry '${ent.name}' inside pending restore dir '$dest_dir'; preserving directory"
-                })
-            }
             let full = std.path.normalize("${dest_dir}/${ent.name}")
-            if (try stat_bound_file_id(full)).is_err() {
+            let .Ok(live_fid) = try stat_bound_file_id(full) else {
                 return .Some(StartupReconcileAction.NeedsManualInspection {
                     destination_identity: rid
                     reason: "entry '${ent.name}' inside pending restore dir is not a regular file"
                 })
             }
-        }
-        for ent in entries {
-            let full = std.path.normalize("${dest_dir}/${ent.name}")
-            match try std.sys.Fs.remove(full) {
-                .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
-                .Err(io_err) => {
+            if owned_by_name.lookup(ent.name) is .Some(expected_fid) {
+                if live_fid != expected_fid {
                     return .Some(StartupReconcileAction.NeedsManualInspection {
                         destination_identity: rid
-                        reason: "failed removing pending restore file '$full': $io_err"
+                        reason: "entry '${ent.name}' inside pending restore dir (dev, ino) drifted; preserving directory"
+                    })
+                }
+                verified_targets.push((full, expected_fid))
+            } else if allowed_tmps.contains(ent.name) {
+                verified_targets.push((full, live_fid))
+            } else if ent.name == STORAGE_STATE_FILENAME && sc.pending_storage_digest is .Some(exp_d) {
+                let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+                let .Some(b) = bytes_opt else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "failed reading pending '${ent.name}' to verify digest; preserving directory"
+                    })
+                }
+                if btm.core.sha256_hex_digest(b) != exp_d {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "pending '${ent.name}' digest mismatches expected restore payload; refusing to delete foreign file"
+                    })
+                }
+                verified_targets.push((full, live_fid))
+            } else if ent.name == PROFILE_META_FILENAME && sc.pending_meta_digest is .Some(exp_d) {
+                let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+                let .Some(b) = bytes_opt else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "failed reading pending '${ent.name}' to verify digest; preserving directory"
+                    })
+                }
+                if btm.core.sha256_hex_digest(b) != exp_d {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "pending '${ent.name}' digest mismatches expected restore payload; refusing to delete foreign file"
+                    })
+                }
+                verified_targets.push((full, live_fid))
+            } else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "unexpected entry '${ent.name}' inside pending restore dir '$dest_dir'; preserving directory"
+                })
+            }
+        }
+        for (full, expected_fid) in verified_targets {
+            match remove_if_file_id_strict(full, expected_fid) {
+                .Removed | .AlreadyAbsent => ()
+                .InodeMismatch { detail } | .IoFailed { detail } => {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "failed verified removal of pending restore file '$full': $detail"
                     })
                 }
             }
         }
-        if !try_remove_empty_dir(dest_dir) {
+        if (try stat_bound_dir_id(dest_dir)) != .Ok(expected_dfid) || !try_remove_empty_dir(dest_dir) {
             return .Some(StartupReconcileAction.NeedsManualInspection {
                 destination_identity: rid
                 reason: "failed removing pending restore directory '$dest_dir'"
@@ -1452,36 +1518,12 @@ pub layer BrowserAdapter.Playwright(
                 }
 
                 // === FIRST-TIME EXCLUSIVE RESTORE ===
-                let canon_dest = canonicalize_with_existing_ancestor(dest_dir)
-                let pending_sidecar = OwnershipSidecar {
-                    version: BROWSER_OWNERSHIP_SIDECAR_VERSION
-                    ownership: req.destination.ownership.clone()
-                    ownership_lost: false
-                    cleanup_attempts: 0
-                    pending_commit: true
-                    dir_id: .None
-                    canonical_path: canon_dest.clone()
-                    source_profile_identity: .Some(st.source_profile_identity.clone())
-                    expected_artifact_digest: .Some(art.digest.clone())
-                    expected_redacted: .Some(bundle.redacted)
-                    owned_files: []
-                }
-                let pending_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
-                let .Some(pending_marker_fid) = create_exclusive_file_bytes_bound(
-                    marker_path,
-                    pending_bytes,
-                )? else {
-                    return btm.core.RestoreOutcome.RefusedDestinationOccupied {
-                        destination_identity: dest_id.clone()
-                        current_owner_id: "concurrent_owner"
-                        reason: "destination ownership marker '$marker_path' became occupied concurrently"
-                    }
-                }
-
+                // Create dest_dir FIRST (atomic mkdir never overwrites existing dirs!) so its
+                // exact `(dev, ino)` `new_dir_fid`, expected file digests, and exact temp filenames
+                // are bound inside the pending ownership marker BEFORE writing any files!
                 match try std.sys.Fs.create_dir(dest_dir) {
                     .Ok(_) => ()
                     .Err(std.sys.IoError { kind: .Exists, .. }) => {
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "unowned_foreign"
@@ -1489,7 +1531,6 @@ pub layer BrowserAdapter.Playwright(
                         }
                     }
                     .Err(io_err) => {
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "browser_restore.mkdir_dest"
                             reason: "failed creating disposable browser profile dir '$dest_dir': $io_err"
@@ -1497,14 +1538,71 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
                 let new_dir_fid = stat_bound_dir_id(dest_dir)?
+                let canon_dest = canonicalize_with_existing_ancestor(dest_dir)
+                let tmp_salt = st.next_tmp_seq
+                st.next_tmp_seq = tmp_salt + 1
+                let storage_tmp_name = ".btm-br-excl-storage-${tmp_salt}.tmp"
+                let meta_tmp_name = ".btm-br-excl-meta-${tmp_salt}.tmp"
+                let storage_tmp_path = std.path.normalize("${dest_dir}/${storage_tmp_name}")
+                let meta_tmp_path = std.path.normalize("${dest_dir}/${meta_tmp_name}")
+                let storage_digest = btm.core.sha256_hex_digest(storage_bytes)
+                let meta_digest = btm.core.sha256_hex_digest(meta_bytes)
+
+                let pending_sidecar = OwnershipSidecar {
+                    version: BROWSER_OWNERSHIP_SIDECAR_VERSION
+                    ownership: req.destination.ownership.clone()
+                    ownership_lost: false
+                    cleanup_attempts: 0
+                    pending_commit: true
+                    dir_id: .Some(new_dir_fid)
+                    canonical_path: canon_dest.clone()
+                    source_profile_identity: .Some(st.source_profile_identity.clone())
+                    expected_artifact_digest: .Some(art.digest.clone())
+                    expected_redacted: .Some(bundle.redacted)
+                    owned_files: []
+                    pending_tmp_files: [storage_tmp_name.clone(), meta_tmp_name.clone()]
+                    pending_storage_digest: .Some(storage_digest.clone())
+                    pending_meta_digest: .Some(meta_digest.clone())
+                }
+                let pending_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
+                let .Some(pending_marker_fid) = create_exclusive_file_bytes_bound(
+                    marker_path,
+                    pending_bytes,
+                )? else {
+                    if (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_fid) {
+                        let _ = try_remove_empty_dir(dest_dir)
+                    }
+                    return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                        destination_identity: dest_id.clone()
+                        current_owner_id: "concurrent_owner"
+                        reason: "destination ownership marker '$marker_path' became occupied concurrently"
+                    }
+                }
+                let cur_marker_fid = pending_marker_fid
+                let cur_marker_bytes = pending_bytes
+
                 let storage_path = std.path.normalize("${dest_dir}/${STORAGE_STATE_FILENAME}")
                 let meta_path = std.path.normalize("${dest_dir}/${PROFILE_META_FILENAME}")
 
-                let storage_fid = match try create_exclusive_file_bytes_bound(storage_path, storage_bytes) {
+                // Simulated hard-kill leaving the exact pre-recorded `.btm-br-excl-*.tmp` inside dest_dir!
+                if st.handoff_fault is .CrashDuringPendingFirstRestoreWithTmp {
+                    st.handoff_fault = .None
+                    let _ = create_exclusive_pending_tmp_only(storage_tmp_path, storage_bytes)?
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "browser_restore.simulated_crash_pending_tmp"
+                        reason: "simulated abrupt crash leaving recorded pending temp file '$storage_tmp_name' inside dest_dir"
+                    }
+                }
+
+                let storage_fid = match try create_exclusive_file_bytes_bound_with_tmp(
+                    storage_path,
+                    storage_tmp_path,
+                    storage_bytes,
+                ) {
                     .Ok(.Some(fid)) => fid
                     .Ok(.None) => {
                         cleanup_staged_profile_dir(dest_dir, .None, .None)
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                        let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "browser_restore.write_storage"
                             reason: "storage_state.json already existed inside newly created '$dest_dir'"
@@ -1512,12 +1610,39 @@ pub layer BrowserAdapter.Playwright(
                     }
                     .Err(err) => {
                         cleanup_staged_profile_dir(dest_dir, .None, .None)
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                        let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                         fail err.clone()
                     }
                 }
 
-                // Simulated crash mid-first-restore (leaving pending_commit=true + partial storage_state.json!).
+                // Immediately bind storage_fid into the pending ownership marker before proceeding!
+                let pending_with_storage = OwnershipSidecar {
+                    owned_files: [OwnedProfileFile {
+                        relative_path: STORAGE_STATE_FILENAME
+                        file_id: storage_fid
+                    }]
+                    ..pending_sidecar.clone()
+                }
+                let pws_bytes = std.bytes.of_str(std.json.encode(pending_with_storage))
+                match try replace_bound_file_atomic(
+                    marker_path,
+                    st.source_profile_path,
+                    cur_marker_fid,
+                    cur_marker_bytes,
+                    pws_bytes,
+                ) {
+                    .Ok(next_fid) => {
+                        cur_marker_fid = next_fid
+                        cur_marker_bytes = pws_bytes
+                    }
+                    .Err(err) => {
+                        cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .None)
+                        let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
+                        fail err.clone()
+                    }
+                }
+
+                // Simulated crash mid-first-restore (leaving pending_commit=true + bound dir_id + storage_fid!).
                 if st.handoff_fault is .CrashDuringPendingFirstRestore {
                     st.handoff_fault = .None
                     fail btm.core.AdapterError.TransientFailure {
@@ -1526,11 +1651,15 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
 
-                let meta_fid = match try create_exclusive_file_bytes_bound(meta_path, meta_bytes) {
+                let meta_fid = match try create_exclusive_file_bytes_bound_with_tmp(
+                    meta_path,
+                    meta_tmp_path,
+                    meta_bytes,
+                ) {
                     .Ok(.Some(fid)) => fid
                     .Ok(.None) => {
                         cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .None)
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                        let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "browser_restore.write_meta"
                             reason: "profile_meta.json already existed inside newly created '$dest_dir'"
@@ -1538,7 +1667,7 @@ pub layer BrowserAdapter.Playwright(
                     }
                     .Err(err) => {
                         cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .None)
-                        let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                        let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                         fail err.clone()
                     }
                 }
@@ -1546,7 +1675,7 @@ pub layer BrowserAdapter.Playwright(
                 let verify_res = try reconstruct_and_verify_profile_dir(dest_dir, art)
                 let .Ok((_, actual_digest)) = verify_res else {
                     cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .Some(meta_fid))
-                    let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                    let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                     return btm.core.RestoreOutcome.IntegrityFailed {
                         artifact_id: art.artifact_id.clone()
                         reason: "restored browser profile failed post-write read-back verification"
@@ -1554,7 +1683,7 @@ pub layer BrowserAdapter.Playwright(
                 }
                 if actual_digest != art.digest {
                     cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .Some(meta_fid))
-                    let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                    let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                     return btm.core.RestoreOutcome.IntegrityFailed {
                         artifact_id: art.artifact_id.clone()
                         reason: "restored browser profile recomputed digest mismatches artifact.digest"
@@ -1587,12 +1716,12 @@ pub layer BrowserAdapter.Playwright(
                 if (try replace_bound_file_atomic(
                     marker_path,
                     st.source_profile_path,
-                    pending_marker_fid,
-                    pending_bytes,
+                    cur_marker_fid,
+                    cur_marker_bytes,
                     final_bytes,
                 )) is .Err(err) {
                     cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .Some(meta_fid))
-                    let _ = remove_matching_marker(marker_path, pending_marker_fid, pending_bytes)
+                    let _ = remove_matching_marker(marker_path, cur_marker_fid, cur_marker_bytes)
                     fail err.clone()
                 }
                 let _ = sync_dir_best_effort(dest_dir)
@@ -1928,8 +2057,25 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // Step 5: Remove verified prior owned files in rbk_path, then remove durable journal!
-            let _ = remove_verified_owned_dir(rbk_path, prior_dir_fid, prior_sc.owned_files)
+            // Step 5: Remove verified prior owned files in rbk_path, and ONLY delete the durable
+            // handoff journal AFTER confirming rbk_path is completely gone! If backup removal fails,
+            // retain the journal so reconcile_on_startup retries cleanup instead of stranding backup.
+            let backup_removed = if injected_fault is .BackupDeleteFailureAfterCommit {
+                false
+            } else {
+                remove_verified_owned_dir(rbk_path, prior_dir_fid, prior_sc.owned_files)
+                    && (try probe_path_exists_strict(rbk_path)) == .Ok(false)
+            }
+            if !backup_removed {
+                let _ = sync_dir_best_effort(parent_dir)
+                if req.fencing.generation > st.current_generation {
+                    st.current_generation = req.fencing.generation
+                }
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.cleanup_backup"
+                    reason: "new browser context committed at gen ${req.fencing.generation}, but prior backup '$rbk_path' could not be removed; retained durable handoff journal '$journal_path' for reconcile_on_startup"
+                }
+            }
             let _ = remove_matching_marker(journal_path, journal_fid, journal_bytes)
             let _ = sync_dir_best_effort(parent_dir)
 

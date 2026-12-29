@@ -1,0 +1,807 @@
+namespace btm.adapter.workspace
+
+/// Raw result of a bounded `git` subprocess execution with exact binary `stdout`/`stderr`.
+pub struct GitRunResult {
+    pub exit_code: i32
+    pub stdout: Vec<u8>
+    pub stderr: Vec<u8>
+}
+
+/// Returns true if `key` is a Git repository-redirecting, config-injecting, or prompt
+/// environment variable that must NEVER be inherited by adapter `git` subprocesses.
+priv fn is_blocked_git_env_key(key: str) -> bool {
+    let lower = ascii_lower(key)
+    lower.starts_with("git_")
+        || lower == "ssh_askpass"
+        || lower == "gcm_interactive"
+}
+
+/// Builds a strictly sanitized environment vector for every `git` subprocess call:
+/// strips EVERY inherited `GIT_*` variable (including `GIT_DIR`, `GIT_WORK_TREE`,
+/// `GIT_INDEX_FILE`, `GIT_COMMON_DIR`, `GIT_OBJECT_DIRECTORY`, `GIT_ALTERNATE_OBJECT_DIRECTORIES`,
+/// `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_COUNT`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`,
+/// `GIT_PREFIX`, `GIT_SUPER_PREFIX`, `GIT_NAMESPACE`, `GIT_SHALLOW_FILE`, `GIT_GRAFT_FILE`),
+/// preserves `PATH`, and enforces non-interactive, hook-free, lock-free defaults.
+pub fn build_sanitized_git_env() -> Vec<str> needs { std.sys.Env } {
+    let env_list: Vec<str> = []
+    let saw_path = false
+    for (k, v) in std.sys.Env.vars() {
+        if k.is_empty() || is_blocked_git_env_key(k) {
+            continue
+        }
+        if k == "PATH" {
+            saw_path = true
+        }
+        env_list.push("$k=$v")
+    }
+    if !saw_path {
+        env_list.push("PATH=/usr/local/bin:/usr/bin:/bin")
+    }
+    env_list.push("GIT_OPTIONAL_LOCKS=0")
+    env_list.push("GIT_TERMINAL_PROMPT=0")
+    env_list.push("GIT_CONFIG_NOSYSTEM=1")
+    env_list.push("GIT_ATTR_NOSYSTEM=1")
+    env_list.push("GIT_CONFIG_GLOBAL=/dev/null")
+    env_list.push("GIT_ASKPASS=/usr/bin/true")
+    env_list.push("GCM_INTERACTIVE=never")
+    env_list
+}
+
+/// Builds the centralized hardened `git` argv array disabling repo hooks (`core.hooksPath=/dev/null`),
+/// index auto-refresh writes (`diff.autoRefreshIndex=false`), fsmonitor, untracked cache writes,
+/// external diff drivers, CRLF translation, and background GC.
+priv fn build_hardened_git_argv(
+    repo_dir: str,
+    git_args: Vec<str>,
+    read_only: bool,
+) -> Vec<str> {
+    let argv: Vec<str> = Vec.with_capacity(git_args.len() + 20)
+    if read_only {
+        argv.push("--no-optional-locks")
+    }
+    argv.push("-C")
+    argv.push(repo_dir.clone())
+    argv.push("-c")
+    argv.push("core.hooksPath=/dev/null")
+    argv.push("-c")
+    argv.push("core.quotepath=false")
+    argv.push("-c")
+    argv.push("core.fsmonitor=false")
+    argv.push("-c")
+    argv.push("core.autocrlf=false")
+    argv.push("-c")
+    argv.push("core.untrackedCache=false")
+    argv.push("-c")
+    argv.push("diff.autoRefreshIndex=false")
+    argv.push("-c")
+    argv.push("diff.external=")
+    argv.push("-c")
+    argv.push("gc.auto=0")
+    for arg in git_args {
+        argv.push(arg.clone())
+    }
+    argv
+}
+
+/// Runs `git` with explicit argv array (zero shell invocation), sanitized env (all inherited
+/// `GIT_*` stripped), `-C <repo_dir>`, disabled hooks (`core.hooksPath=/dev/null`), disabled
+/// index auto-refresh (`diff.autoRefreshIndex=false`), optional `--no-optional-locks`, and
+/// bounded `timeout_ns`. Uses pure `std.sys.Process.run_status` (zero `.Ffi`).
+pub fn run_git_raw(
+    repo_dir: str,
+    git_args: Vec<str>,
+    read_only: bool,
+    timeout_ns: u64,
+) -> GitRunResult needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    if repo_dir.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "git.repo_dir"
+            reason: "repo_dir must be non-empty"
+        }
+    }
+    let argv = build_hardened_git_argv(repo_dir, git_args, read_only)
+    let clean_env = build_sanitized_git_env()
+    let cmd = std.sys.Command {
+        program: "git"
+        args: argv
+        cwd: repo_dir.clone()
+        env: .Some(clean_env)
+        stdout: std.sys.Stream.Capture
+        stderr: std.sys.Stream.Capture
+        timeout_ns
+    }
+    let out = try {
+        std.sys.Process.run_status(cmd)?
+    } catch {
+        std.sys.IoError { kind: .TimedOut, .. } => fail btm.core.AdapterError.TransientFailure {
+            operation: "git.timeout"
+            reason: "git command timed out after ${timeout_ns}ns in '$repo_dir'"
+        }
+        io_err => fail btm.core.AdapterError.Unavailable {
+            provider: "git"
+            reason: "failed invoking git in '$repo_dir': $io_err"
+        }
+    }
+    if out.timed_out {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "git.timeout"
+            reason: "git command timed out after ${timeout_ns}ns in '$repo_dir'"
+        }
+    }
+    let code: i32 = match out.status {
+        .Code { code: c } => c.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1i32
+    }
+    GitRunResult {
+        exit_code: code
+        stdout: std.bytes.of_str(out.stdout)
+        stderr: std.bytes.of_str(out.stderr)
+    }
+}
+
+/// Runs `git` directing raw binary `stdout` into an exclusive temporary file inside
+/// `scratch_dir` (strictly outside `repo_dir`) and reading back exact unmodified `Vec<u8>`
+/// bytes without UTF-8 decoding and without `.Ffi`.
+pub fn run_git_binary_stdout(
+    repo_dir: str,
+    scratch_dir: str,
+    git_args: Vec<str>,
+    read_only: bool,
+    timeout_ns: u64,
+    op_name: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    ensure_real_dir_all(scratch_dir)?
+    let tmp_path: Option<(str, BoundFileId)> = .None
+    for attempt in 0u64..32u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed("btm-git-bin")
+        let tag = btm.core.sha256_str_digest("btm.ws.gitbin.v1|$repo_dir|$pid|$seed|$attempt")
+        let candidate = std.path.normalize("$scratch_dir/.btm-git-bin-${tag[7..27]}.tmp")
+        if create_exclusive_file_bytes_bound(candidate, [], .Some(0o600u32))? is .Some(fid) {
+            tmp_path = .Some((candidate, fid))
+            break
+        }
+    }
+    let .Some((out_file, out_fid)) = tmp_path else {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "git.binary_scratch"
+            reason: "failed allocating exclusive scratch file in '$scratch_dir'"
+        }
+    }
+    let argv = build_hardened_git_argv(repo_dir, git_args, read_only)
+    let clean_env = build_sanitized_git_env()
+    let cmd = std.sys.Command {
+        program: "git"
+        args: argv
+        cwd: repo_dir.clone()
+        env: .Some(clean_env)
+        stdout: std.sys.Stream.File { path: out_file.clone(), append: false }
+        stderr: std.sys.Stream.Capture
+        timeout_ns
+    }
+    let run_res = try std.sys.Process.run_status(cmd)
+    let out = match run_res {
+        .Ok(o) => o
+        .Err(std.sys.IoError { kind: .TimedOut, .. }) => {
+            let _ = try_remove_if_file_id(out_file, out_fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "git.timeout"
+                reason: "$op_name timed out after ${timeout_ns}ns in '$repo_dir'"
+            }
+        }
+        .Err(io_err) => {
+            let _ = try_remove_if_file_id(out_file, out_fid)
+            fail btm.core.AdapterError.Unavailable {
+                provider: "git"
+                reason: "$op_name failed invoking git in '$repo_dir': $io_err"
+            }
+        }
+    }
+    if out.timed_out {
+        let _ = try_remove_if_file_id(out_file, out_fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "git.timeout"
+            reason: "$op_name timed out after ${timeout_ns}ns in '$repo_dir'"
+        }
+    }
+    let code: i32 = match out.status {
+        .Code { code: c } => c.to_i32()
+        .Signal { number } => -(number.to_i32())
+        .Unknown => -1i32
+    }
+    if code != 0i32 {
+        let _ = try_remove_if_file_id(out_file, out_fid)
+        fail btm.core.AdapterError.Unavailable {
+            provider: "git"
+            reason: "$op_name failed (exit=$code): ${out.stderr.trim()}"
+        }
+    }
+    let raw_bytes = match try std.sys.Fs.read(out_file) {
+        .Ok(b) => b
+        .Err(io_err) => {
+            let _ = try_remove_if_file_id(out_file, out_fid)
+            fail btm.core.AdapterError.Unavailable {
+                provider: "git"
+                reason: "$op_name failed reading binary output scratch file: $io_err"
+            }
+        }
+    }
+    let _ = try_remove_if_file_id(out_file, out_fid)
+    raw_bytes
+}
+
+/// Runs `git` requiring exit code 0 and returning raw `stdout` bytes.
+pub fn run_git_checked_bytes(
+    repo_dir: str,
+    git_args: Vec<str>,
+    read_only: bool,
+    timeout_ns: u64,
+    op_name: str,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let res = run_git_raw(repo_dir, git_args, read_only, timeout_ns)?
+    if res.exit_code != 0i32 {
+        let err_txt = match try std.text.from_utf8_slice(res.stderr) {
+            .Ok(t) => t
+            .Err(_) => "<non-utf8 stderr>"
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "git"
+            reason: "$op_name failed (exit=${res.exit_code}): ${err_txt.trim()}"
+        }
+    }
+    res.stdout
+}
+
+/// Runs `git` requiring exit code 0 and returning trimmed UTF-8 `stdout`.
+pub fn run_git_checked_text(
+    repo_dir: str,
+    git_args: Vec<str>,
+    read_only: bool,
+    timeout_ns: u64,
+    op_name: str,
+) -> str needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(repo_dir, git_args, read_only, timeout_ns, op_name)?
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail btm.core.AdapterError.Unavailable {
+            provider: "git"
+            reason: "$op_name produced non-UTF-8 stdout"
+        }
+    }
+    text.trim()
+}
+
+/// Validates a 40-character lowercase hex Git SHA-1 (or 64-char SHA-256) object ID.
+pub fn is_valid_git_oid(oid: str) -> bool {
+    let n = oid.len()
+    if n != 40 && n != 64 {
+        return false
+    }
+    for i in 0..n {
+        let b = oid.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        let is_hex = b >= 'a' && b <= 'f'
+        if !is_digit && !is_hex {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns true if `oid` is the all-zeros null Git object ID.
+pub fn is_zero_git_oid(oid: str) -> bool {
+    if !is_valid_git_oid(oid) {
+        return false
+    }
+    for i in 0..oid.len() {
+        if oid.byte(i) != '0' {
+            return false
+        }
+    }
+    true
+}
+
+/// Splits raw NUL-delimited byte output (`-z`) into UTF-8 records (omitting trailing empty tail).
+pub fn split_nul_utf8(bytes: [u8]) -> Vec<str> fails { btm.core.AdapterError } {
+    let out: Vec<str> = []
+    let start: u64 = 0
+    let n = bytes.len()
+    for i in 0..n {
+        if bytes[i] == 0u8 {
+            let chunk: Vec<u8> = Vec.with_capacity(i - start)
+            for j in start..i {
+                chunk.push(bytes[j])
+            }
+            let s = try {
+                std.text.from_utf8_slice(chunk)?
+            } catch {
+                _ => fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: "git_nul_output"
+                    reason: "non-UTF-8 path in git -z output"
+                }
+            }
+            out.push(s)
+            start = i + 1
+        }
+    }
+    if start < n {
+        let chunk: Vec<u8> = Vec.with_capacity(n - start)
+        for j in start..n {
+            chunk.push(bytes[j])
+        }
+        let s = try {
+            std.text.from_utf8_slice(chunk)?
+        } catch {
+            _ => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_nul_output"
+                reason: "non-UTF-8 trailing path in git -z output"
+            }
+        }
+        out.push(s)
+    }
+    out
+}
+
+/// Verifies `worktree_path` is a real non-symlink Git worktree root matching
+/// `git rev-parse --show-toplevel`, returning `(canonical_root, repo_common_dir_digest)`.
+pub fn verify_canonical_git_worktree(
+    worktree_path: str,
+    timeout_ns: u64,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    if has_untrusted_symlink_component(worktree_path) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "worktree path '$worktree_path' traverses a symbolic link"
+        }
+    }
+    let _ = stat_bound_dir_id(worktree_path)?
+    let canon_wt = try {
+        std.path.normalize(std.sys.Fs.resolve(worktree_path)?)
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "failed resolving worktree root '$worktree_path': $err"
+        }
+    }
+    let top_raw = run_git_checked_text(
+        canon_wt,
+        ["rev-parse", "--show-toplevel"],
+        true,
+        timeout_ns,
+        "git rev-parse --show-toplevel",
+    )?
+    let canon_top = try {
+        std.path.normalize(std.sys.Fs.resolve(top_raw)?)
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "failed resolving git toplevel '$top_raw': $err"
+        }
+    }
+    if canon_top != canon_wt {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "worktree path '$canon_wt' is not the canonical Git worktree root '$canon_top'"
+        }
+    }
+    let common_raw = run_git_checked_text(
+        canon_wt,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        true,
+        timeout_ns,
+        "git rev-parse --git-common-dir",
+    )?
+    let canon_common = canonicalize_with_existing_ancestor(common_raw)
+    (canon_wt, btm.core.sha256_str_digest("btm.git.common_dir.v1|$canon_common"))
+}
+
+/// Parsed entry from `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`.
+@derive(Eq, Show)
+pub struct GitStatusEntry {
+    pub x: u8
+    pub y: u8
+    pub path: str
+    pub orig_path: Option<str>
+}
+
+/// Runs read-only `git status --porcelain=v1 -z --untracked-files=all --ignored=matching`
+/// without mutating `.git/index`.
+pub fn git_status_porcelain(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<GitStatusEntry> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
+        true,
+        timeout_ns,
+        "git status --porcelain=v1 -z",
+    )?
+    let tokens = split_nul_utf8(raw)?
+    let entries: Vec<GitStatusEntry> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let tok = tokens[i]
+        if tok.len() < 4 || tok.byte(2) != ' ' {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_status"
+                reason: "malformed git status porcelain record '$tok'"
+            }
+        }
+        let x = tok.byte(0)
+        let y = tok.byte(1)
+        let path = tok[3..tok.len()].clone()
+        let orig: Option<str> = .None
+        if x == 'R' || x == 'C' || y == 'R' || y == 'C' {
+            if (i + 1) >= tokens.len() {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: "git_status"
+                    reason: "missing rename source path in git status -z output"
+                }
+            }
+            i += 1
+            orig = .Some(tokens[i].clone())
+        }
+        entries.push(GitStatusEntry { x, y, path, orig_path: orig })
+        i += 1
+    }
+    entries
+}
+
+/// Parsed entry from `git diff --raw -z` (cached or unstaged).
+@derive(Eq, Show)
+pub struct GitRawDiffEntry {
+    pub old_mode: str
+    pub new_mode: str
+    pub old_oid: str
+    pub new_oid: str
+    pub status: str
+    pub path: str
+    pub new_path: Option<str>
+}
+
+/// Parses `git diff --raw -z` output into structured entries supporting A/M/D/T/R/C records.
+pub fn parse_git_diff_raw_z(bytes: [u8]) -> Vec<GitRawDiffEntry> fails { btm.core.AdapterError } {
+    let tokens = split_nul_utf8(bytes)?
+    let out: Vec<GitRawDiffEntry> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        let meta = tokens[i]
+        if meta.is_empty() {
+            i += 1
+            continue
+        }
+        if !meta.starts_with(":") {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_diff_raw"
+                reason: "unexpected git diff --raw metadata record '$meta'"
+            }
+        }
+        let body = meta[1..meta.len()].clone()
+        let parts = body.split(" ")
+        if parts.len() != 5 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_diff_raw"
+                reason: "malformed git diff --raw metadata '$meta'"
+            }
+        }
+        let old_mode = parts[0].clone()
+        let new_mode = parts[1].clone()
+        let old_oid = parts[2].clone()
+        let new_oid = parts[3].clone()
+        let status = parts[4].clone()
+        if (i + 1) >= tokens.len() {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_diff_raw"
+                reason: "missing path in git diff --raw -z output"
+            }
+        }
+        i += 1
+        let p1 = tokens[i].clone()
+        let p2: Option<str> = .None
+        if status.starts_with("R") || status.starts_with("C") {
+            if (i + 1) >= tokens.len() {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: "git_diff_raw"
+                    reason: "missing destination path for rename/copy in git diff --raw -z"
+                }
+            }
+            i += 1
+            p2 = .Some(tokens[i].clone())
+        }
+        out.push(GitRawDiffEntry {
+            old_mode
+            new_mode
+            old_oid
+            new_oid
+            status
+            path: p1
+            new_path: p2
+        })
+        i += 1
+    }
+    out
+}
+
+/// Reads exact staged diff entries (`HEAD` vs index) with rename detection enabled.
+pub fn git_diff_cached_raw(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<GitRawDiffEntry> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["diff", "--no-ext-diff", "--cached", "--raw", "--no-abbrev", "-M", "-z", "HEAD"],
+        true,
+        timeout_ns,
+        "git diff --cached --raw -z HEAD",
+    )?
+    parse_git_diff_raw_z(raw)?
+}
+
+/// Reads exact unstaged diff entries (index vs working tree) without rename collapsing and
+/// with `diff.autoRefreshIndex=false` so the live `.git/index` is NEVER rewritten.
+/// Note: because index auto-refresh is disabled, callers MUST verify actual content/mode
+/// differences for stat-dirty (`M`) entries against `old_oid` before recording them!
+pub fn git_diff_unstaged_raw(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<GitRawDiffEntry> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["diff", "--no-ext-diff", "--raw", "--no-abbrev", "--no-renames", "-z"],
+        true,
+        timeout_ns,
+        "git diff --raw -z",
+    )?
+    parse_git_diff_raw_z(raw)?
+}
+
+/// Reads a Git blob object by OID as exact raw bytes (100% binary-safe, read-only, zero `.Ffi`).
+pub fn git_cat_file_blob(
+    repo_dir: str,
+    scratch_dir: str,
+    oid: str,
+    timeout_ns: u64,
+) -> Vec<u8> needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    if !is_valid_git_oid(oid) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "git.oid"
+            reason: "invalid git object id '$oid'"
+        }
+    }
+    run_git_binary_stdout(
+        repo_dir,
+        scratch_dir,
+        ["cat-file", "blob", oid.clone()],
+        true,
+        timeout_ns,
+        "git cat-file blob",
+    )?
+}
+
+/// Verifies `commit_oid` exists as a valid commit object inside the repository.
+pub fn git_commit_exists(
+    repo_dir: str,
+    commit_oid: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    if !is_valid_git_oid(commit_oid) {
+        return false
+    }
+    let res = run_git_raw(
+        repo_dir,
+        ["cat-file", "-e", "${commit_oid}^{commit}"],
+        true,
+        timeout_ns,
+    )?
+    res.exit_code == 0i32
+}
+
+/// Lists all tracked index entries (`git ls-files --stage -z`) read-only, returning sorted
+/// `(relative_path, mode_str, oid)`.
+pub fn git_ls_files_staged(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<(str, str, str)> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["ls-files", "--stage", "-z"],
+        true,
+        timeout_ns,
+        "git ls-files --stage -z",
+    )?
+    let recs = split_nul_utf8(raw)?
+    let out: Vec<(str, str, str)> = Vec.with_capacity(recs.len())
+    for rec in recs {
+        if rec.is_empty() {
+            continue
+        }
+        let tab_pos = match try rec.find("\t") {
+            .Ok(pos) => pos
+            .Err(_) => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_ls_files"
+                reason: "malformed git ls-files --stage record '$rec'"
+            }
+        }
+        let meta = rec[0..tab_pos].clone()
+        let path = rec[(tab_pos + 1)..rec.len()].clone()
+        let parts = meta.split(" ")
+        if parts.len() < 3 {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_ls_files"
+                reason: "malformed git ls-files metadata '$meta'"
+            }
+        }
+        out.push((path, parts[0].clone(), parts[1].clone()))
+    }
+    out
+}
+
+/// Reads the current `HEAD` commit SHA and branch/detached state read-only.
+pub fn git_head_info(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> (str, GitHeadState) needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let head_sha = run_git_checked_text(
+        repo_dir,
+        ["rev-parse", "--verify", "HEAD"],
+        true,
+        timeout_ns,
+        "git rev-parse --verify HEAD",
+    )?
+    if !is_valid_git_oid(head_sha) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "git_head"
+            reason: "unexpected HEAD revision '$head_sha'"
+        }
+    }
+    let sym = run_git_raw(
+        repo_dir,
+        ["symbolic-ref", "--quiet", "--short", "HEAD"],
+        true,
+        timeout_ns,
+    )?
+    let state: GitHeadState = if sym.exit_code == 0i32 {
+        let name = match try std.text.from_utf8_slice(sym.stdout) {
+            .Ok(t) => t.trim()
+            .Err(_) => ""
+        }
+        if name.is_empty() {
+            .Detached
+        } else {
+            .Branch { name }
+        }
+    } else {
+        .Detached
+    }
+    (head_sha, state)
+}
+
+/// Lists all file paths recorded in the `HEAD` commit tree (`git ls-tree -r --name-only -z HEAD`)
+/// strictly read-only so intent-to-add (`git add -N`) entries present in the index but absent
+/// from both `HEAD` and `git diff --cached` can be identified deterministically.
+pub fn git_ls_tree_head_paths(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Set<str> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["ls-tree", "-r", "--name-only", "-z", "HEAD"],
+        true,
+        timeout_ns,
+        "git ls-tree -r --name-only -z HEAD",
+    )?
+    let recs = split_nul_utf8(raw)?
+    let out: Set<str> = Set.new()
+    for p in recs {
+        if !p.is_empty() {
+            let _ = out.insert(p.clone())
+        }
+    }
+    out
+}
+
+/// Lists all tracked index entries with verbose status tags (`git ls-files -v -z`) read-only
+/// so `assume-unchanged` (lowercase tag `'a'..'z'`) and `skip-worktree` (`'S'`) entries are
+/// detected accurately without mutating `.git/index`.
+pub fn git_ls_files_verbose(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<(u8, str)> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["ls-files", "-v", "-z"],
+        true,
+        timeout_ns,
+        "git ls-files -v -z",
+    )?
+    let recs = split_nul_utf8(raw)?
+    let out: Vec<(u8, str)> = Vec.with_capacity(recs.len())
+    for rec in recs {
+        if rec.is_empty() {
+            continue
+        }
+        if rec.len() < 3 || rec.byte(1) != ' ' {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "git_ls_files_verbose"
+                reason: "malformed git ls-files -v record '$rec'"
+            }
+        }
+        out.push((rec.byte(0), rec[2..rec.len()].clone()))
+    }
+    out
+}
+
+/// Resolves the canonical absolute Git common directory (`git rev-parse --git-common-dir`).
+pub fn git_common_dir(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    let common_raw = run_git_checked_text(
+        repo_dir,
+        ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        true,
+        timeout_ns,
+        "git rev-parse --git-common-dir",
+    )?
+    canonicalize_with_existing_ancestor(common_raw)
+}
+
+/// Lists all currently registered Git worktree root paths via `git worktree list --porcelain -z`.
+pub fn git_list_worktree_paths(
+    repo_dir: str,
+    timeout_ns: u64,
+) -> Vec<str> needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir,
+        ["worktree", "list", "--porcelain", "-z"],
+        true,
+        timeout_ns,
+        "git worktree list --porcelain -z",
+    )?
+    let tokens = split_nul_utf8(raw)?
+    let paths: Vec<str> = []
+    for tok in tokens {
+        if tok.starts_with("worktree ") && tok.len() > 9 {
+            paths.push(tok[9..tok.len()].clone())
+        }
+    }
+    paths
+}
+
+/// Returns true iff `worktree_dir` matches any currently registered worktree path in
+/// `git worktree list --porcelain -z` (matching either normalized or canonical paths).
+pub fn is_worktree_registered(
+    repo_dir: str,
+    worktree_dir: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    let norm_target = std.path.normalize(worktree_dir)
+    let canon_target = canonicalize_with_existing_ancestor(norm_target)
+    let registered = git_list_worktree_paths(repo_dir, timeout_ns)?
+    for reg in registered {
+        let norm_reg = std.path.normalize(reg)
+        let canon_reg = canonicalize_with_existing_ancestor(norm_reg)
+        if norm_reg == norm_target
+            || canon_reg == canon_target
+            || norm_reg == canon_target
+            || canon_reg == norm_target
+        {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the deterministic Git index tree OID (`git write-tree`) on a disposable worktree.
+pub fn git_write_tree(
+    worktree_dir: str,
+    timeout_ns: u64,
+) -> str needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    run_git_checked_text(
+        worktree_dir,
+        ["write-tree"],
+        false,
+        timeout_ns,
+        "git write-tree",
+    )?
+}

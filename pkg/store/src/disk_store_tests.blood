@@ -1,0 +1,733 @@
+namespace btm.store
+
+// ============================================================================
+// Phase 4 Cleanup-2: DiskStore Pre-Blob Durable Staging Intent, Real OS SIGKILL
+// Mid-Blob-Copy Recovery, and Fail-Closed Quarantine / P1.6 Protection Tests
+// ============================================================================
+
+priv struct AbruptStageKillState {
+    pub trigger_write_substr: Option<str>
+    pub trigger_mkdir_suffix: Option<str>
+    pub block_all_removes: bool
+    pub triggered_path: Option<str>
+    pub fd_paths: Map<i32, str>
+}
+
+priv fn AbruptStageKillState.for_write(needle: str) -> AbruptStageKillState {
+    AbruptStageKillState {
+        trigger_write_substr: .Some(needle.clone())
+        trigger_mkdir_suffix: .None
+        block_all_removes: false
+        triggered_path: .None
+        fd_paths: Map.new()
+    }
+}
+
+priv fn AbruptStageKillState.for_mkdir(suffix: str) -> AbruptStageKillState {
+    AbruptStageKillState {
+        trigger_write_substr: .None
+        trigger_mkdir_suffix: .Some(suffix.clone())
+        block_all_removes: false
+        triggered_path: .None
+        fd_paths: Map.new()
+    }
+}
+
+priv fn release_abrupt_kill_mutex(move m: std.sync.Shared<std.sync.Mutex<AbruptStageKillState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+/// Test-only `std.sys.Fs` wrapper that aborts a real `DiskStore.stage()` call at an exact
+/// post-intent point and blocks in-process rollback removals (matching sudden `SIGKILL` where
+/// the dead process cannot run its rollback cleanup).
+priv layer AbruptStageKillFs(
+    move st: std.sync.Shared<std.sync.Mutex<AbruptStageKillState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_abrupt_kill_mutex(move st)
+
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let raw = fd.borrow().raw_fd()
+        let shown = path.display_safe()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            s.fd_paths.insert(raw, shown)
+        }
+        fd
+    }
+
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let _ = s.fd_paths.remove(raw)
+        }
+        std.sys.Fs.close(move fd)?
+    }
+
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let raw = fd.borrow().raw_fd()
+        let hit: Option<str> = std.sync.Shared.with_mutex(st) { mut s =>
+            if s.trigger_write_substr is .Some(needle) {
+                if s.fd_paths.lookup(raw) is .Some(p) && p.contains(needle) {
+                    s.trigger_write_substr = .None
+                    s.block_all_removes = true
+                    s.triggered_path = .Some(p.clone())
+                    .Some(p)
+                } else {
+                    .None
+                }
+            } else {
+                .None
+            }
+        }
+        if hit is .Some(p) {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: p }
+        }
+        std.sys.Fs.write_all(fd, bytes)?
+    }
+
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } {
+        std.sys.Fs.create_dir_mode(path, mode)?
+        let hit = std.sync.Shared.with_mutex(st) { mut s =>
+            if s.trigger_mkdir_suffix is .Some(suf) && path.ends_with(suf) {
+                s.trigger_mkdir_suffix = .None
+                s.block_all_removes = true
+                s.triggered_path = .Some(path.clone())
+                true
+            } else {
+                false
+            }
+        }
+        if hit {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+        }
+    }
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        let blocked = std.sync.Shared.with_mutex(st) { s => s.block_all_removes }
+        if blocked {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+        }
+        std.sys.Fs.remove(path)?
+    }
+
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } {
+        let blocked = std.sync.Shared.with_mutex(st) { s => s.block_all_removes }
+        if blocked {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.display_safe() }
+        }
+        std.sys.Fs.remove_os(path)?
+    }
+
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let blocked = std.sync.Shared.with_mutex(st) { s => s.block_all_removes }
+        if blocked {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+
+    ..
+}
+
+/// Seeds a multi-MB checkpoint bundle (1 KiB workspace + 8 MiB database blob) under `src_dir`.
+priv fn seed_large_disk_checkpoint_bundle(
+    src_dir: str,
+    staging_root_id: str,
+    cp_id: str,
+    label: str,
+    target_id: str,
+    tag: str,
+    db_size_bytes: u64,
+) -> (btm.core.CheckpointManifest, Vec<btm.core.StagedArtifactTransfer>, Vec<u8>, Vec<u8>, str)
+    needs { std.sys.Fs } fails { std.sys.IoError }
+{
+    let ws_bytes = std.bytes.of_str("workspace-8mb-bundle:$tag:v1")
+    let db_bytes: Vec<u8> = Vec.with_capacity(db_size_bytes)
+    for i in 0u64..db_size_bytes {
+        db_bytes.push(((i * 31 + 17) % 251).to_u8())
+    }
+    let ws_rel = "workspace/tree.tar"
+    let db_rel = "db/large.sqlite"
+    let db_src_path = join_path(src_dir, db_rel)
+
+    std.sys.Fs.make_dir_all(join_path(src_dir, "workspace"))?
+    std.sys.Fs.make_dir_all(join_path(src_dir, "db"))?
+    atomic_write_durable_bytes(join_path(src_dir, ws_rel), ws_bytes)?
+    atomic_write_durable_bytes(db_src_path, db_bytes)?
+
+    let ws_digest = btm.core.sha256_hex_digest(ws_bytes)
+    let db_digest = btm.core.sha256_hex_digest(db_bytes)
+    let schema_fp = btm.core.sha256_str_digest("schema:large8m:v1")
+
+    let ws_art = btm.core.ArtifactEntry {
+        artifact_id: "art_ws_$tag"
+        kind: .WorkspaceSnapshot
+        logical_name: "workspace"
+        relative_path: ws_rel.clone()
+        digest: ws_digest.clone()
+        size_bytes: ws_bytes.len()
+        required: true
+        verified: true
+        redacted: true
+        locator: .StagedBlob {
+            staging_root_id: staging_root_id.clone()
+            relative_path: ws_rel.clone()
+            content_digest: ws_digest.clone()
+            size_bytes: ws_bytes.len()
+        }
+    }
+    let db_art = btm.core.ArtifactEntry {
+        artifact_id: "art_db_$tag"
+        kind: .SqliteBackup
+        logical_name: "primary-db-8mb"
+        relative_path: db_rel.clone()
+        digest: db_digest.clone()
+        size_bytes: db_bytes.len()
+        required: true
+        verified: true
+        redacted: true
+        locator: .StagedBlob {
+            staging_root_id: staging_root_id.clone()
+            relative_path: db_rel.clone()
+            content_digest: db_digest.clone()
+            size_bytes: db_bytes.len()
+        }
+        schema_fingerprint: .Some(schema_fp)
+    }
+    let manifest = btm.core.CheckpointManifest {
+        manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+        checkpoint_id: bdev.contract.CheckpointId { value: cp_id.clone() }
+        scenario_id: .Some(bdev.contract.ScenarioId { value: "sc_disk_sigkill1" })
+        label: label.clone()
+        created_at_ms: 1735410000000
+        target: btm.core.TargetIdentity {
+            canonical_id: target_id.clone()
+            worktree_fingerprint: ws_digest.clone()
+            db_identity: .Some("sqlite:local:large8m.db")
+        }
+        workspace_artifact: .Some(ws_art)
+        db_artifacts: [db_art]
+        manifest_digest: ""
+    }.with_computed_digest()
+
+    let transfers: Vec<btm.core.StagedArtifactTransfer> = [
+        btm.core.StagedArtifactTransfer {
+            artifact_id: "art_ws_$tag"
+            source_staging_root_id: staging_root_id.clone()
+            relative_path: ws_rel
+            expected_digest: ws_digest
+            size_bytes: ws_bytes.len()
+        },
+        btm.core.StagedArtifactTransfer {
+            artifact_id: "art_db_$tag"
+            source_staging_root_id: staging_root_id.clone()
+            relative_path: db_rel
+            expected_digest: db_digest
+            size_bytes: db_bytes.len()
+        },
+    ]
+    (manifest, transfers, ws_bytes, db_bytes, db_src_path)
+}
+
+test "disk store P4-cleanup-2: real OS SIGKILL mid-8MB-blob-copy recovers via pre-blob staging intent with empty staging and empty quarantine" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemProcess } {
+        let td = std.r#test.TempDir.with_prefix("btm-store-sigkill-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root_dir = td.join("store")?
+        let src_dir = td.join("src_8mb")?
+        let target_ws = "wt:main:p4-diskstore-sigkill"
+        let owner = test_owner("owner_p4sk", "run_p4sk_01", .Some("fk_p4sk_0001"))
+        let fence_2 = test_fence(target_ws, 2, "holder_p4sk")
+
+        let eight_mb: u64 = 8_388_608u64
+        let (manifest, transfers, ws_bytes, db_bytes, db_src_path) = seed_large_disk_checkpoint_bundle(
+            src_dir,
+            "stage:p4sk:8m",
+            "cp_p4sk_8mb_001",
+            "sigkill-8mb",
+            target_ws,
+            "sk8m",
+            eight_mb,
+        )?
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:p4sk:8m", src_dir)
+
+        let store_g2 = DiskStore.init_fresh(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 2
+            staging_sources: sources.clone()
+        })?
+
+        // 1. Run real `DiskStore.stage()` and abruptly interrupt mid-8MB-blob-copy (before
+        //    `entry.json` is written), leaving the real durable `.stg_disk_1.intent.json`,
+        //    completed first blob, and opened AtomicFile temp file for the 8 MB DB blob.
+        let hook_h = std.sync.Shared.new_mutex(AbruptStageKillState.for_write(".art_db_sk8m.blob.blood-tmp-"))
+        defer std.sync.Shared.release_mutex(move hook_h)
+        let hook_l = std.sync.Shared.share(hook_h)
+        provide { AbruptStageKillFs(move hook_l), DiskCheckpointStore(store_g2) } {
+            let stg_res = try btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                manifest: manifest.clone()
+                publisher_id: "holder_p4sk"
+                staging_destination: test_dest("stage:p4sk:d1", target_ws, owner, 2)
+                fencing: fence_2.clone()
+                created_at_ms: 1735410000001
+                artifact_transfers: transfers.clone()
+            })
+            assert stg_res is .Err(.TransientFailure { .. })
+        }
+
+        let .Some(temp_blob_path) = std.sync.Shared.with_mutex(hook_h) { s => s.triggered_path.clone() } else {
+            std.test.fail_msg("expected real DiskStore.stage() to hit 8 MB blob write hook")
+            return
+        }
+        let intent_path = staging_intent_file(root_dir, "stg_disk_1")
+        let entry_path = staging_entry_file(root_dir, "stg_disk_1")
+        assert std.sys.Fs.exists(intent_path)?
+        assert !std.sys.Fs.exists(entry_path)?
+        assert std.sys.Fs.exists(staging_blob_file(root_dir, "stg_disk_1", "art_ws_sk8m"))?
+        assert std.sys.Fs.exists(temp_blob_path)?
+
+        let persisted_intent = std.json.decode<StagingIntentRecord>(std.sys.Fs.read_text(intent_path)?)?
+        assert persisted_intent.intent_version == STAGING_INTENT_VERSION
+        assert persisted_intent.staging_id == "stg_disk_1"
+        assert persisted_intent.checkpoint_id == manifest.checkpoint_id
+        assert persisted_intent.target_identity == target_ws
+        assert persisted_intent.staging_generation == 2
+        assert persisted_intent.planned_blob_ids == ["art_db_sk8m", "art_ws_sk8m"]
+
+        // 2. Spawn a real OS child process copying multi-MB chunks from the 8 MB source blob
+        //    into `temp_blob_path`, then send real OS `SIGKILL` (signal 9) mid-copy and verify
+        //    `SIGKILL` fired BEFORE `entry.json` was written!
+        let copier_py = "import os, sys, time\nsrc, dst = sys.argv[1], sys.argv[2]\nwith open(src, 'rb') as rf:\n    fd = os.open(dst, os.O_WRONLY | os.O_TRUNC, 0o600)\n    written = 0\n    while written < 2 * 1024 * 1024:\n        chunk = rf.read(262144)\n        if not chunk:\n            break\n        os.write(fd, chunk)\n        written += len(chunk)\n    os.fsync(fd)\n    sys.stdout.write('MID_COPY\\n')\n    sys.stdout.flush()\n    while True:\n        chunk = rf.read(65536)\n        if chunk:\n            os.write(fd, chunk)\n        time.sleep(0.05)\n"
+        let cmd = std.sys.Command {
+            program: "/usr/bin/python3"
+            args: ["-c", copier_py, db_src_path.clone(), temp_blob_path.clone()]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0u64
+        }
+        {
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Null
+                stdout: .Capture
+                stderr: .Capture
+                own_group: true
+                reset_sigpipe: false
+                detached: false
+            })?
+            let cpid = child.pid().to_u64()
+            let rbuf = std.bytes.Bytes.new()
+            let deadline = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let saw_mid_copy = false
+            while std.sys.Clock.now() < deadline {
+                let ch = std.bytes.Bytes.new()
+                match try child.read_stdout_within(mut ch, 200_000_000u64) {
+                    .Ok(0) => break
+                    .Ok(_) => {
+                        rbuf.push_bytes(ch.view_of())
+                        if (rbuf.to_str() ?? "").contains("MID_COPY") {
+                            saw_mid_copy = true
+                            break
+                        }
+                    }
+                    .Err(std.sys.IoError { kind: .TimedOut, .. }) => ()
+                    .Err(_) => break
+                }
+            }
+            let k_res = try std.sys.Process.kill(cpid, 9i32)
+            let w_res = try child.wait_within(5_000_000_000u64)
+            std.sys.IoChild.abort(move child)
+            assert saw_mid_copy && k_res.is_ok()
+            assert w_res is .Ok(.Some(.Signal { number: 9u8 }))
+        }
+
+        // Confirm SIGKILL genuinely landed mid-copy BEFORE `entry.json` was written!
+        assert !std.sys.Fs.exists(entry_path)?
+        let partial_len = std.sys.Fs.stat(temp_blob_path)?.len
+        assert partial_len >= 2_097_152u64 && partial_len < eight_mb
+
+        // 3. Reopen at higher generation (3) and reconcile: interrupted staging MUST be
+        //    cleaned cleanly (OrphanStagingCleaned), leaving BOTH `staging/` and `quarantine/`
+        //    completely empty!
+        let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+            staging_sources: sources
+        })?
+        let fence_3 = test_fence(target_ws, 3, "holder_p4sk")
+
+        provide { DiskCheckpointStore(store_g3) } {
+            let rec_out = btm.core.CheckpointStore.reconcile_on_startup(fence_3)?
+            assert rec_out == [btm.core.ReconcileOutcome.OrphanStagingCleaned { staging_ids: ["stg_disk_1"] }]
+            assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+            assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+            assert btm.core.CheckpointStore.reconcile_on_startup(fence_3)? == [btm.core.ReconcileOutcome.Clean]
+
+            // 4. Subsequent save (stage -> validate -> publish_atomic) + restore (lease ->
+            //    materialize_published_artifact) of the full 8 MB checkpoint succeeds cleanly!
+            let h_retry = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                manifest: manifest.clone()
+                publisher_id: "holder_p4sk"
+                staging_destination: test_dest("stage:p4sk:d1", target_ws, owner, 3)
+                fencing: fence_3.clone()
+                created_at_ms: 1735410000010
+                artifact_transfers: transfers
+            })?
+            // Pre-blob intent is retired immediately once `entry.json` is durably persisted.
+            assert !std.sys.Fs.exists(staging_intent_file(root_dir, h_retry.staging_id))?
+            assert btm.core.CheckpointStore.validate_staged(h_retry, fence_3)?.valid
+            assert btm.core.CheckpointStore.publish_atomic(h_retry, fence_3)?.is_durable()
+
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_p4sk_restore"
+                checkpoint_id: manifest.checkpoint_id.clone()
+                holder_id: "holder_p4sk"
+                purpose: .Restore
+            }, fence_3)?
+            let mat_ws = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: manifest.checkpoint_id.clone()
+                artifact_id: "art_ws_sk8m"
+                lease_id: "lease_p4sk_restore"
+                holder_id: "holder_p4sk"
+                fencing: fence_3.clone()
+            })?
+            let mat_db = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: manifest.checkpoint_id.clone()
+                artifact_id: "art_db_sk8m"
+                lease_id: "lease_p4sk_restore"
+                holder_id: "holder_p4sk"
+                fencing: fence_3.clone()
+            })?
+            btm.core.CheckpointStore.release_lease(
+                manifest.checkpoint_id,
+                "lease_p4sk_restore",
+                "holder_p4sk",
+                fence_3,
+            )?
+            assert mat_ws.source == .PublishedBytes { bytes: ws_bytes }
+            assert mat_db.source == .PublishedBytes { bytes: db_bytes }
+            assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+            assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+        }
+    }
+}
+
+test "disk store P4-cleanup-2: post-mkdir empty staging dir, pre-mkdir orphan intent, and mid-entry-tmp crash recover with empty quarantine" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("btm-store-intent-win-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root_dir = td.join("store")?
+        let src_dir = td.join("src")?
+        let target_ws = "wt:main:p4-intent-windows"
+        let owner = test_owner("owner_p4win", "run_p4win_01", .None)
+        let fence_2 = test_fence(target_ws, 2, "holder_p4win")
+
+        let (m1, tr1, _, _) = seed_disk_checkpoint_bundle(
+            src_dir, "stage:p4w:1", "cp_p4win_00001", "post-mkdir", target_ws, "p4w1",
+        )?
+        let sources: Map<str, str> = Map.new()
+        sources.insert("stage:p4w:1", src_dir)
+
+        let store_g2 = DiskStore.init_fresh(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 2
+            staging_sources: sources
+        })?
+
+        // Window A: Real `stage()` crashes right after `mkdir(staging/stg_disk_1)` before `blobs/`!
+        let mk_h = std.sync.Shared.new_mutex(AbruptStageKillState.for_mkdir("/stg_disk_1"))
+        defer std.sync.Shared.release_mutex(move mk_h)
+        let mk_l = std.sync.Shared.share(mk_h)
+        provide { AbruptStageKillFs(move mk_l), DiskCheckpointStore(store_g2) } {
+            assert (try btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                manifest: m1.clone()
+                publisher_id: "holder_p4win"
+                staging_destination: test_dest("stage:p4w:d1", target_ws, owner, 2)
+                fencing: fence_2
+                created_at_ms: 1735411000001
+                artifact_transfers: tr1
+            })) is .Err(.TransientFailure { .. })
+        }
+        assert std.sys.Fs.exists(staging_intent_file(root_dir, "stg_disk_1"))?
+        assert std.sys.Fs.exists(staging_entry_dir(root_dir, "stg_disk_1"))?
+        assert std.sys.Fs.list(staging_entry_dir(root_dir, "stg_disk_1"))?.is_empty()
+
+        // Window B: Orphaned `.stg_disk_2.intent.json` whose `staging/stg_disk_2` dir was never created.
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_2"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_2"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4win_00002" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_ws_p4w2"]
+            }),
+        )?
+
+        // Window C: Interrupted mid-`save_staged_entry` with `blobs/` + `.entry.json.blood-tmp-*`
+        // (no `entry.json`) plus an orphaned `..stg_disk_4.intent.json.blood-tmp-*` sibling temp.
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_3"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_3"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4win_00003" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_ws_p4w3"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_3")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_disk_3"), "blobs")?
+        atomic_write_durable_bytes(
+            staging_blob_file(root_dir, "stg_disk_3", "art_ws_p4w3"),
+            std.bytes.of_str("staged-blob-before-entry-tmp"),
+        )?
+        atomic_write_durable_text(
+            join_path(staging_entry_dir(root_dir, "stg_disk_3"), ".entry.json.blood-tmp-4242-0"),
+            "{partial-entry-json",
+        )?
+        atomic_write_durable_text(
+            join_path(staging_dir(root_dir), "..stg_disk_4.intent.json.blood-tmp-4242-0"),
+            "{partial-intent-json",
+        )?
+
+        let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+        })?
+        let fence_3 = test_fence(target_ws, 3, "holder_p4win")
+        provide { DiskCheckpointStore(store_g3) } {
+            let rec_out = btm.core.CheckpointStore.reconcile_on_startup(fence_3)?
+            assert rec_out == [btm.core.ReconcileOutcome.OrphanStagingCleaned {
+                staging_ids: ["stg_disk_1", "stg_disk_3", "stg_disk_2"]
+            }]
+            assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+            assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+            assert btm.core.CheckpointStore.reconcile_on_startup(fence_3)? == [btm.core.ReconcileOutcome.Clean]
+        }
+    }
+}
+
+test "disk store P4-cleanup-2: fail-closed quarantine for corrupt entry.json, unmarked staging, and foreign/symlink/hardlinked files in intent-backed dirs plus P1.6 live intent protection" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let td = std.r#test.TempDir.with_prefix("btm-store-intent-neg-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+
+        let root_dir = td.join("store")?
+        let ext_sym_target = td.join("external_sym_sentinel.txt")?
+        let ext_hl_target = td.join("external_hardlink_sentinel.txt")?
+        let target_ws = "wt:main:p4-intent-negatives"
+
+        let _ = DiskStore.init_fresh(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 2
+        })?
+
+        let sym_bytes = std.bytes.of_str("external-symlink-target-must-survive")
+        let hl_bytes = std.bytes.of_str("external-hardlink-target-must-survive")
+        atomic_write_durable_bytes(ext_sym_target, sym_bytes)?
+        atomic_write_durable_bytes(ext_hl_target, hl_bytes)?
+
+        // (a1) Real corrupt `entry.json` -> MUST move to `quarantine/`.
+        create_new_dir_durable(staging_dir(root_dir), "stg_corrupt_entry_1")?
+        atomic_write_durable_text(
+            staging_entry_file(root_dir, "stg_corrupt_entry_1"),
+            "{corrupt-not-json",
+        )?
+
+        // (a2) Unmarked staging directory (no `entry.json` AND no `.intent.json`) -> MUST move to `quarantine/`.
+        create_new_dir_durable(staging_dir(root_dir), "stg_unmarked_1")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_unmarked_1"), "blobs")?
+        atomic_write_durable_bytes(
+            staging_blob_file(root_dir, "stg_unmarked_1", "art_unmarked"),
+            std.bytes.of_str("unmarked-blob-bytes"),
+        )?
+
+        // (b1) Foreign unexpected top-level file inside an intent-backed staging dir -> MUST quarantine (NEVER delete!).
+        let foreign_top_bytes = std.bytes.of_str("foreign-file-inside-intent-dir-must-survive")
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_10"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_10"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00010" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_expected"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_10")?
+        atomic_write_durable_bytes(
+            join_path(staging_entry_dir(root_dir, "stg_disk_10"), "foreign_unexpected.txt"),
+            foreign_top_bytes,
+        )?
+
+        // (b2) Undeclared blob inside `blobs/` of an intent-backed staging dir -> MUST quarantine (NEVER delete!).
+        let undeclared_blob_bytes = std.bytes.of_str("undeclared-blob-must-be-quarantined")
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_11"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_11"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00011" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_expected"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_11")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_disk_11"), "blobs")?
+        atomic_write_durable_bytes(
+            staging_blob_file(root_dir, "stg_disk_11", "art_undeclared_rogue"),
+            undeclared_blob_bytes,
+        )?
+
+        // (b3) Symlink inside `blobs/` of an intent-backed staging dir -> MUST quarantine (NEVER delete or follow!).
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_12"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_12"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00012" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_expected"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_12")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_disk_12"), "blobs")?
+        std.sys.Fs.symlink(ext_sym_target, staging_blob_file(root_dir, "stg_disk_12", "art_expected"))?
+
+        // (b4) Multi-linked (`nlink == 2`) blob inside `blobs/` of an intent-backed staging dir -> MUST quarantine!
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_13"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_13"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00013" }
+                target_identity: target_ws.clone()
+                staging_generation: 2
+                planned_blob_ids: ["art_expected"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_13")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_disk_13"), "blobs")?
+        std.sys.Fs.link_os(
+            std.path.OsPath.from_str(ext_hl_target),
+            std.path.OsPath.from_str(staging_blob_file(root_dir, "stg_disk_13", "art_expected")),
+        )?
+
+        // (c) Same-generation P1.6 live staging with active intent (gen 3 == fencing.generation 3)
+        //     PLUS same-generation pre-mkdir orphan intent (gen 3): MUST NOT be deleted or quarantined!
+        let live_blob_bytes = std.bytes.of_str("live-same-gen-staging-bytes")
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_20"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_20"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00020" }
+                target_identity: target_ws.clone()
+                staging_generation: 3
+                planned_blob_ids: ["art_live"]
+            }),
+        )?
+        create_new_dir_durable(staging_dir(root_dir), "stg_disk_20")?
+        create_new_dir_durable(staging_entry_dir(root_dir, "stg_disk_20"), "blobs")?
+        atomic_write_durable_bytes(
+            staging_blob_file(root_dir, "stg_disk_20", "art_live"),
+            live_blob_bytes,
+        )?
+        atomic_write_durable_text(
+            staging_intent_file(root_dir, "stg_disk_21"),
+            std.json.encode(StagingIntentRecord {
+                intent_version: STAGING_INTENT_VERSION
+                staging_id: "stg_disk_21"
+                checkpoint_id: bdev.contract.CheckpointId { value: "cp_p4neg_00021" }
+                target_identity: target_ws.clone()
+                staging_generation: 3
+                planned_blob_ids: ["art_live_2"]
+            }),
+        )?
+
+        // Reconcile at generation 3!
+        let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+        })?
+        let fence_3 = test_fence(target_ws, 3, "holder_p4neg")
+        provide { DiskCheckpointStore(store_g3) } {
+            let rec_g3 = btm.core.CheckpointStore.reconcile_on_startup(fence_3)?
+            let quarantined_ids: Vec<str> = []
+            for o in rec_g3 {
+                match o {
+                    .CorruptStagingQuarantined { staging_ids, .. } => {
+                        for id in staging_ids {
+                            quarantined_ids.push(id.clone())
+                        }
+                    }
+                    .OrphanStagingCleaned { .. } => {
+                        std.test.fail_msg("unexpected OrphanStagingCleaned on negative test")
+                    }
+                    .NeedsManualInspection { .. } => {
+                        std.test.fail_msg("unexpected NeedsManualInspection on quarantine cases")
+                    }
+                    _ => ()
+                }
+            }
+            assert quarantined_ids == [
+                "stg_corrupt_entry_1",
+                "stg_disk_10",
+                "stg_disk_11",
+                "stg_disk_12",
+                "stg_disk_13",
+                "stg_unmarked_1",
+            ]
+
+            // Every quarantined case exists in `quarantine/` with its files preserved intact!
+            assert std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_corrupt_entry_1/entry.json"))?
+            assert std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_unmarked_1/blobs/art_unmarked.blob"))?
+            assert std.sys.Fs.read(join_path(quarantine_dir(root_dir), "stg_disk_10/foreign_unexpected.txt"))? == foreign_top_bytes
+            assert std.sys.Fs.read(join_path(quarantine_dir(root_dir), "stg_disk_11/blobs/art_undeclared_rogue.blob"))? == undeclared_blob_bytes
+            assert std.sys.Fs.stat(join_path(quarantine_dir(root_dir), "stg_disk_12/blobs/art_expected.blob"))?.kind is .Symlink
+            assert std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_disk_13/blobs/art_expected.blob"))?
+            assert std.sys.Fs.read(ext_sym_target)? == sym_bytes
+            assert std.sys.Fs.read(ext_hl_target)? == hl_bytes
+
+            // P1.6 same-generation live staging + active intents MUST remain completely untouched!
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, "stg_disk_20"))?
+            assert std.sys.Fs.read(staging_blob_file(root_dir, "stg_disk_20", "art_live"))? == live_blob_bytes
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, "stg_disk_21"))?
+            assert btm.core.CheckpointStore.reconcile_on_startup(fence_3)? == [btm.core.ReconcileOutcome.Clean]
+        }
+
+        // Once generation advances to 4, the now-fenced gen-3 intents clean cleanly without quarantine!
+        let store_g4 = DiskStore.open_existing(DiskStoreConfig {
+            root_dir: root_dir.clone()
+            target_identity: target_ws.clone()
+            generation: 4
+        })?
+        let fence_4 = test_fence(target_ws, 4, "holder_p4neg")
+        provide { DiskCheckpointStore(store_g4) } {
+            let rec_g4 = btm.core.CheckpointStore.reconcile_on_startup(fence_4)?
+            assert rec_g4 == [btm.core.ReconcileOutcome.OrphanStagingCleaned {
+                staging_ids: ["stg_disk_20", "stg_disk_21"]
+            }]
+            assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+            assert !std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_disk_20"))?
+            assert !std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_disk_21"))?
+            assert btm.core.CheckpointStore.reconcile_on_startup(fence_4)? == [btm.core.ReconcileOutcome.Clean]
+        }
+    }
+}

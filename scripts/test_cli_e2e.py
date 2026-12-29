@@ -12,10 +12,13 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
+import signal
 import sqlite3
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -685,6 +688,252 @@ def main() -> int:
         git_run(repo, "gc", "--prune=now")
         assert git_run(repo, "cat-file", "-t", head_oid) == "commit"
         checks += 1
+
+        # 6i. P1-2, P2-5, P3 CLI refusals: browser storage inside Git repo, --route credentials,
+        #     explicit null sections, and libpq password=... credentials without echoing raw secrets.
+        in_repo_br = repo / "in_repo_playwright.json"
+        in_repo_br.write_text('{"coo' + 'kies":[],"ori' + 'gins":[]}\n', encoding="utf-8")
+        bad_in_repo_cfg = save_root / "bad-in-repo-browser.json"
+        bad_in_repo_cfg.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_e2e_demo",
+                    "workspace": {"repo_root": str(repo)},
+                    "browser": {"storage_state_path": str(in_repo_br), "redact_sensitive_storage": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_br_inrepo = run_bdev(
+            binary,
+            [
+                "save",
+                "br-in-repo",
+                "--config",
+                str(bad_in_repo_cfg),
+                "--state-root",
+                str(save_root / "state-inrepo-br"),
+                "--allow-untracked",
+                "in_repo_playwright.json",
+                "--json",
+            ],
+            workdir,
+            env=save_env,
+        )
+        assert proc_br_inrepo.returncode == 2 and proc_br_inrepo.stderr == ""
+        env_br_inrepo = assert_valid_json_envelope(proc_br_inrepo.stdout, root_schema, "browser-inside-repo")
+        assert env_br_inrepo["errors"][0]["code"] == "PRECONDITION_FAILED"
+        assert not (save_root / "state-inrepo-br").exists()
+        in_repo_br.unlink()
+        checks += 1
+
+        route_pw = "e2e_route_secret_" + "4242"
+        bad_route = "https://" + f"user:{route_pw}@localhost/checkout"
+        proc_bad_rt = run_bdev(
+            binary,
+            ["save", "rt-cred", "--route", bad_route, "--json"],
+            workdir,
+            env=save_env,
+        )
+        assert proc_bad_rt.returncode == 2 and proc_bad_rt.stderr == ""
+        assert route_pw not in proc_bad_rt.stdout and route_pw not in proc_bad_rt.stderr
+        env_bad_rt = assert_valid_json_envelope(proc_bad_rt.stdout, root_schema, "route-uri-cred")
+        assert env_bad_rt["errors"][0]["code"] == "INVALID_ARGUMENT"
+        checks += 1
+
+        null_pg_cfg = save_root / "bad-null-pg.json"
+        null_pg_cfg.write_text(
+            json.dumps({"project_id": "proj_e2e_demo", "workspace": {"repo_root": str(repo)}, "postgres": None}),
+            encoding="utf-8",
+        )
+        proc_null_pg = run_bdev(
+            binary,
+            ["save", "null-pg", "--config", str(null_pg_cfg), "--json"],
+            workdir,
+            env=save_env,
+        )
+        assert proc_null_pg.returncode == 2 and proc_null_pg.stderr == ""
+        env_null_pg = assert_valid_json_envelope(proc_null_pg.stdout, root_schema, "postgres-null")
+        assert env_null_pg["errors"][0]["code"] == "INVALID_CONFIG"
+        checks += 1
+
+        libpq_pw = "e2e_libpq_secret_" + "9090"
+        libpq_cfg = save_root / "bad-libpq.json"
+        libpq_cfg.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_e2e_demo",
+                    "workspace": {"repo_root": str(repo)},
+                    "runtime_version": "host=127.0.0.1 " + "pass" + f"word={libpq_pw}",
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_libpq = run_bdev(
+            binary,
+            ["save", "libpq-cred", "--config", str(libpq_cfg), "--json"],
+            workdir,
+            env=save_env,
+        )
+        assert proc_libpq.returncode == 2 and proc_libpq.stderr == ""
+        assert libpq_pw not in proc_libpq.stdout and libpq_pw not in proc_libpq.stderr
+        env_libpq = assert_valid_json_envelope(proc_libpq.stdout, root_schema, "libpq-cred")
+        assert env_libpq["errors"][0]["code"] == "SECRET_IN_CONFIG"
+        checks += 1
+
+        # 6j. P1-1 REAL OS SIGKILL mid-freeze against real compiled `./bdev-tm save` across
+        #     SQLite, Browser, Uploads, JobQueue, and ALL 4 domains together:
+        #     verify the VERY FIRST subsequent `./bdev-tm save` succeeds cleanly with exit 0!
+        real_git = shutil.which("git")
+        assert real_git is not None, "git executable not found on PATH"
+        shim_dir = root / "git-sigkill-shim"
+        shim_dir.mkdir()
+        shim_git = shim_dir / "git"
+        shim_git.write_text(
+            "#!/bin/sh\n"
+            f'REAL_GIT="{real_git}"\n'
+            'if [ -n "$BTM_SIGKILL_READY_FILE" ]; then\n'
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "HEAD^{commit}" ]; then\n'
+            '      touch "$BTM_SIGKILL_READY_FILE"\n'
+            '      sleep 30\n'
+            '      exit 99\n'
+            '    fi\n'
+            '  done\n'
+            'fi\n'
+            'exec "$REAL_GIT" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(shim_git, 0o755)
+
+        sigkill_combos: list[tuple[str, set[str], int]] = [
+            ("sqlite-only", {"sqlite"}, 2),
+            ("browser-only", {"browser"}, 2),
+            ("uploads-only", {"uploads"}, 2),
+            ("jobqueue-only", {"job_queue"}, 2),
+            ("all-four", {"sqlite", "browser", "uploads", "job_queue"}, 5),
+        ]
+        for combo_name, enabled_domains, expected_artifacts in sigkill_combos:
+            combo_dir = root / f"sigkill-{combo_name}"
+            combo_dir.mkdir()
+            combo_fx = seed_five_domain_project(combo_dir)
+            combo_repo: Path = combo_fx["repo"]
+            combo_state = combo_dir / "state"
+            combo_locks = combo_dir / "locks"
+            combo_locks.mkdir()
+            combo_cfg_doc: dict[str, Any] = {
+                "project_id": f"proj_sk_{combo_name.replace('-', '_')}",
+                "workspace": {"repo_root": str(combo_repo)},
+            }
+            full_cfg = json.loads(combo_fx["cfg_file"].read_text(encoding="utf-8"))
+            for dom in enabled_domains:
+                combo_cfg_doc[dom] = full_cfg[dom]
+            combo_cfg_path = combo_dir / "combo.project.json"
+            combo_cfg_path.write_text(json.dumps(combo_cfg_doc), encoding="utf-8")
+            combo_src_before = snapshot_files_sha256(combo_fx["source_files"])
+
+            ready_file = combo_dir / "frozen.ready"
+            kill_env = {
+                **os.environ,
+                "PATH": f"{shim_dir}:{os.environ.get('PATH', '')}",
+                "BTM_LOCK_DIR": str(combo_locks),
+                "BTM_SIGKILL_READY_FILE": str(ready_file),
+            }
+            proc_victim = subprocess.Popen(
+                [
+                    str(binary),
+                    "save",
+                    "mid-freeze-kill",
+                    "--config",
+                    str(combo_cfg_path),
+                    "--state-root",
+                    str(combo_state),
+                    "--json",
+                ],
+                cwd=str(combo_dir),
+                env=kill_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 15.0
+            while not ready_file.exists() and time.monotonic() < deadline:
+                if proc_victim.poll() is not None:
+                    out_b, err_b = proc_victim.communicate()
+                    raise AssertionError(
+                        f"sigkill-{combo_name}: bdev-tm exited early ({proc_victim.returncode}): "
+                        f"stdout={out_b!r} stderr={err_b!r}"
+                    )
+                time.sleep(0.02)
+            assert ready_file.exists(), f"sigkill-{combo_name}: bdev-tm did not reach post-freeze git call"
+
+            # Confirm EVERY enabled participant is durably frozen on disk BEFORE sending SIGKILL!
+            if "sqlite" in enabled_domains:
+                sq_q = json.loads((combo_state / "quiescence" / "sqlite_part_sqlite.json").read_text(encoding="utf-8"))
+                assert sq_q["recovery_state"]["frozen"] is True, f"{combo_name}: sqlite not frozen"
+            if "browser" in enabled_domains:
+                br_q = json.loads((combo_state / "quiescence" / "browser_part_browser.json").read_text(encoding="utf-8"))
+                assert br_q["recovery_state"]["frozen"] is True, f"{combo_name}: browser not frozen"
+            if "uploads" in enabled_domains:
+                up_q_files = list((combo_state / "adapters" / "uploads" / "state").glob("*quiescence*.json"))
+                assert up_q_files and any(
+                    json.loads(p.read_text(encoding="utf-8"))["recovery_state"]["frozen"] is True for p in up_q_files
+                ), f"{combo_name}: uploads not frozen"
+            if "job_queue" in enabled_domains:
+                jq_q_files = list((combo_state / "adapters" / "job_queue" / "state").glob("*quiescence*.json"))
+                assert jq_q_files and any(
+                    json.loads(p.read_text(encoding="utf-8"))["recovery_state"]["frozen"] is True for p in jq_q_files
+                ), f"{combo_name}: job_queue not frozen"
+            j_files = list((combo_state / "engine_journals").glob("*.json"))
+            assert len(j_files) == 1 and json.loads(j_files[0].read_text(encoding="utf-8"))["phase"] == "frozen"
+
+            # Send REAL OS SIGKILL (kill -9) to the entire session group (bdev-tm + shim)!
+            os.killpg(proc_victim.pid, signal.SIGKILL)
+            rc_killed = proc_victim.wait(timeout=10)
+            assert rc_killed == -signal.SIGKILL, f"{combo_name}: expected -SIGKILL, got {rc_killed}"
+
+            # VERY FIRST subsequent `bdev-tm save` MUST succeed with exit 0!
+            recover_env = {**os.environ, "BTM_LOCK_DIR": str(combo_locks)}
+            proc_rec = run_bdev(
+                binary,
+                [
+                    "save",
+                    "after-mid-freeze-sigkill",
+                    "--config",
+                    str(combo_cfg_path),
+                    "--state-root",
+                    str(combo_state),
+                    "--json",
+                ],
+                combo_dir,
+                env=recover_env,
+                check_cwd_unchanged=False,
+            )
+            assert proc_rec.returncode == 0, (
+                f"sigkill-{combo_name}: FIRST save after mid-freeze SIGKILL failed "
+                f"(exit {proc_rec.returncode}): stdout={proc_rec.stdout!r} stderr={proc_rec.stderr!r}"
+            )
+            assert proc_rec.stderr == ""
+            env_rec = assert_valid_json_envelope(proc_rec.stdout, root_schema, f"sigkill-recover-{combo_name}")
+            assert env_rec["status"] == "ok" and env_rec["ok"] is True
+            assert env_rec["data"]["scenario_version"] == 1
+            assert env_rec["data"]["artifact_count"] == expected_artifacts
+            assert env_rec["data"]["generation"] >= 3
+            assert snapshot_files_sha256(combo_fx["source_files"]) == combo_src_before
+            for clean_dir in (
+                combo_state / "engine_journals",
+                combo_state / "store" / "staging",
+                combo_state / "store" / "quarantine",
+                combo_state / "adapters" / "workspace" / "staging",
+                combo_state / "adapters" / "sqlite" / "staging",
+                combo_state / "adapters" / "uploads" / "staging",
+                combo_state / "adapters" / "job_queue" / "staging",
+                combo_state / "adapters" / "browser" / "staging",
+                combo_state / "adapters" / "browser" / "source_mirrors",
+            ):
+                if clean_dir.exists():
+                    assert list(clean_dir.iterdir()) == [], f"{combo_name}: leftovers in {clean_dir}"
+            checks += 1
 
         assert sentinel.read_text(encoding="utf-8") == "unchanged\n"
 

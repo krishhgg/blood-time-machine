@@ -2,14 +2,17 @@ namespace btm.engine
 
 pub const DEFAULT_ENGINE_QUIESCENCE_TIMEOUT_MS: u64 = 5000u64
 
-/// Deterministic fault-injection points used ONLY by `pkg/engine` crash-recovery tests
-/// (`save_checkpoint` always runs with `.None`).
+/// Deterministic fault-injection points used ONLY by `pkg/engine` crash-recovery and
+/// race-condition tests (`save_checkpoint` always runs with `.None`).
 @derive(Copy, Eq, Show)
 pub enum SaveStageHook {
     None
     AbortAfterJournalBeforeCapture
+    SimulateSigkillWhileFrozen
+    AdvanceHeadBeforeWorkspaceCapture
     AbortAfterCaptureBeforeStage
     AbortAfterStageBeforePublish
+    ForceThawFailureForPublishGate
     AbortAfterRefPinBeforePublish
 }
 
@@ -343,6 +346,53 @@ priv fn read_persisted_gen_from_json_file(path: str) -> u64 needs { std.sys.Fs }
     0u64
 }
 
+/// Computes the highest `persisted_generation` currently written across the four
+/// quiescence recovery files on disk.
+priv fn scan_quiescence_generation_floor(cfg: ResolvedProjectConfig) -> u64 needs { std.sys.Fs } {
+    let floor: u64 = 0u64
+    let up_state = state_dir_for_adapter(cfg.state_root, "uploads")
+    floor = std.num.max<u64>(
+        floor,
+        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(up_state, "part_uploads")),
+    )
+    let jq_state = state_dir_for_adapter(cfg.state_root, "job_queue")
+    floor = std.num.max<u64>(
+        floor,
+        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(jq_state, "part_job_queue")),
+    )
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(sqlite_quiescence_recovery_path(cfg.state_root)))
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(browser_quiescence_state_path(cfg.state_root)))
+    floor
+}
+
+priv fn bound_sources_for_config(
+    cfg: ResolvedProjectConfig,
+    jq_rt: Option<ResolvedJobQueueRuntime>,
+) -> BoundSourceIdentities {
+    let sq_id: Option<str> = match cfg.sqlite {
+        .Some(sq) => .Some(sq.source_identity.clone())
+        .None => .None
+    }
+    let up_id: Option<str> = match cfg.uploads {
+        .Some(up) => .Some(up.source_namespace.clone())
+        .None => .None
+    }
+    let jq_id: Option<str> = match jq_rt {
+        .Some(jq) => .Some(jq.namespace_identity.clone())
+        .None => .None
+    }
+    let br_id: Option<str> = match cfg.browser {
+        .Some(br) => .Some(br.source_profile_identity.clone())
+        .None => .None
+    }
+    BoundSourceIdentities {
+        sqlite_identity: sq_id
+        uploads_identity: up_id
+        job_queue_identity: jq_id
+        browser_identity: br_id
+    }
+}
+
 /// Computes the highest persisted generation observed across `engine_state.json`, prior
 /// `engine_journals/`, `DiskStore` metadata, fixture metadata, and persisted quiescence files
 /// so the newly allocated generation `G = floor + 1` is strictly monotonic everywhere.
@@ -361,21 +411,11 @@ priv fn scan_observed_generation_floor(
 
     let up_state = state_dir_for_adapter(cfg.state_root, "uploads")
     floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(std.path.join(up_state, "adapter_meta.json")))
-    floor = std.num.max<u64>(
-        floor,
-        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(up_state, "part_uploads")),
-    )
 
     let jq_state = state_dir_for_adapter(cfg.state_root, "job_queue")
     floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(std.path.join(jq_state, "adapter_meta.json")))
-    floor = std.num.max<u64>(
-        floor,
-        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(jq_state, "part_job_queue")),
-    )
 
-    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(sqlite_quiescence_recovery_path(cfg.state_root)))
-    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(browser_quiescence_state_path(cfg.state_root)))
-    floor
+    std.num.max<u64>(floor, scan_quiescence_generation_floor(cfg))
 }
 
 /// Safely removes a per-op browser mirror directory strictly confined inside
@@ -463,16 +503,31 @@ priv fn cleanup_browser_source_mirror_dir(
     }
 }
 
+priv fn is_unsafe_browser_domain_str(dom: str) -> bool {
+    if contains_inline_secret_value(dom).is_some() {
+        return true
+    }
+    for i in 0..dom.len() {
+        let b = dom.byte(i)
+        if b < 32u8 || b == 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == ' ' {
+            return true
+        }
+    }
+    false
+}
+
 priv fn derive_allowed_origins_for_standalone_storage(
     storage: btm.adapter.browser.PlaywrightStorageState,
 ) -> Vec<str> fails { Error } {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
-    for orig in storage.origins {
-        let parsed = try {
-            btm.adapter.browser.parse_origin(orig.origin)?
-        } catch {
-            err => fail Error.from_adapter("browser.parse_origin", err)
+    for idx in 0..storage.origins.len() {
+        let orig = storage.origins[idx]
+        let parsed = match try btm.adapter.browser.parse_origin(orig.origin) {
+            .Ok(p) => p
+            .Err(_) => fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains a malformed origin at origins[$idx]; expected clean http(s)://host[:port] without embedded credentials, path, or control characters"
+            }
         }
         if seen.insert(parsed.canonical.clone()) {
             out.push(parsed.canonical)
@@ -484,8 +539,14 @@ priv fn derive_allowed_origins_for_standalone_storage(
             let _ = covered_hosts.insert(p.host)
         }
     }
-    for ck in storage.cookies {
+    for cidx in 0..storage.cookies.len() {
+        let ck = storage.cookies[cidx]
         let dom = ck.domain.trim()
+        if is_unsafe_browser_domain_str(dom) {
+            fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains a malformed cookie domain at cookies[$cidx]; raw domain omitted"
+            }
+        }
         let clean = if dom.starts_with(".") { dom[1..dom.len()].clone() } else { dom }
         if clean.is_empty() || covered_hosts.contains(clean) {
             continue
@@ -495,10 +556,15 @@ priv fn derive_allowed_origins_for_standalone_storage(
         } else {
             "https://$clean"
         }
-        if (try btm.adapter.browser.parse_origin(synth)) is .Ok(p) {
-            if seen.insert(p.canonical.clone()) {
-                let _ = covered_hosts.insert(p.host)
-                out.push(p.canonical)
+        match try btm.adapter.browser.parse_origin(synth) {
+            .Ok(p) => {
+                if seen.insert(p.canonical.clone()) {
+                    let _ = covered_hosts.insert(p.host)
+                    out.push(p.canonical)
+                }
+            }
+            .Err(_) => fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains an invalid cookie domain at cookies[$cidx]; raw domain omitted"
             }
         }
     }
@@ -551,8 +617,11 @@ priv fn prepare_browser_source_dir(
     let storage = try {
         std.json.decode<btm.adapter.browser.PlaywrightStorageState>(raw_text)?
     } catch {
-        err => fail Error.PreconditionFailed {
-            reason: "browser storage_state.json '${br.storage_state_file_path}' is invalid Playwright storage state JSON: $err"
+        err => {
+            let safe_field = sanitize_diagnostic_text(err.field ?? "root")
+            fail Error.PreconditionFailed {
+                reason: "browser storage_state.json '${br.storage_state_file_path}' is invalid Playwright storage state JSON (field '$safe_field'; raw contents omitted)"
+            }
         }
     }
     let allowed_origins = derive_allowed_origins_for_standalone_storage(storage)?
@@ -647,6 +716,9 @@ priv fn reconcile_engine_on_startup(
             let qst = try {
                 btm.adapter.sqlite.QuiescenceState.from_persisted_file_for_adapter(sq_rec, sq_acfg)?
             } catch {
+                btm.core.AdapterError.PreconditionFailed { reason } => fail Error.PreconditionFailed {
+                    reason: "state_root '${cfg.state_root}' sqlite quiescence state is bound to a different source identity ($reason); revert sqlite.path or pass a fresh --state-root <path>"
+                }
                 err => fail Error.ReconcileNeedsInspection {
                     reason: "failed loading SQLite quiescence recovery file '$sq_rec': $err"
                 }
@@ -951,15 +1023,40 @@ priv fn reconcile_engine_on_startup(
         }
     defer release_opt_mutex(move br_h_opt)
 
-    // 4. Reconcile every prior OperationJournal (cleaning every planned adapter staging
-    //    marker via typed CleanupOutcome, removing any browser mirror dir, deleting orphaned
-    //    unpublished refs/blood-tm/<cp_id>, and retiring the journal ONLY when every resource is clean).
+    // 4. Reconcile every prior OperationJournal (validating journal binding BEFORE any mutation,
+    //    cleaning every planned adapter staging marker via typed CleanupOutcome, removing any
+    //    browser mirror dir, deleting orphaned unpublished refs/blood-tm/<cp_id>, and retiring
+    //    the journal ONLY when every resource is clean).
     let prior_journals = list_engine_journals(cfg.state_root)?
     provide { btm.store.DiskCheckpointStore(store.clone()) } {
         for j in prior_journals {
             if j.generation >= generation {
                 fail Error.ReconcileNeedsInspection {
                     reason: "engine journal '${j.op_id}' generation ${j.generation} >= current generation $generation"
+                }
+            }
+            // P2-1: Validate target_identity, canonical_repo_root, and git_ref BEFORE performing
+            // ANY reconciliation mutation so a tampered or foreign journal can NEVER clean a
+            // foreign staging destination or delete another repository's Git ref!
+            if j.target_identity != cfg.target_identity {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' target_identity '${j.target_identity}' does not match configured target '${cfg.target_identity}'; preserving journal for inspection"
+                }
+            }
+            if j.canonical_repo_root != cfg.canonical_repo_root {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' canonical_repo_root '${j.canonical_repo_root}' does not match configured repo '${cfg.canonical_repo_root}'; preserving journal and external repo untouched"
+                }
+            }
+            if (try bdev.contract.CheckpointId.from_str(j.checkpoint_id.value)).is_err() {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' has invalid checkpoint_id; preserving journal for inspection"
+                }
+            }
+            let expected_git_ref = checkpoint_git_ref_name(j.checkpoint_id)
+            if j.git_ref != expected_git_ref {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' git_ref '${j.git_ref}' does not match expected '$expected_git_ref'; refusing ref deletion"
                 }
             }
             for ps in j.planned_stagings {
@@ -1086,7 +1183,7 @@ priv fn reconcile_engine_on_startup(
                 err => fail Error.from_adapter("reconcile.store.get", err)
             }
             if published_rec.is_none() {
-                let _ = unpin_checkpoint_git_ref_if_present(j.canonical_repo_root, j.git_ref)?
+                let _ = unpin_checkpoint_git_ref_if_present(cfg.canonical_repo_root, expected_git_ref)?
             }
 
             retire_engine_journal(cfg.state_root, j.op_id)?
@@ -1221,13 +1318,15 @@ pub fn save_checkpoint_with_hook(
     // 3. Allocate strictly monotonic generation `G` durably under locks, then run startup reconcile.
     ensure_real_dir_durable(cfg.state_root)?
     ensure_real_dir_durable(quiescence_root_dir(cfg.state_root))?
-    let existing_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity)?
+    let bound_sources = bound_sources_for_config(cfg, jq_rt)
+    let existing_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
     let pre_journals = list_engine_journals(cfg.state_root)?
     let gen_floor = scan_observed_generation_floor(cfg, pre_journals)
     let state_alloc = allocate_and_persist_generation(
         cfg.state_root,
         cfg.project_id,
         cfg.target_identity,
+        bound_sources,
         existing_state,
         gen_floor,
     )?
@@ -1236,6 +1335,35 @@ pub fn save_checkpoint_with_hook(
     let store_fencing = make_fencing(cfg.target_identity, gen, op_id)
 
     let store = reconcile_engine_on_startup(cfg, jq_rt, gen, op_id)?
+
+    // P1-1: If startup reconciliation thawed any frozen quiescence participant (persisting
+    // `persisted_generation == gen` on disk), allocate a fresh strictly higher generation
+    // `G_save > persisted_generation` and re-open DiskStore before initializing the new save's
+    // participants so the VERY FIRST save after a mid-freeze SIGKILL always succeeds!
+    let post_reconcile_q_floor = scan_quiescence_generation_floor(cfg)
+    if post_reconcile_q_floor >= gen {
+        let post_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+        state_alloc = allocate_and_persist_generation(
+            cfg.state_root,
+            cfg.project_id,
+            cfg.target_identity,
+            bound_sources,
+            post_state,
+            post_reconcile_q_floor,
+        )?
+        gen = state_alloc.current_generation
+        op_id = "op_save_g${gen}_s${state_alloc.next_op_seq}"
+        store_fencing = make_fencing(cfg.target_identity, gen, op_id)
+        store = try {
+            btm.store.DiskStore.open(btm.store.DiskStoreConfig {
+                root_dir: store_root_dir(cfg.state_root)
+                target_identity: cfg.target_identity.clone()
+                generation: gen
+            })?
+        } catch {
+            err => fail Error.from_adapter("disk_store.reopen_post_reconcile", err)
+        }
+    }
 
     // 4. Derive scenario_id, allocate scenario_version, create checkpoint_id, and build durable journal!
     let scenario_id = try {
@@ -1744,6 +1872,13 @@ pub fn save_checkpoint_with_hook(
         .Err(_) => ()
     }
 
+    if hook is .SimulateSigkillWhileFrozen {
+        fail Error.SaveFailed {
+            reason: "injected crash hook SimulateSigkillWhileFrozen"
+            retryable: true
+        }
+    }
+
     // 7 + 8. Execute all captures, build CheckpointManifest v2, and stage/validate in DiskStore.
     //        Every exit path from this block guarantees reverse-order thaw of frozen participants!
     let capture_stage_res: Result<(
@@ -1768,6 +1903,29 @@ pub fn save_checkpoint_with_hook(
             } catch {
                 err => fail Error.from_adapter("workspace.inspect", err)
             }
+            if hook is .AdvanceHeadBeforeWorkspaceCapture {
+                let (rc, _, stderr) = run_engine_git(
+                    cfg.canonical_repo_root,
+                    [
+                        "-c",
+                        "user.name=BTM Race",
+                        "-c",
+                        "user.email=btm-race@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "injected head race commit",
+                    ],
+                    false,
+                    "hook.advance_head",
+                )?
+                if rc != 0i32 {
+                    fail Error.SaveFailed {
+                        reason: "AdvanceHeadBeforeWorkspaceCapture git commit failed: $stderr"
+                        retryable: false
+                    }
+                }
+            }
             let out = try {
                 btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
                     checkpoint_id: cp_id.clone()
@@ -1785,24 +1943,34 @@ pub fn save_checkpoint_with_hook(
             }
             (desc, artifact.clone())
         }
-        if ws_desc.head_revision != resolved_head_oid {
+        // P2-3: Verify BOTH pre-capture inspect HEAD AND the actual captured snapshot's
+        // `last_capture_report.head_revision` AND post-capture HEAD match `resolved_head_oid`!
+        let ws_report_opt: Option<(str, Vec<btm.core.ExclusionEntry>)> = std.sync.Shared.with_mutex(ws_h) { st =>
+            match st.last_capture_report {
+                .Some(rep) => .Some((rep.head_revision.clone(), rep.exclusions.clone()))
+                .None => .None
+            }
+        }
+        let .Some((captured_head_rev, ws_exclusions)) = ws_report_opt else {
+            fail Error.SaveFailed {
+                reason: "workspace capture succeeded without populating last_capture_report"
+                retryable: false
+            }
+        }
+        let post_capture_head_oid = resolve_head_commit_oid(cfg.canonical_repo_root)?
+        if ws_desc.head_revision != resolved_head_oid
+            || captured_head_rev != resolved_head_oid
+            || post_capture_head_oid != resolved_head_oid
+        {
             fail Error.PreconditionFailed {
-                reason: "workspace HEAD revision drifted during capture ('${ws_desc.head_revision}' != '$resolved_head_oid')"
+                reason: "workspace HEAD revision drifted during capture (pre='$resolved_head_oid', inspect='${ws_desc.head_revision}', captured='$captured_head_rev', post='$post_capture_head_oid'); retry when repository HEAD is idle"
             }
         }
         let (ws_art, ws_tr) = rewrite_artifact_and_transfer(ws_raw_art, "workspace")?
 
         let all_exclusions: Vec<btm.core.ExclusionEntry> = []
-        let ws_excl_opt: Option<Vec<btm.core.ExclusionEntry>> = std.sync.Shared.with_mutex(ws_h) { st =>
-            match st.last_capture_report {
-                .Some(rep) => .Some(rep.exclusions.clone())
-                .None => .None
-            }
-        }
-        if ws_excl_opt is .Some(exs) {
-            for ex in exs {
-                all_exclusions.push(ex.clone())
-            }
+        for ex in ws_exclusions {
+            all_exclusions.push(ex.clone())
         }
 
         let staging_sources: Map<str, str> = Map.new()
@@ -2064,10 +2232,15 @@ pub fn save_checkpoint_with_hook(
         []
     }
 
+    let keep_dirty_for_crash_hook = hook is .AbortAfterJournalBeforeCapture
+        | .SimulateSigkillWhileFrozen
+        | .AbortAfterCaptureBeforeStage
+        | .AbortAfterStageBeforePublish
+        | .AbortAfterRefPinBeforePublish
     let (store_with_sources, staging_handle, manifest, resolved_head_oid) = match capture_stage_res {
         .Ok(tuple) => tuple
         .Err(err) => {
-            if hook is .None {
+            if !keep_dirty_for_crash_hook {
                 let stagings_clean = cleanup_all_adapter_stagings(
                     cfg,
                     jq_rt,
@@ -2116,8 +2289,17 @@ pub fn save_checkpoint_with_hook(
 
     // 9. Evaluate publish gate after reverse-rank thaw BEFORE pinning Git ref or publishing!
     if plan_opt is .Some(plan) && complete_proof_opt is .Some(proof) {
+        let gate_outcomes = resume_outcomes
+        if hook is .ForceThawFailureForPublishGate && !proof.tokens.is_empty() {
+            gate_outcomes = [
+                btm.core.ResumeOutcome.Failed {
+                    reason: "injected thaw failure for publish gate test"
+                    recovery_token: proof.tokens[0].clone()
+                },
+            ]
+        }
         let decision = try {
-            plan.evaluate_publish_gate(proof, resume_outcomes)?
+            plan.evaluate_publish_gate(proof, gate_outcomes)?
         } catch {
             err => {
                 provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
@@ -2259,6 +2441,10 @@ pub fn save_checkpoint_with_hook(
 
     match pub_out {
         .DurableAcknowledged { checkpoint_id, manifest_digest, generation: pub_gen } => {
+            // P2-6: Once DiskStore confirms durable publication, all post-publish staging cleanup
+            // and journal retirement are strictly best-effort so a durable checkpoint is NEVER
+            // reported as SAVE_FAILED. Any leftover staging or journal is idempotently retired by
+            // startup reconciliation without deleting the published checkpoint or Git ref.
             let stagings_clean = cleanup_all_adapter_stagings(
                 cfg,
                 jq_rt,
@@ -2281,7 +2467,10 @@ pub fn save_checkpoint_with_hook(
                 true
             }
             if stagings_clean && mirror_clean {
-                retire_engine_journal(cfg.state_root, op_id)?
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
             }
             SaveResult {
                 project_id: cfg.project_id.clone()

@@ -3877,3 +3877,392 @@ test "workspace adapter: P2-3 cross-process advisory flock protects active stagi
         assert p_free.stdout == "LOCKED"
     }
 }
+
+// ============================================================================
+// 15. Round 3 Hardening Regression Tests (P1, P2-1, P2-2)
+// ============================================================================
+
+test "workspace adapter: R3 P1 refuses restore onto absent registered dest_dir and reconcile_on_startup never deletes foreign absent dest_dir registration" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-r3-p1-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_parent = td.join("forks_mount")?
+        let forks_away = td.join("forks_mount_away")?
+        let recovery_root = td.join("recovery")?
+        init_test_git_repo(repo_dir)?
+
+        write_test_file("$repo_dir/app.txt", "r3_p1_v1\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "base"])?
+
+        let target_id = "wt:main:r3-p1"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_r3p1_00001")?
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_r3p1_00001")?
+        let owner = mk_owner("owner_r3p1", "run_r3p1_01", .Some("fk_r3p1_00001"))
+        let f2 = mk_fence(target_id, 2, "holder_r3p1")
+
+        let cfg = AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_parent.clone()
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+            recovery_root_dir: .Some(recovery_root.clone())
+        }
+
+        // Capture snapshot v1.
+        let mat_opt: Option<btm.core.MaterializedArtifact> = .None
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                let stg_id = "stage:ws:r3p1_cap"
+                let .Captured { artifact, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: mk_dest(.StagingDir, stg_id, target_id, owner, 2)
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("expected Captured"); return }
+                let stg_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg_id) }
+                mat_opt = .Some(materialize_staged_artifact_for_test(stg_dir, cp1, artifact, "lease_r3p1", 2)?)
+            }
+        }
+        let .Some(mat) = mat_opt else { std.test.fail_msg("missing mat"); return }
+
+        // Step 1: Restore fork X cleanly.
+        let fork_id = "wt:fork:r3p1_x"
+        let fork_dest = mk_dest(.Worktree, fork_id, target_id, owner, 2)
+        let fork_dir = resolve_fork_dir_path(AdapterState.new(cfg)?, fork_id)
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1.clone()
+                    materialized: mat.clone()
+                    destination: fork_dest.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })? is .Restored { .. }
+            }
+        }
+
+        // Step 2: Commit & stage inside fork X!
+        write_test_file("$fork_dir/committed_in_fork.txt", "FORK_COMMIT_DATA\n")?
+        git_test(fork_dir, ["add", "committed_in_fork.txt"])?
+        git_test(fork_dir, ["commit", "-m", "fork commit"])?
+        let fork_head_sha = run_git_checked_text(fork_dir, ["rev-parse", "HEAD"], true, DEFAULT_GIT_TIMEOUT_NS, "fork head")?
+        write_test_file("$fork_dir/staged_in_fork.txt", "PRECIOUS_STAGED_DATA\n")?
+        git_test(fork_dir, ["add", "staged_in_fork.txt"])?
+
+        // Step 3: Temporarily move parent directory away (`fork_dir` is now ABSENT on disk yet registered in Git!).
+        std.sys.Fs.rename(forks_parent, forks_away)?
+        assert !path_exists_safe(fork_dir)
+        assert is_worktree_registered(repo_dir, fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+
+        // Step 4a: Upfront restore attempt onto fork X MUST refuse with RefusedDestinationOccupied!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1.clone()
+                    materialized: mat.clone()
+                    destination: fork_dest.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })? is .RefusedDestinationOccupied { .. }
+            }
+        }
+        assert is_worktree_registered(repo_dir, fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+
+        // Step 4b: Defense-in-depth at `reconcile_on_startup`: simulate an interrupted `.Prepared`
+        // restore whose `stage_dir` was registered (locked initializing) while `dest_dir` is absent
+        // yet registered by fork X -> reconcile MUST remove ONLY `stage_dir` and NEVER touch `dest_dir`!
+        let canon_repo = std.path.normalize(std.sys.Fs.resolve(repo_dir)?)
+        let orphan_stage = td.join("orphan_stage_r3p1")?
+        let main_head = run_git_checked_text(repo_dir, ["rev-parse", "HEAD"], true, DEFAULT_GIT_TIMEOUT_NS, "main head")?
+        git_test(repo_dir, ["worktree", "add", "--detach", orphan_stage.clone(), main_head.clone()])?
+        git_test(repo_dir, ["worktree", "lock", "--reason", "initializing", orphan_stage.clone()])?
+        let _ = create_exclusive_op_journal(
+            recovery_root,
+            50,
+            OperationJournalRecord {
+                version: OP_JOURNAL_VERSION
+                op_id: ""
+                source_identity: target_id.clone()
+                canonical_source_root: canon_repo.clone()
+                generation: 2
+                phase: .Prepared
+                kind: .RestoreDisposable {
+                    destination_identity: fork_id
+                    dest_dir: fork_dir.clone()
+                    marker_path: ownership_sidecar_path(fork_dir)
+                    stage_dir: orphan_stage.clone()
+                    ownership: fork_dest.ownership.clone()
+                    move_to_dest_started: false
+                }
+                record_digest: ""
+            },
+        )?
+
+        let fresh_rec = AdapterState.new(cfg)?
+        let rep = reconcile_on_startup(mut fresh_rec)?
+        assert rep.reconciled_ops.len() == 1 && rep.reconciled_ops[0].outcome == "rolled_back"
+        assert !path_exists_safe(orphan_stage)
+        assert !is_worktree_registered(repo_dir, orphan_stage, DEFAULT_GIT_TIMEOUT_NS)?
+        assert list_op_journal_ids(recovery_root)?.is_empty()
+        // Fork X's registration MUST STILL BE PRESENT!
+        assert is_worktree_registered(repo_dir, fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+
+        // Step 5: Move parent directory BACK -> fork X is still a valid Git worktree with its
+        // HEAD commit and staged index completely intact!
+        std.sys.Fs.rename(forks_away, forks_parent)?
+        assert run_git_checked_text(fork_dir, ["rev-parse", "--is-inside-work-tree"], true, DEFAULT_GIT_TIMEOUT_NS, "is wt")? == "true"
+        assert run_git_checked_text(fork_dir, ["rev-parse", "HEAD"], true, DEFAULT_GIT_TIMEOUT_NS, "head")? == fork_head_sha
+        let fork_st = git_status_porcelain(fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+        assert fork_st.len() == 1 && fork_st[0].path == "staged_in_fork.txt" && fork_st[0].x == 'A'
+        assert std.sys.Fs.read_text("$fork_dir/staged_in_fork.txt")? == "PRECIOUS_STAGED_DATA\n"
+
+        // Positive control: when THIS operation genuinely moved to `dest_dir` (`move_to_dest_started: true`,
+        // `phase: .Swapped`, `stage_dir` absent) and `dest_dir` was deleted on disk before marker commit,
+        // `reconcile_on_startup` DOES clean up our own absent `dest_dir` registration!
+        let fork_id_2 = "wt:fork:r3p1_owned_absent"
+        let fork_dest_2 = mk_dest(.Worktree, fork_id_2, target_id, owner, 2)
+        let fork_dir_2 = resolve_fork_dir_path(AdapterState.new(cfg)?, fork_id_2)
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashRestoreAfterMoveBeforeMarkerCommit) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1
+                    materialized: mat
+                    destination: fork_dest_2
+                    fencing: f2
+                    expected_source_identity: target_id
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        std.sys.Fs.remove_tree(fork_dir_2)?
+        assert !path_exists_safe(fork_dir_2)
+        assert is_worktree_registered(repo_dir, fork_dir_2, DEFAULT_GIT_TIMEOUT_NS)?
+        let fresh_owned = AdapterState.new(cfg)?
+        let rep_owned = reconcile_on_startup(mut fresh_owned)?
+        assert rep_owned.reconciled_ops.len() == 1 && rep_owned.reconciled_ops[0].outcome == "rolled_back"
+        assert !is_worktree_registered(repo_dir, fork_dir_2, DEFAULT_GIT_TIMEOUT_NS)?
+        assert list_op_journal_ids(recovery_root)?.is_empty()
+    }
+}
+
+test "workspace adapter: R3 P2-1 preserves journal on move-timeout error paths for reconcile recovery and P2-2 makes is_clean and inspect detect assume-unchanged and skip-worktree" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-r3-p2-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_root = td.join("forks")?
+        let recovery_root = td.join("recovery")?
+        init_test_git_repo(repo_dir)?
+
+        write_test_file("$repo_dir/app.txt", "v1_content\n")?
+        write_test_file("$repo_dir/flag_a.txt", "flag_a_base\n")?
+        write_test_file("$repo_dir/flag_b.txt", "flag_b_base\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "base"])?
+
+        let target_id = "wt:main:r3-p2"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_r3p2_00001")?
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_r3p2_00001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_r3p2_00002")?
+        let owner_a = mk_owner("owner_r3p2_a", "run_r3p2_01", .Some("fk_r3p2_00001"))
+        let owner_b = mk_owner("owner_r3p2_b", "run_r3p2_02", .Some("fk_r3p2_00002"))
+        let f2 = mk_fence(target_id, 2, "holder_r3p2")
+        let f3 = mk_fence(target_id, 3, "holder_r3p2")
+
+        let cfg = AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_root
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+            recovery_root_dir: .Some(recovery_root.clone())
+        }
+
+        // Part 1 (P2-2): `is_clean` AND `inspect` MUST detect `assume-unchanged` & `skip-worktree`!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert btm.core.WorkspaceAdapter.is_clean(wt_id)?
+                assert !btm.core.WorkspaceAdapter.inspect(wt_id)?.dirty
+
+                // `assume-unchanged` + hidden edit -> NOT clean, dirty=true!
+                git_test(repo_dir, ["update-index", "--assume-unchanged", "flag_a.txt"])?
+                write_test_file("$repo_dir/flag_a.txt", "hidden_assumed_edit\n")?
+                assert !btm.core.WorkspaceAdapter.is_clean(wt_id)?
+                assert btm.core.WorkspaceAdapter.inspect(wt_id)?.dirty
+                git_test(repo_dir, ["update-index", "--no-assume-unchanged", "flag_a.txt"])?
+                write_test_file("$repo_dir/flag_a.txt", "flag_a_base\n")?
+                assert btm.core.WorkspaceAdapter.is_clean(wt_id)?
+
+                // `skip-worktree` + hidden edit -> NOT clean, dirty=true!
+                git_test(repo_dir, ["update-index", "--skip-worktree", "flag_b.txt"])?
+                write_test_file("$repo_dir/flag_b.txt", "hidden_skipped_edit\n")?
+                assert !btm.core.WorkspaceAdapter.is_clean(wt_id)?
+                assert btm.core.WorkspaceAdapter.inspect(wt_id)?.dirty
+                git_test(repo_dir, ["update-index", "--no-skip-worktree", "flag_b.txt"])?
+                write_test_file("$repo_dir/flag_b.txt", "flag_b_base\n")?
+                assert btm.core.WorkspaceAdapter.is_clean(wt_id)?
+                assert !btm.core.WorkspaceAdapter.inspect(wt_id)?.dirty
+            }
+        }
+
+        // Capture snapshots v1 and v2 for P2-1 error-path tests.
+        let mat1_opt: Option<btm.core.MaterializedArtifact> = .None
+        let mat2_opt: Option<btm.core.MaterializedArtifact> = .None
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                let stg1 = "stage:ws:r3p2_cap1"
+                let .Captured { artifact: art1, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: mk_dest(.StagingDir, stg1, target_id, owner_a, 2)
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("cap1"); return }
+                let stg1_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg1) }
+                mat1_opt = .Some(materialize_staged_artifact_for_test(stg1_dir, cp1, art1, "lease_r3p2_1", 2)?)
+
+                write_test_file("$repo_dir/app.txt", "v2_content\n")?
+                let stg2 = "stage:ws:r3p2_cap2"
+                let .Captured { artifact: art2, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp2.clone()
+                    worktree_id: wt_id
+                    source_identity: target_id.clone()
+                    staging_destination: mk_dest(.StagingDir, stg2, target_id, owner_a, 2)
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("cap2"); return }
+                let stg2_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg2) }
+                mat2_opt = .Some(materialize_staged_artifact_for_test(stg2_dir, cp2, art2, "lease_r3p2_2", 2)?)
+            }
+        }
+        let .Some(mat1) = mat1_opt else { std.test.fail_msg("mat1"); return }
+        let .Some(mat2) = mat2_opt else { std.test.fail_msg("mat2"); return }
+
+        // Part 2a (P2-1): Fresh restore `git worktree move` completes right as timeout fires ->
+        // checked-cleanup MUST preserve journal (not delete it!) so `reconcile_on_startup` cleans up!
+        let fork_id = "wt:fork:r3p2_move"
+        let fork_a2 = mk_dest(.Worktree, fork_id, target_id, owner_a, 2)
+        let fork_dir = resolve_fork_dir_path(AdapterState.new(cfg)?, fork_id)
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.SimulateRestoreMoveTimeoutAfterComplete) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1.clone()
+                    materialized: mat1.clone()
+                    destination: fork_a2.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })) is .Err(.TransientFailure { operation: "restore_disposable.move_timeout_after_complete", .. })
+            }
+        }
+        // Journal MUST still exist on disk because `fork_dir` was left behind!
+        assert path_exists_safe(fork_dir)
+        assert !list_op_journal_ids(recovery_root)?.is_empty()
+
+        let fresh_m1 = AdapterState.new(cfg)?
+        let rep_m1 = reconcile_on_startup(mut fresh_m1)?
+        assert rep_m1.reconciled_ops.len() == 1 && rep_m1.reconciled_ops[0].outcome == "rolled_back"
+        assert !path_exists_safe(fork_dir)
+        assert !is_worktree_registered(repo_dir, fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+        assert list_op_journal_ids(recovery_root)?.is_empty()
+
+        // Fresh restore now succeeds cleanly!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1
+                    materialized: mat1
+                    destination: fork_a2.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })? is .Restored { .. }
+            }
+        }
+        let prior_dir_id = stat_bound_dir_id(fork_dir)?
+        write_test_file("$fork_dir/prior_data.txt", "PRIOR_OWNER_MUST_NOT_BE_STRANDED\n")?
+
+        // Part 2b (P2-1): Handoff prior move completes right as timeout fires ->
+        // checked-cleanup MUST preserve journal & rollback dir so `reconcile_on_startup` moves
+        // the prior owner's worktree back intact!
+        let fork_b3 = mk_dest(.Worktree, fork_id, target_id, owner_b, 3)
+        let ho = btm.core.OwnershipHandoff {
+            previous_ownership: fork_a2.ownership.clone()
+            new_ownership: fork_b3.ownership.clone()
+            handoff_reason: "p2-1 timeout test"
+        }
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.SimulateHandoffPriorMoveTimeoutAfterComplete) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp2
+                    materialized: mat2
+                    destination: fork_b3
+                    fencing: f3
+                    expected_source_identity: target_id
+                    ownership_handoff: .Some(ho)
+                })) is .Err(.TransientFailure { operation: "restore.handoff_prior_move_timeout_after_complete", .. })
+            }
+        }
+        assert !path_exists_safe(fork_dir)
+        assert !list_op_journal_ids(recovery_root)?.is_empty()
+
+        let fresh_m2 = AdapterState.new(cfg)?
+        let rep_m2 = reconcile_on_startup(mut fresh_m2)?
+        assert rep_m2.reconciled_ops.len() == 1 && rep_m2.reconciled_ops[0].outcome == "rolled_back"
+        assert stat_bound_dir_id(fork_dir)? == prior_dir_id
+        assert std.sys.Fs.read_text("$fork_dir/prior_data.txt")? == "PRIOR_OWNER_MUST_NOT_BE_STRANDED\n"
+        assert count_registered_worktrees(repo_dir)? == 2
+        assert list_op_journal_ids(recovery_root)?.is_empty()
+
+        // Cleanup prior owner cleanly!
+        let st_h_end = std.sync.Shared.new_mutex(fresh_m2)
+        defer std.sync.Shared.release_mutex(move st_h_end)
+        let ws_l_end = std.sync.Shared.share(st_h_end)
+        provide { WorkspaceAdapter.Git(move ws_l_end) } {
+            assert btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_a2.ownership
+                fencing: f2
+            })? is .Cleaned { .. }
+        }
+        assert count_registered_worktrees(repo_dir)? == 1
+    }
+}

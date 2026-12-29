@@ -127,6 +127,38 @@ priv fn extract_verified_materialized_bundle(
     .Ok(bundle)
 }
 
+/// Returns true iff `wt_path` is absent from disk AND confirmed unregistered in `git worktree list`.
+priv fn verify_worktree_unregistered_and_absent(
+    source_repo_root: str,
+    wt_path: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if path_present_or_dangling(wt_path) {
+        return false
+    }
+    let cleanup_timeout = std.num.max<u64>(timeout_ns, 10_000_000_000u64)
+    (try is_worktree_registered(source_repo_root, wt_path, cleanup_timeout)) == .Ok(false)
+}
+
+priv fn run_git_worktree_move_best_effort(
+    source_repo_root: str,
+    from_dir: str,
+    to_dir: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Process } {
+    let cleanup_timeout = std.num.max<u64>(timeout_ns, 10_000_000_000u64)
+    match try run_git_checked_bytes(
+        source_repo_root,
+        ["worktree", "move", from_dir.clone(), to_dir.clone()],
+        false,
+        cleanup_timeout,
+        "git worktree rollback move",
+    ) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
 /// Cleans up partial capture staging artifacts strictly by recorded `(dev, ino)` so no
 /// foreign files are ever touched.
 priv fn cleanup_failed_capture_staging(
@@ -601,6 +633,7 @@ priv fn handle_restore_disposable(
 
     let dest_exists = path_present_or_dangling(dest_dir)
     let marker_exists = path_present_or_dangling(marker_path)
+    let dest_registered = is_worktree_registered(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
 
     let parent_dir = match try std.path.parent(dest_dir) {
         .Ok(p) if !p.is_empty() => p
@@ -609,16 +642,24 @@ priv fn handle_restore_disposable(
     ensure_real_dir_all(parent_dir)?
 
     // Branch 1: Fresh restore (no OwnershipHandoff).
+    // Refuse upfront if `dest_dir` is ALREADY registered in Git worktree metadata even when its
+    // directory is temporarily absent/unmounted on disk (preventing adoption or deletion of a
+    // foreign or temporarily moved user worktree!).
     let .Some(handoff) = req.ownership_handoff else {
-        if dest_exists || marker_exists {
+        if dest_exists || marker_exists || dest_registered {
             let cur_owner = match read_any_valid_marker(marker_path) {
                 .Some(snap) => snap.sidecar.ownership.owner.owner_id
                 .None => "unknown_foreign"
             }
+            let occ_reason = if dest_registered && !dest_exists {
+                "disposable destination '$dest_dir' is already registered in Git worktree metadata (directory currently missing or unmounted); refusing restore"
+            } else {
+                "disposable destination '$dest_dir' is already occupied without an explicit OwnershipHandoff"
+            }
             return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                 destination_identity: dest_id.clone()
                 current_owner_id: cur_owner
-                reason: "disposable destination '$dest_dir' is already occupied without an explicit OwnershipHandoff"
+                reason: occ_reason
             }
         }
 
@@ -685,7 +726,9 @@ priv fn handle_restore_disposable(
         if st.fault_point is .FailRestoreBeforePublish {
             st.fault_point = .None
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore_disposable.fault_before_publish"
                 reason: "injected crash before publishing staged disposable worktree; cleaned up staging cleanly"
@@ -710,7 +753,9 @@ priv fn handle_restore_disposable(
             .Ok(.Some(fid)) => fid
             .Ok(.None) => {
                 let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+                if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns) {
+                    remove_bound_op_journal(st.recovery_root_dir, op_bound)
+                }
                 return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                     destination_identity: dest_id.clone()
                     current_owner_id: "unknown_foreign"
@@ -719,10 +764,16 @@ priv fn handle_restore_disposable(
             }
             .Err(err) => {
                 let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+                if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                    && !path_present_or_dangling(marker_path)
+                {
+                    remove_bound_op_journal(st.recovery_root_dir, op_bound)
+                }
                 fail err.clone()
             }
         }
+        // Durably record `move_to_dest_started: true` BEFORE invoking `git worktree move` so
+        // `reconcile_on_startup` has explicit proof this operation authorized moving into `dest_dir`.
         op_bound = update_bound_op_journal(
             st.recovery_root_dir,
             op_bound,
@@ -736,22 +787,49 @@ priv fn handle_restore_disposable(
                     ownership: req.destination.ownership.clone()
                     stage_dir_id: .Some(stage_dir_id)
                     marker_file_id: .Some(pending_marker_fid)
+                    move_to_dest_started: true
                 }
                 ..op_bound.rec.clone()
             },
         )?
 
         // Move verified staged worktree atomically into `dest_dir` via `git worktree move`.
-        if (try run_git_checked_bytes(
+        let move_res = try run_git_checked_bytes(
             st.canonical_source_root,
             ["worktree", "move", stage_dir.clone(), dest_dir.clone()],
             false,
             st.git_timeout_ns,
             "git worktree move",
-        )) is .Err(err) {
+        )
+        // Deterministic test fault simulating `git worktree move` completing on disk right as
+        // a timeout/error is returned: journal MUST be preserved when `dest_dir` still exists!
+        if move_res.is_ok() && st.fault_point is .SimulateRestoreMoveTimeoutAfterComplete {
+            st.fault_point = .None
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && verify_worktree_unregistered_and_absent(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(marker_path)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "restore_disposable.move_timeout_after_complete"
+                reason: "simulated timeout after git worktree move completed; journal preserved for reconcile_on_startup"
+            }
+        }
+        if move_res is .Err(err) {
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            if path_present_or_dangling(dest_dir)
+                && (try stat_bound_dir_id(dest_dir)) == .Ok(stage_dir_id)
+            {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+            }
             let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && verify_worktree_unregistered_and_absent(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(marker_path)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err
         }
 
@@ -772,6 +850,7 @@ priv fn handle_restore_disposable(
                     dest_dir_id: .Some(dir_id)
                     dest_git_file_id: .Some(git_file_id)
                     marker_file_id: .Some(pending_marker_fid)
+                    move_to_dest_started: true
                 }
                 ..op_bound.rec.clone()
             },
@@ -793,7 +872,12 @@ priv fn handle_restore_disposable(
                 let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
             }
             let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && verify_worktree_unregistered_and_absent(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(marker_path)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore_disposable.fault_before_marker_commit"
                 reason: "injected crash after worktree move before sidecar finalization; unwound cleanly"
@@ -812,7 +896,12 @@ priv fn handle_restore_disposable(
                 let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
             }
             let _ = try_remove_if_file_id(marker_path, pending_marker_fid)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && verify_worktree_unregistered_and_absent(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(marker_path)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err
         }
         let _ = sync_dir_best_effort(parent_dir)
@@ -945,7 +1034,11 @@ priv fn handle_restore_disposable(
         .Ok(.None) => {
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
             let _ = try_remove_empty_dir(rbk_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(rbk_dir)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore.handoff_save_marker"
                 reason: "rollback marker path '$rbk_marker' already exists"
@@ -954,7 +1047,11 @@ priv fn handle_restore_disposable(
         .Err(err) => {
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
             let _ = try_remove_empty_dir(rbk_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+                && !path_present_or_dangling(rbk_dir)
+            {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err.clone()
         }
     }
@@ -984,17 +1081,49 @@ priv fn handle_restore_disposable(
     )?
 
     // 3. Move prior worktree aside non-destructively (`git worktree move`).
-    if (try run_git_checked_bytes(
+    let prior_move_res = try run_git_checked_bytes(
         st.canonical_source_root,
         ["worktree", "move", dest_dir.clone(), rbk_wt.clone()],
         false,
         st.git_timeout_ns,
         "git worktree move prior to rollback",
-    )) is .Err(err) {
+    )
+    // Deterministic test fault simulating `git worktree move dest_dir rbk_wt` completing right
+    // before timing out: checked-cleanup MUST preserve journal & `rbk_dir` for `reconcile_on_startup`!
+    if prior_move_res.is_ok() && st.fault_point is .SimulateHandoffPriorMoveTimeoutAfterComplete {
+        st.fault_point = .None
+        if (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
+            && !path_present_or_dangling(rbk_dir)
+        {
+            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+        }
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "restore.handoff_prior_move_timeout_after_complete"
+            reason: "simulated timeout after moving prior worktree to rollback; journal preserved for reconcile_on_startup"
+        }
+    }
+    if prior_move_res is .Err(err) {
         let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-        let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
-        let _ = try_remove_empty_dir(rbk_dir)
-        remove_bound_op_journal(st.recovery_root_dir, op_bound)
+        if !path_present_or_dangling(dest_dir)
+            && path_present_or_dangling(rbk_wt)
+            && (try stat_bound_dir_id(rbk_wt)) == .Ok(prior_dir_id)
+        {
+            let _ = run_git_worktree_move_best_effort(
+                st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
+            )
+        }
+        if (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
+        {
+            let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
+            let _ = try_remove_empty_dir(rbk_dir)
+            if !path_present_or_dangling(rbk_dir) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
+        }
         fail err
     }
     op_bound = update_bound_op_journal(
@@ -1020,21 +1149,21 @@ priv fn handle_restore_disposable(
     if st.fault_point is .FailHandoffAfterPriorMove {
         st.fault_point = .None
         let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-        let rb_res = try run_git_checked_bytes(
-            st.canonical_source_root,
-            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
-            false,
-            st.git_timeout_ns,
-            "git worktree rollback prior",
+        let rb_ok = run_git_worktree_move_best_effort(
+            st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
         )
-        if rb_res.is_ok()
+        if rb_ok
             && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
             && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
         {
             let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
             let _ = try_remove_empty_dir(rbk_dir)
             let _ = sync_dir_best_effort(parent_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if !path_present_or_dangling(rbk_dir) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore.handoff_fault_after_prior_move"
                 reason: "injected handoff failure after moving prior worktree; rolled back prior worktree intact"
@@ -1055,20 +1184,25 @@ priv fn handle_restore_disposable(
         "git worktree move staged to dest",
     )) is .Err(err) {
         let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-        let rb_res = try run_git_checked_bytes(
-            st.canonical_source_root,
-            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
-            false,
-            st.git_timeout_ns,
-            "git worktree rollback prior",
+        if path_present_or_dangling(dest_dir)
+            && (try stat_bound_dir_id(dest_dir)) == .Ok(stage_dir_id)
+        {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+        }
+        let rb_ok = run_git_worktree_move_best_effort(
+            st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
         )
-        if rb_res.is_ok()
+        if rb_ok
             && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
             && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
         {
             let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
             let _ = try_remove_empty_dir(rbk_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if !path_present_or_dangling(rbk_dir) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err
         }
         fail btm.core.AdapterError.TransientFailure {
@@ -1122,21 +1256,21 @@ priv fn handle_restore_disposable(
         if (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_id) {
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
         }
-        let rb_res = try run_git_checked_bytes(
-            st.canonical_source_root,
-            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
-            false,
-            st.git_timeout_ns,
-            "git worktree rollback prior after swap",
+        let rb_ok = run_git_worktree_move_best_effort(
+            st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
         )
-        if rb_res.is_ok()
+        if rb_ok
             && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
             && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
         {
             let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
             let _ = try_remove_empty_dir(rbk_dir)
             let _ = sync_dir_best_effort(parent_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if !path_present_or_dangling(rbk_dir) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail btm.core.AdapterError.TransientFailure {
                 operation: "restore.handoff_fault_before_marker_swap"
                 reason: "injected handoff failure before ownership marker swap; rolled back prior worktree and marker intact"
@@ -1167,20 +1301,20 @@ priv fn handle_restore_disposable(
         if (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_id) {
             let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
         }
-        let rb_res = try run_git_checked_bytes(
-            st.canonical_source_root,
-            ["worktree", "move", rbk_wt.clone(), dest_dir.clone()],
-            false,
-            st.git_timeout_ns,
-            "git worktree rollback after marker failure",
+        let rb_ok = run_git_worktree_move_best_effort(
+            st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
         )
-        if rb_res.is_ok()
+        if rb_ok
             && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
             && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
         {
             let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
             let _ = try_remove_empty_dir(rbk_dir)
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            if !path_present_or_dangling(rbk_dir) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err
         }
         fail btm.core.AdapterError.TransientFailure {
@@ -1502,6 +1636,14 @@ pub layer WorkspaceAdapter.Git(
             let entries = git_status_porcelain(canon_wt, st.git_timeout_ns)?
             for ent in entries {
                 if !(ent.x == '!' && ent.y == '!') {
+                    return false
+                }
+            }
+            // Also detect `assume-unchanged` (lowercase tag) and `skip-worktree` (`S`) index
+            // flags that hide live working-tree edits from `git status --porcelain=v1`.
+            let verbose_entries = git_ls_files_verbose(canon_wt, st.git_timeout_ns)?
+            for (tag, _) in verbose_entries {
+                if (tag >= 'a' && tag <= 'z') || tag == 'S' {
                     return false
                 }
             }

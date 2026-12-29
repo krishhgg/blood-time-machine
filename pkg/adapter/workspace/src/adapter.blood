@@ -685,12 +685,12 @@ priv fn handle_restore_disposable(
         .Ok(p) if !p.is_empty() => p
         _ => st.forks_root_dir.clone()
     }
-    ensure_real_dir_all(parent_dir)?
 
     // Branch 1: Fresh restore (no OwnershipHandoff).
-    // Refuse upfront if `dest_dir` is ALREADY registered in Git worktree metadata even when its
-    // directory is temporarily absent/unmounted on disk (preventing adoption or deletion of a
-    // foreign or temporarily moved user worktree!).
+    // Refuse upfront BEFORE creating any parent directories if `dest_dir` is ALREADY occupied
+    // or registered in Git worktree metadata even when its directory is temporarily absent or
+    // unmounted on disk (preventing empty-parent side effects or adoption/deletion of a foreign
+    // or temporarily moved user worktree!).
     let .Some(handoff) = req.ownership_handoff else {
         if dest_exists || marker_exists || dest_registered {
             let cur_owner = match read_any_valid_marker(marker_path) {
@@ -708,6 +708,7 @@ priv fn handle_restore_disposable(
                 reason: occ_reason
             }
         }
+        ensure_real_dir_all(parent_dir)?
 
         let salt = st.next_tmp_seq
         st.next_tmp_seq = salt + 1
@@ -880,7 +881,37 @@ priv fn handle_restore_disposable(
             let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
             let stage_still_here = path_present_or_dangling(stage_dir)
                 || (try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)) == .Ok(true)
-            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, cleanup_timeout)
+            let cleared_move_flag = true
+            if stage_still_here {
+                // `stage_dir` is still present/registered after `git worktree move` failed,
+                // proving the move NEVER moved `stage_dir -> dest_dir`. Durably clear
+                // `move_to_dest_started: false` BEFORE removing `stage_dir` so even a `kill -9`
+                // between stage removal and marker/journal removal can NEVER let
+                // `reconcile_on_startup` delete a foreign registration at `dest_dir`!
+                match try update_bound_op_journal(
+                    st.recovery_root_dir,
+                    op_bound,
+                    OperationJournalRecord {
+                        kind: .RestoreDisposable {
+                            destination_identity: dest_id.clone()
+                            dest_dir: dest_dir.clone()
+                            marker_path: marker_path.clone()
+                            stage_dir: stage_dir.clone()
+                            ownership: req.destination.ownership.clone()
+                            stage_dir_id: .Some(stage_dir_id)
+                            marker_file_id: .Some(pending_marker_fid)
+                            move_to_dest_started: false
+                        }
+                        ..op_bound.rec.clone()
+                    },
+                ) {
+                    .Ok(updated) => { op_bound = updated }
+                    .Err(_) => { cleared_move_flag = false }
+                }
+            }
+            if !stage_still_here || cleared_move_flag {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, cleanup_timeout)
+            }
             if !stage_still_here
                 && path_present_or_dangling(dest_dir)
                 && (try stat_bound_dir_id(dest_dir)) == .Ok(stage_dir_id)
@@ -891,32 +922,8 @@ priv fn handle_restore_disposable(
             let marker_gone = (try stat_bound_file_id(marker_path)) != .Ok(pending_marker_fid)
             let stage_gone = verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, cleanup_timeout)
             if stage_still_here {
-                // `stage_dir` was still present/registered after `git worktree move` failed,
-                // proving the move NEVER moved `stage_dir -> dest_dir` (e.g. a foreign worktree
-                // registration appeared at `dest_dir` mid-restore).
-                if stage_gone && marker_gone {
+                if cleared_move_flag && stage_gone && marker_gone {
                     let _ = remove_bound_op_journal_on_unwind(st.recovery_root_dir, op_bound)
-                } else {
-                    // Retain journal to finish removing `stage_dir`, explicitly clearing
-                    // `move_to_dest_started: false` so reconcile can NEVER touch a foreign
-                    // registration at `dest_dir`.
-                    let _ = update_bound_op_journal_best_effort(
-                        st.recovery_root_dir,
-                        op_bound,
-                        OperationJournalRecord {
-                            kind: .RestoreDisposable {
-                                destination_identity: dest_id.clone()
-                                dest_dir: dest_dir.clone()
-                                marker_path: marker_path.clone()
-                                stage_dir: stage_dir.clone()
-                                ownership: req.destination.ownership.clone()
-                                stage_dir_id: .Some(stage_dir_id)
-                                marker_file_id: .Some(pending_marker_fid)
-                                move_to_dest_started: false
-                            }
-                            ..op_bound.rec.clone()
-                        },
-                    )
                 }
             } else if stage_gone
                 && verify_worktree_unregistered_and_absent(st.canonical_source_root, dest_dir, cleanup_timeout)
@@ -1350,11 +1357,17 @@ priv fn handle_restore_disposable(
         },
     )?
 
-    // Deterministic mid-handoff race injection (P1-B test coverage).
+    // Deterministic mid-handoff race injections (P1-B & P2-1 test coverage).
     if st.fault_point is .InjectForeignWorktreeAtDestBeforeHandoffSwap {
         st.fault_point = .None
         inject_foreign_worktree_at_dest_for_test(
             st.canonical_source_root, dest_dir, st.git_timeout_ns,
+        )?
+    } else if st.fault_point is .InjectForeignAbsentRegistrationAtDestBeforeHandoffSwap { parked_foreign_dir } {
+        let parked = parked_foreign_dir.clone()
+        st.fault_point = .None
+        inject_foreign_absent_registration_at_dest_for_test(
+            st.canonical_source_root, dest_dir, parked, st.git_timeout_ns,
         )?
     }
 
@@ -1366,21 +1379,63 @@ priv fn handle_restore_disposable(
         st.git_timeout_ns,
         "git worktree move staged to dest",
     )) is .Err(err) {
-        let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-        if path_present_or_dangling(dest_dir)
+        let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
+        let stage_still_here = path_present_or_dangling(stage_dir)
+            || (try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)) == .Ok(true)
+        let cleared_swap_flag = true
+        if stage_still_here {
+            // `stage_dir` is still present/registered after `git worktree move` failed,
+            // proving our swap NEVER moved `stage_dir -> dest_dir` (e.g., a foreign worktree
+            // registration appeared at `dest_dir` mid-handoff). Durably clear
+            // `swap_to_dest_started: false` BEFORE removing `stage_dir` so even a `kill -9` or
+            // failed rollback can NEVER let `reconcile_on_startup` delete a foreign registration!
+            match try update_bound_op_journal(
+                st.recovery_root_dir,
+                op_bound,
+                OperationJournalRecord {
+                    phase: .PriorMovedAside
+                    kind: .HandoffDisposable {
+                        destination_identity: dest_id.clone()
+                        dest_dir: dest_dir.clone()
+                        marker_path: marker_path.clone()
+                        stage_dir: stage_dir.clone()
+                        rollback_dir: rbk_dir.clone()
+                        rollback_wt: rbk_wt.clone()
+                        rollback_marker_path: rbk_marker.clone()
+                        prior_ownership: prior_snap.sidecar.ownership.clone()
+                        new_ownership: req.destination.ownership.clone()
+                        prior_dir_id
+                        prior_marker_file_id: prior_snap.fid
+                        prior_marker_sha256: prior_marker_sha.clone()
+                        stage_dir_id: .Some(stage_dir_id)
+                        rollback_marker_file_id: .Some(rbk_marker_fid)
+                        swap_to_dest_started: false
+                    }
+                    ..op_bound.rec.clone()
+                },
+            ) {
+                .Ok(updated) => { op_bound = updated }
+                .Err(_) => { cleared_swap_flag = false }
+            }
+        }
+        if !stage_still_here || cleared_swap_flag {
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, stage_dir, cleanup_timeout)
+        }
+        if !stage_still_here
+            && path_present_or_dangling(dest_dir)
             && (try stat_bound_dir_id(dest_dir)) == .Ok(stage_dir_id)
         {
-            let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, st.git_timeout_ns)
+            let _ = remove_git_worktree_best_effort(st.canonical_source_root, dest_dir, cleanup_timeout)
         }
         let rb_ok = !path_present_or_dangling(dest_dir)
             && run_git_worktree_move_best_effort(
-                st.canonical_source_root, rbk_wt, dest_dir, st.git_timeout_ns,
+                st.canonical_source_root, rbk_wt, dest_dir, cleanup_timeout,
             )
         if rb_ok
             && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_id)
             && file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
-            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, st.git_timeout_ns)
-            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, stage_dir, cleanup_timeout)
+            && verify_worktree_unregistered_and_absent(st.canonical_source_root, rbk_wt, cleanup_timeout)
         {
             let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
             let _ = try_remove_empty_dir(rbk_dir)

@@ -39,6 +39,7 @@ pub enum CaptureFaultInjection {
     FailAfterStagingFileCreate
     FailDuringFinalBarrierCheck
     SimulateCrashAfterStagingWrite
+    SimulateCrashAfterRootMkdirBeforeBind
 }
 
 /// Configuration for the real Redis 7 `ServiceAdapter` implementation.
@@ -435,25 +436,38 @@ priv fn cleanup_created_staging_paths_with_lock(
     if created_file is .Some(fp) {
         let _ = (try std.sys.Fs.remove(fp)).is_ok()
     }
-    if created_root {
-        let _ = (try std.sys.Fs.remove_tree(root_dir)).is_ok()
+    let dir_cleaned = if created_root {
+        match try std.sys.Fs.remove_tree(root_dir) {
+            .Ok(()) => true
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => true
+            .Err(_) => false
+        }
     } else {
+        let ok = true
         let i = created_subdirs.len()
         while i > 0 {
             i -= 1
-            let _ = (try std.sys.Fs.remove_tree(created_subdirs[i])).is_ok()
+            match try std.sys.Fs.remove_tree(created_subdirs[i]) {
+                .Ok(()) => ()
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+                .Err(_) => { ok = false }
+            }
         }
+        ok
     }
-    let _ = (try remove_staging_ownership_marker_with_lock(guard)).is_ok()
-    let _ = (try remove_staging_intent_with_lock(guard)).is_ok()
+    if dir_cleaned {
+        let _ = (try remove_staging_ownership_marker_with_lock(guard)).is_ok()
+        let _ = (try remove_staging_intent_with_lock(guard)).is_ok()
+    }
 }
 
 /// Exclusively stages `bytes` under `base_dir / root_<hash> / relative_path` while holding
 /// `guard: DestinationJournalLock`:
 /// - rejects symlinks at `base_dir`, `root_dir`, intermediate directories, or leaf file
 /// - refuses occupied/pre-existing staging roots, markers, intents, or files (`StageWriteResult.Occupied`)
-/// - persists durable `StagingCaptureIntentRecord` and pending `StagingOwnershipSidecar` (`0600`)
-///   bound to `root_dir`'s `(dev, ino)` BEFORE creating subdirs or writing any snapshot bytes
+/// - persists durable pre-mkdir `StagingCaptureIntentRecord` (`root_dir_id: .None`, `created_root: true`)
+///   BEFORE calling `create_dir(root_dir)`, then updates it with `root_dir_id: .Some(fid)` and writes
+///   pending `StagingOwnershipSidecar` (`0600`) BEFORE creating subdirs or writing any snapshot bytes
 /// - uses atomic `create_dir` and `open_mode_os(..., .CreateNew, 0o600u32)` (`O_CREAT | O_EXCL`)
 /// - cleans up any newly created file/directories/marker/intent on error so retries succeed cleanly.
 priv fn write_staged_bytes_exclusive_with_lock(
@@ -464,7 +478,7 @@ priv fn write_staged_bytes_exclusive_with_lock(
     fencing_generation: u64,
     relative_path: str,
     bytes: Vec<u8>,
-    fail_after_create: bool,
+    cap_fault: CaptureFaultInjection,
 ) -> StageWriteResult needs { std.sys.Fs, std.sys.Random } fails { btm.core.AdapterError } {
     let base_dir = guard.staging_base_dir
     let staging_root_id = guard.destination_identity
@@ -486,12 +500,30 @@ priv fn write_staged_bytes_exclusive_with_lock(
 
     let root_dir = staging_root_dir(base_dir, staging_root_id)
     let created_root = false
-    let root_exists = try { std.sys.Fs.exists(root_dir)? } catch {
-        err => fail btm.core.AdapterError.TransientFailure {
+    let root_exists = match try std.sys.Fs.lstat(root_dir) {
+        .Ok(_) => true
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(err) => fail btm.core.AdapterError.TransientFailure {
             operation: "stage_check_root"
             reason: "failed to check staging root: $err"
         }
     }
+
+    let op_id = generate_handoff_operation_id()?
+    let root_dir_id = BoundFileId { dev: 0, ino_low: 0, ino_high: 0 }
+    let intent_rec = StagingCaptureIntentRecord {
+        format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+        operation_id: op_id
+        staging_root_id: staging_root_id.clone()
+        service_name: service_name.clone()
+        source_namespace: source_namespace.clone()
+        ownership: ownership.clone()
+        fencing_generation
+        root_dir_id: .None
+        created_root: !root_exists
+        relative_path: relative_path.clone()
+    }
+
     if root_exists {
         let root_stat = try { std.sys.Fs.lstat(root_dir)? } catch {
             err => fail btm.core.AdapterError.TransientFailure {
@@ -511,10 +543,34 @@ priv fn write_staged_bytes_exclusive_with_lock(
         if !entries.is_empty() {
             return .Occupied { reason: "staging destination '$staging_root_id' already contains pre-existing files" }
         }
+        root_dir_id = match stat_bound_dir_id(root_dir) {
+            .Ok(fid) => fid
+            .Err(reason) => fail btm.core.AdapterError.TransientFailure {
+                operation: "stage_stat_root"
+                reason
+            }
+        }
+        intent_rec = StagingCaptureIntentRecord {
+            root_dir_id: .Some(root_dir_id)
+            ..intent_rec
+        }
+        if (try write_staging_intent_with_lock(guard, intent_rec)) is .Err(err) {
+            fail err.clone()
+        }
     } else {
+        // Persist durable pre-mkdir staging intent (`root_dir_id: .None`, `created_root: true`)
+        // BEFORE calling `create_dir(root_dir)` so a `SIGKILL` right after `mkdir(root_dir)`
+        // leaves a recoverable durable intent instead of an unmarked empty directory!
+        if (try write_staging_intent_with_lock(guard, intent_rec)) is .Err(err) {
+            fail err.clone()
+        }
         match try std.sys.Fs.create_dir(root_dir) {
-            .Ok(()) => { created_root = true }
+            .Ok(()) => {
+                created_root = true
+                let _ = (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(base_dir))).is_ok()
+            }
             .Err(err) => {
+                let _ = (try remove_staging_intent_with_lock(guard)).is_ok()
                 if err.kind is .Exists {
                     return .Occupied { reason: "staging root '$staging_root_id' was concurrently claimed" }
                 }
@@ -524,38 +580,36 @@ priv fn write_staged_bytes_exclusive_with_lock(
                 }
             }
         }
-    }
-
-    let root_dir_id = match stat_bound_dir_id(root_dir) {
-        .Ok(fid) => fid
-        .Err(reason) => {
-            cleanup_created_staging_paths_with_lock(guard, created_root, root_dir, [], .None)
+        if cap_fault is .SimulateCrashAfterRootMkdirBeforeBind {
             fail btm.core.AdapterError.TransientFailure {
-                operation: "stage_stat_root"
-                reason
+                operation: "stage_simulated_crash_after_root_mkdir"
+                reason: "simulated abrupt crash after mkdir(root_dir) with pre-mkdir durable staging intent on disk"
             }
+        }
+        root_dir_id = match stat_bound_dir_id(root_dir) {
+            .Ok(fid) => fid
+            .Err(reason) => {
+                if (try std.sys.Fs.remove(root_dir)).is_ok() {
+                    let _ = (try remove_staging_intent_with_lock(guard)).is_ok()
+                }
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "stage_stat_root"
+                    reason
+                }
+            }
+        }
+        // Update durable staging intent with the created `root_dir`'s bound `(dev, ino)`
+        // BEFORE writing pending ownership sidecar, creating subdirs, or writing snapshot bytes!
+        intent_rec = StagingCaptureIntentRecord {
+            root_dir_id: .Some(root_dir_id)
+            ..intent_rec
+        }
+        if (try write_staging_intent_with_lock(guard, intent_rec)) is .Err(err) {
+            cleanup_created_staging_paths_with_lock(guard, created_root, root_dir, [], .None)
+            fail err.clone()
         }
     }
 
-    // Persist durable staging-intent journal + pending ownership sidecar BEFORE creating subdirs
-    // or writing ANY raw Redis snapshot bytes so SIGKILL mid-capture is cleanly recoverable!
-    let op_id = generate_handoff_operation_id()?
-    let intent_rec = StagingCaptureIntentRecord {
-        format_version: HANDOFF_JOURNAL_FORMAT_VERSION
-        operation_id: op_id
-        staging_root_id: staging_root_id.clone()
-        service_name: service_name.clone()
-        source_namespace: source_namespace.clone()
-        ownership: ownership.clone()
-        fencing_generation
-        root_dir_id
-        created_root
-        relative_path: relative_path.clone()
-    }
-    if (try write_staging_intent_with_lock(guard, intent_rec)) is .Err(err) {
-        cleanup_created_staging_paths_with_lock(guard, created_root, root_dir, [], .None)
-        fail err.clone()
-    }
     let pending_sc = StagingOwnershipSidecar {
         format_version: HANDOFF_JOURNAL_FORMAT_VERSION
         staging_root_id: staging_root_id.clone()
@@ -654,7 +708,7 @@ priv fn write_staged_bytes_exclusive_with_lock(
         }
     }
 
-    if fail_after_create {
+    if cap_fault is .FailAfterStagingFileCreate {
         std.sys.Fs.close_quiet(move fd)
         cleanup_created_staging_paths_with_lock(guard, created_root, root_dir, created_subdirs, .Some(full_path))
         fail btm.core.AdapterError.TransientFailure {
@@ -1381,7 +1435,7 @@ pub layer RedisServiceAdapter(
                 req.fencing.generation,
                 rel,
                 payload_bytes,
-                cap_fault is .FailAfterStagingFileCreate,
+                cap_fault,
             )?
             let .Written {
                 created_root,

@@ -1,0 +1,2732 @@
+namespace btm.engine
+
+pub const DEFAULT_ENGINE_QUIESCENCE_TIMEOUT_MS: u64 = 5000u64
+
+/// Deterministic fault-injection points used ONLY by `pkg/engine` crash-recovery and
+/// race-condition tests (`save_checkpoint` always runs with `.None`).
+@derive(Copy, Eq, Show)
+pub enum SaveStageHook {
+    None
+    AbortAfterJournalBeforeCapture
+    SimulateSigkillWhileFrozen
+    AdvanceHeadBeforeWorkspaceCapture
+    AbortAfterCaptureBeforeStage
+    AbortAfterStageBeforePublish
+    ForceThawFailureForPublishGate
+    AbortAfterRefPinBeforePublish
+}
+
+/// Request parameters for executing an end-to-end checkpoint save.
+@derive(Eq, Show)
+pub struct SaveRequest {
+    pub cwd: str
+    pub scenario_name: str
+    pub config_path: Option<str> = .None
+    pub state_root_override: Option<str> = .None
+    pub expected_route_override: Option<str> = .None
+    pub allow_untracked: Vec<str> = []
+    pub lock_timeout_ms: u64 = DEFAULT_ENGINE_LOCK_TIMEOUT_MS
+    pub quiescence_timeout_ms: u64 = DEFAULT_ENGINE_QUIESCENCE_TIMEOUT_MS
+}
+
+/// Structured result emitted on a durably acknowledged checkpoint save.
+@derive(Eq, Show, std.Json)
+pub struct SaveResult {
+    pub project_id: str
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub scenario_id: bdev.contract.ScenarioId
+    pub scenario_name: str
+    pub scenario_version: u64
+    pub manifest_digest: str
+    pub code_revision: str
+    pub git_ref: str
+    pub target_identity: str
+    pub worktree_id: bdev.contract.WorktreeId
+    pub generation: u64
+    pub artifact_count: u64
+    pub exclusions: Vec<btm.core.ExclusionEntry>
+    pub state_root: str
+}
+
+priv struct ResolvedJobQueueRuntime {
+    pub cfg: ResolvedFixtureConfig
+    pub queue_name: str
+    pub namespace_identity: str
+}
+
+priv struct PreparedBrowserMirror {
+    pub profile_dir: str
+    pub created_mirror_dir: Option<str>
+    pub source_sha256_before: Option<str>
+}
+
+priv fn release_opt_mutex<T>(move opt: Option<std.sync.Shared<std.sync.Mutex<T>>>) {
+    match move opt {
+        .Some(h) => std.sync.Shared.release_mutex(move h)
+        .None => ()
+    }
+}
+
+priv fn release_opt_fixture_quiescence(
+    move opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureQuiescenceState>>>,
+) needs { std.sys.Fs } {
+    match move opt {
+        .Some(h) => btm.adapter.fixtures.release_quiescence_mutex(move h)
+        .None => ()
+    }
+}
+
+priv fn share_opt_mutex<T>(
+    opt: Option<std.sync.Shared<std.sync.Mutex<T>>>,
+) -> Option<std.sync.Shared<std.sync.Mutex<T>>> {
+    match opt {
+        .Some(h) => .Some(std.sync.Shared.share(h))
+        .None => .None
+    }
+}
+
+priv fn now_epoch_ms() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns <= 0i64 {
+        return 1u64
+    }
+    let ms = (ns / 1_000_000i64).to_u64()
+    if ms == 0u64 { 1u64 } else { ms }
+}
+
+priv fn validate_scenario_name(name: str) fails { Error } {
+    if name.is_empty() || name.len() > 128 {
+        fail Error.InvalidArgument {
+            field: "scenario_name"
+            reason: "scenario_name must be 1..=128 bytes"
+        }
+    }
+    if name.byte(0) == ' ' || name.byte(name.len() - 1) == ' ' {
+        fail Error.InvalidArgument {
+            field: "scenario_name"
+            reason: "scenario_name must not have leading or trailing spaces"
+        }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 32u8 || b == 127u8 {
+            fail Error.InvalidArgument {
+                field: "scenario_name"
+                reason: "scenario_name must not contain ASCII control characters"
+            }
+        }
+    }
+    if name.starts_with("cp_") {
+        fail Error.InvalidArgument {
+            field: "scenario_name"
+            reason: "scenario_name cannot start with reserved checkpoint prefix 'cp_'"
+        }
+    }
+}
+
+priv fn make_fencing(target_identity: str, generation: u64, op_id: str) -> btm.core.FencingToken {
+    btm.core.FencingToken {
+        target_identity: target_identity.clone()
+        generation
+        lease_id: "lease_$op_id"
+        holder_id: "holder_$op_id"
+    }
+}
+
+priv fn make_staging_dest(
+    dest_id: str,
+    source_id: str,
+    op_id: str,
+    generation: u64,
+) -> btm.core.DisposableDestination {
+    btm.core.DisposableDestination {
+        resource_kind: .StagingDir
+        destination_identity: dest_id.clone()
+        source_identity: source_id.clone()
+        disposable: true
+        isolated_from_source: true
+        ownership: btm.core.OwnershipMarker {
+            disposable: true
+            owner: btm.core.ResourceOwner {
+                owner_id: "btm_engine"
+                run_id: bdev.contract.RunId { value: "run_$op_id" }
+                fork_id: .None
+            }
+            resource_kind: .StagingDir
+            resource_identity: dest_id.clone()
+            generation
+        }
+    }
+}
+
+priv fn make_checkpoint_id(
+    project_id: str,
+    scenario_id: bdev.contract.ScenarioId,
+    generation: u64,
+    cp_seq: u64,
+    created_at_ms: u64,
+) -> bdev.contract.CheckpointId fails { Error } {
+    let raw_hash = btm.core.sha256_str_digest(
+        "btm.checkpoint_id.v1|$project_id|${scenario_id.value}|$generation|$cp_seq|$created_at_ms",
+    )
+    let raw_id = "cp_${raw_hash[7..23]}_${cp_seq}"
+    try {
+        bdev.contract.CheckpointId.from_str(raw_id)?
+    } catch {
+        err => fail Error.SaveFailed {
+            reason: "failed constructing canonical checkpoint_id '$raw_id': $err"
+            retryable: false
+        }
+    }
+}
+
+priv fn browser_source_mirrors_root(state_root: str) -> str {
+    std.path.normalize(std.path.join(adapter_root_dir(state_root, "browser"), "source_mirrors"))
+}
+
+priv fn sqlite_quiescence_recovery_path(state_root: str) -> str {
+    std.path.normalize(std.path.join(quiescence_root_dir(state_root), "sqlite_part_sqlite.json"))
+}
+
+priv fn sqlite_quiescence_watermark_path(state_root: str) -> str {
+    std.path.normalize(std.path.join(quiescence_root_dir(state_root), "sqlite_watermarks.json"))
+}
+
+priv fn browser_quiescence_state_path(state_root: str) -> str {
+    std.path.normalize(std.path.join(quiescence_root_dir(state_root), "browser_part_browser.json"))
+}
+
+priv fn path_exists_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(st) => st.kind is .File
+        .Err(_) => false
+    }
+}
+
+priv fn path_exists_any(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).is_ok()
+}
+
+priv fn resolve_job_queue_runtime(
+    jq_opt: Option<ResolvedFixtureConfig>,
+) -> Option<ResolvedJobQueueRuntime> needs { std.sys.Fs } fails { Error } {
+    let .Some(jq) = jq_opt else {
+        return .None
+    }
+    let (_, meta) = try {
+        btm.adapter.fixtures.validate_queue_namespace_dir(jq.canonical_path)?
+    } catch {
+        err => fail Error.from_adapter("job_queue.validate", err)
+    }
+    if !bdev.contract.is_valid_target_identity(meta.namespace_identity) {
+        fail Error.PreconditionFailed {
+            reason: "job_queue meta.json has invalid namespace_identity '${meta.namespace_identity}'"
+        }
+    }
+    .Some(ResolvedJobQueueRuntime {
+        cfg: jq.clone()
+        queue_name: meta.queue_name
+        namespace_identity: meta.namespace_identity
+    })
+}
+
+priv fn build_workspace_adapter_config(
+    cfg: ResolvedProjectConfig,
+    generation: u64,
+) -> btm.adapter.workspace.AdapterConfig {
+    btm.adapter.workspace.AdapterConfig {
+        source_identity: cfg.target_identity.clone()
+        source_worktree_path: cfg.canonical_repo_root.clone()
+        staging_root_dir: staging_root_for_adapter(cfg.state_root, "workspace")
+        forks_root_dir: forks_root_for_adapter(cfg.state_root, "workspace")
+        current_generation: generation
+        source_worktree_id: .Some(cfg.worktree_id.clone())
+        recovery_root_dir: .Some(state_dir_for_adapter(cfg.state_root, "workspace"))
+    }
+}
+
+priv fn build_sqlite_adapter_config(
+    cfg: ResolvedProjectConfig,
+    sq: ResolvedSqliteConfig,
+    generation: u64,
+) -> btm.adapter.sqlite.AdapterConfig {
+    btm.adapter.sqlite.AdapterConfig {
+        source_identity: sq.source_identity.clone()
+        source_db_path: sq.canonical_path.clone()
+        staging_root_dir: staging_root_for_adapter(cfg.state_root, "sqlite")
+        forks_root_dir: forks_root_for_adapter(cfg.state_root, "sqlite")
+        current_generation: generation
+        quiescence_watermark_path: .Some(sqlite_quiescence_watermark_path(cfg.state_root))
+    }
+}
+
+priv fn build_uploads_config(
+    cfg: ResolvedProjectConfig,
+    up: ResolvedFixtureConfig,
+    generation: u64,
+) -> btm.adapter.fixtures.UploadsConfig {
+    btm.adapter.fixtures.UploadsConfig {
+        service_name: up.service_name.clone()
+        source_namespace: up.source_namespace.clone()
+        source_dir: up.canonical_path.clone()
+        staging_root_dir: staging_root_for_adapter(cfg.state_root, "uploads")
+        forks_root_dir: forks_root_for_adapter(cfg.state_root, "uploads")
+        state_dir: state_dir_for_adapter(cfg.state_root, "uploads")
+        current_generation: generation
+        required: up.required
+        require_quiesced: true
+        participant_id: "part_uploads"
+    }
+}
+
+priv fn build_job_queue_config(
+    cfg: ResolvedProjectConfig,
+    jq: ResolvedJobQueueRuntime,
+    generation: u64,
+) -> btm.adapter.fixtures.JobQueueConfig {
+    btm.adapter.fixtures.JobQueueConfig {
+        service_name: jq.cfg.service_name.clone()
+        queue_name: jq.queue_name.clone()
+        source_namespace: jq.namespace_identity.clone()
+        source_dir: jq.cfg.canonical_path.clone()
+        staging_root_dir: staging_root_for_adapter(cfg.state_root, "job_queue")
+        forks_root_dir: forks_root_for_adapter(cfg.state_root, "job_queue")
+        state_dir: state_dir_for_adapter(cfg.state_root, "job_queue")
+        current_generation: generation
+        required: jq.cfg.required
+        require_quiesced: true
+        participant_id: "part_job_queue"
+    }
+}
+
+priv fn build_browser_adapter_config(
+    cfg: ResolvedProjectConfig,
+    br: ResolvedBrowserConfig,
+    profile_dir: str,
+    generation: u64,
+) -> btm.adapter.browser.AdapterConfig {
+    btm.adapter.browser.AdapterConfig {
+        source_profile_identity: br.source_profile_identity.clone()
+        source_profile_path: profile_dir.clone()
+        staging_root_dir: staging_root_for_adapter(cfg.state_root, "browser")
+        forks_root_dir: forks_root_for_adapter(cfg.state_root, "browser")
+        current_generation: generation
+        quiescence_state_path: .Some(browser_quiescence_state_path(cfg.state_root))
+        quiescence_participant_id: .Some("part_browser")
+        require_freeze_digest_match_when_frozen: true
+    }
+}
+
+priv fn read_persisted_gen_from_json_file(path: str) -> u64 needs { std.sys.Fs } {
+    if !path_exists_regular_file(path) {
+        return 0u64
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = raw_opt else {
+        return 0u64
+    }
+    if (try std.json.decode<btm.store.Meta>(raw)) is .Ok(m) {
+        return m.current_generation
+    }
+    if (try std.json.decode<btm.adapter.fixtures.PersistedAdapterMeta>(raw)) is .Ok(fm) {
+        return fm.current_generation
+    }
+    if (try std.json.decode<btm.adapter.sqlite.PersistedQuiescenceRecord>(raw)) is .Ok(sq) {
+        return sq.recovery_state.persisted_generation
+    }
+    if (try std.json.decode<btm.adapter.browser.PersistedBrowserQuiescenceRecord>(raw)) is .Ok(br) {
+        return br.recovery_state.persisted_generation
+    }
+    if (try std.json.decode<btm.adapter.fixtures.PersistedFixtureQuiescenceRecord>(raw)) is .Ok(fq) {
+        return fq.recovery_state.persisted_generation
+    }
+    if (try std.json.decode<btm.core.PersistedParticipantRecoveryState>(raw)) is .Ok(pr) {
+        return pr.persisted_generation
+    }
+    0u64
+}
+
+/// Computes the highest `persisted_generation` currently written across the four
+/// quiescence recovery files on disk.
+priv fn scan_quiescence_generation_floor(cfg: ResolvedProjectConfig) -> u64 needs { std.sys.Fs } {
+    let floor: u64 = 0u64
+    let up_state = state_dir_for_adapter(cfg.state_root, "uploads")
+    floor = std.num.max<u64>(
+        floor,
+        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(up_state, "part_uploads")),
+    )
+    let jq_state = state_dir_for_adapter(cfg.state_root, "job_queue")
+    floor = std.num.max<u64>(
+        floor,
+        read_persisted_gen_from_json_file(btm.adapter.fixtures.default_quiescence_recovery_path(jq_state, "part_job_queue")),
+    )
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(sqlite_quiescence_recovery_path(cfg.state_root)))
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(browser_quiescence_state_path(cfg.state_root)))
+    floor
+}
+
+priv fn bound_sources_for_config(
+    cfg: ResolvedProjectConfig,
+    jq_rt: Option<ResolvedJobQueueRuntime>,
+) -> BoundSourceIdentities {
+    let sq_id: Option<str> = match cfg.sqlite {
+        .Some(sq) => .Some(sq.source_identity.clone())
+        .None => .None
+    }
+    let up_id: Option<str> = match cfg.uploads {
+        .Some(up) => .Some(up.source_namespace.clone())
+        .None => .None
+    }
+    let jq_id: Option<str> = match jq_rt {
+        .Some(jq) => .Some("${jq.namespace_identity}@${jq.cfg.source_namespace}")
+        .None => .None
+    }
+    let br_id: Option<str> = match cfg.browser {
+        .Some(br) => .Some(br.source_profile_identity.clone())
+        .None => .None
+    }
+    BoundSourceIdentities {
+        sqlite_identity: sq_id
+        uploads_identity: up_id
+        job_queue_identity: jq_id
+        browser_identity: br_id
+    }
+}
+
+/// Computes the highest persisted generation observed across `engine_state.json`, prior
+/// `engine_journals/`, `DiskStore` metadata, fixture metadata, and persisted quiescence files
+/// so the newly allocated generation `G = floor + 1` is strictly monotonic everywhere.
+priv fn scan_observed_generation_floor(
+    cfg: ResolvedProjectConfig,
+    existing_journals: Vec<OperationJournal>,
+) -> u64 needs { std.sys.Fs } {
+    let floor: u64 = 0u64
+    for j in existing_journals {
+        if j.generation > floor {
+            floor = j.generation
+        }
+    }
+    let store_meta_path = std.path.normalize(std.path.join(store_root_dir(cfg.state_root), "meta/store_meta.json"))
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(store_meta_path))
+
+    let up_state = state_dir_for_adapter(cfg.state_root, "uploads")
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(std.path.join(up_state, "adapter_meta.json")))
+
+    let jq_state = state_dir_for_adapter(cfg.state_root, "job_queue")
+    floor = std.num.max<u64>(floor, read_persisted_gen_from_json_file(std.path.join(jq_state, "adapter_meta.json")))
+
+    std.num.max<u64>(floor, scan_quiescence_generation_floor(cfg))
+}
+
+/// Safely removes a per-op browser mirror directory strictly confined inside
+/// `<state_root>/adapters/browser/source_mirrors/`, verifying ONLY expected mirror files
+/// (`storage_state.json`, `profile_meta.json`) are present.
+priv fn cleanup_browser_source_mirror_dir(
+    state_root: str,
+    mirror_dir: str,
+) needs { std.sys.Fs } fails { Error } {
+    let mirrors_root = browser_source_mirrors_root(state_root)
+    let norm_mirror = std.path.normalize(mirror_dir)
+    let prefix = "$mirrors_root/"
+    if !norm_mirror.starts_with(prefix) || norm_mirror == mirrors_root {
+        fail Error.ReconcileNeedsInspection {
+            reason: "browser source mirror path '$norm_mirror' is outside '$mirrors_root'"
+        }
+    }
+    if btm.adapter.workspace.has_untrusted_symlink_component(norm_mirror) {
+        fail Error.ReconcileNeedsInspection {
+            reason: "browser source mirror path '$norm_mirror' traverses a symbolic link"
+        }
+    }
+    if !path_exists_any(norm_mirror) {
+        return
+    }
+    let lst = try {
+        std.sys.Fs.lstat(norm_mirror)?
+    } catch {
+        err => fail Error.SaveFailed {
+            reason: "failed stating browser source mirror '$norm_mirror': $err"
+            retryable: true
+        }
+    }
+    if !(lst.kind is .Dir) {
+        fail Error.ReconcileNeedsInspection {
+            reason: "browser source mirror '$norm_mirror' is not a directory"
+        }
+    }
+    let entries = try {
+        std.sys.Fs.list(norm_mirror)?
+    } catch {
+        err => fail Error.SaveFailed {
+            reason: "failed listing browser source mirror '$norm_mirror': $err"
+            retryable: true
+        }
+    }
+    for e in entries {
+        let allowed = e.name == btm.adapter.browser.STORAGE_STATE_FILENAME
+            || e.name == btm.adapter.browser.PROFILE_META_FILENAME
+        if !allowed {
+            fail Error.ReconcileNeedsInspection {
+                reason: "unexpected entry '${e.name}' inside browser source mirror '$norm_mirror'"
+            }
+        }
+        let child = std.path.normalize(std.path.join(norm_mirror, e.name))
+        let cst = try {
+            std.sys.Fs.lstat(child)?
+        } catch {
+            err => fail Error.SaveFailed {
+                reason: "failed stating mirror file '$child': $err"
+                retryable: true
+            }
+        }
+        if !(cst.kind is .File) {
+            fail Error.ReconcileNeedsInspection {
+                reason: "browser source mirror entry '$child' is not a regular file"
+            }
+        }
+        match try std.sys.Fs.remove_os(std.path.OsPath.from_str(child)) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => fail Error.SaveFailed {
+                reason: "failed removing browser source mirror file '$child': $err"
+                retryable: true
+            }
+        }
+    }
+    match try std.sys.Fs.remove(norm_mirror) {
+        .Ok(_) => ()
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+        .Err(err) => fail Error.SaveFailed {
+            reason: "failed removing browser source mirror dir '$norm_mirror': $err"
+            retryable: true
+        }
+    }
+}
+
+priv fn is_unsafe_browser_domain_str(dom: str) -> bool {
+    if contains_inline_secret_value(dom).is_some() {
+        return true
+    }
+    for i in 0..dom.len() {
+        let b = dom.byte(i)
+        if b < 32u8 || b == 127u8 || b == '@' || b == '/' || b == '?' || b == '#' || b == ' ' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn derive_allowed_origins_for_standalone_storage(
+    storage: btm.adapter.browser.PlaywrightStorageState,
+) -> Vec<str> fails { Error } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for idx in 0..storage.origins.len() {
+        let orig = storage.origins[idx]
+        let parsed = match try btm.adapter.browser.parse_origin(orig.origin) {
+            .Ok(p) => p
+            .Err(_) => fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains a malformed origin at origins[$idx]; expected clean http(s)://host[:port] without embedded credentials, path, or control characters"
+            }
+        }
+        if seen.insert(parsed.canonical.clone()) {
+            out.push(parsed.canonical)
+        }
+    }
+    let covered_hosts: Set<str> = Set.new()
+    for orig_str in out {
+        if (try btm.adapter.browser.parse_origin(orig_str)) is .Ok(p) {
+            let _ = covered_hosts.insert(p.host)
+        }
+    }
+    for cidx in 0..storage.cookies.len() {
+        let ck = storage.cookies[cidx]
+        let dom = ck.domain.trim()
+        if is_unsafe_browser_domain_str(dom) {
+            fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains a malformed cookie domain at cookies[$cidx]; raw domain omitted"
+            }
+        }
+        let clean = if dom.starts_with(".") { dom[1..dom.len()].clone() } else { dom }
+        if clean.is_empty() || covered_hosts.contains(clean) {
+            continue
+        }
+        let synth = if clean == "localhost" || clean == "127.0.0.1" {
+            "http://$clean"
+        } else {
+            "https://$clean"
+        }
+        match try btm.adapter.browser.parse_origin(synth) {
+            .Ok(p) => {
+                if seen.insert(p.canonical.clone()) {
+                    let _ = covered_hosts.insert(p.host)
+                    out.push(p.canonical)
+                }
+            }
+            .Err(_) => fail Error.PreconditionFailed {
+                reason: "browser storage_state.json contains an invalid cookie domain at cookies[$cidx]; raw domain omitted"
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push("http://localhost")
+    }
+    out.sort()
+    out
+}
+
+priv fn prepare_browser_source_dir(
+    cfg: ResolvedProjectConfig,
+    br: ResolvedBrowserConfig,
+    op_id: str,
+) -> PreparedBrowserMirror needs { std.sys.Fs } fails { Error } {
+    if br.is_managed_dir {
+        let profile_dir = match try std.path.parent(br.storage_state_file_path) {
+            .Ok(p) if !p.is_empty() => std.path.normalize(p)
+            _ => fail Error.PreconditionFailed {
+                reason: "failed resolving managed browser profile directory for '${br.storage_state_file_path}'"
+            }
+        }
+        return PreparedBrowserMirror {
+            profile_dir
+            created_mirror_dir: .None
+            source_sha256_before: .None
+        }
+    }
+
+    if btm.adapter.workspace.has_untrusted_symlink_component(br.storage_state_file_path) {
+        fail Error.PreconditionFailed {
+            reason: "browser storage_state_path '${br.storage_state_file_path}' traverses a symbolic link"
+        }
+    }
+    let raw_bytes = try {
+        std.sys.Fs.read(br.storage_state_file_path)?
+    } catch {
+        err => fail Error.PreconditionFailed {
+            reason: "failed reading browser storage_state.json '${br.storage_state_file_path}': $err"
+        }
+    }
+    let digest_before = btm.core.sha256_hex_digest(raw_bytes)
+    let raw_text = try {
+        std.text.from_utf8_slice(raw_bytes)?
+    } catch {
+        _ => fail Error.PreconditionFailed {
+            reason: "browser storage_state.json '${br.storage_state_file_path}' is not valid UTF-8"
+        }
+    }
+    let storage = try {
+        std.json.decode<btm.adapter.browser.PlaywrightStorageState>(raw_text)?
+    } catch {
+        err => {
+            let safe_field = sanitize_diagnostic_text(err.field ?? "root")
+            fail Error.PreconditionFailed {
+                reason: "browser storage_state.json '${br.storage_state_file_path}' is invalid Playwright storage state JSON (field '$safe_field'; raw contents omitted)"
+            }
+        }
+    }
+    let allowed_origins = derive_allowed_origins_for_standalone_storage(storage)?
+    let route = match cfg.expected_route {
+        .Some(r) if r.starts_with("/") => r.clone()
+        _ => "/"
+    }
+    let current_url = "${allowed_origins[0]}$route"
+    let meta = btm.adapter.browser.ProfileMetadata {
+        schema_version: btm.adapter.browser.BROWSER_PROFILE_META_VERSION
+        profile_name: br.profile_name.clone()
+        current_route: route
+        current_url
+        allowed_origins
+        account_label: "synthetic-test-account"
+        redacted: false
+        live_state_observed: false
+    }
+    ensure_real_dir_durable(browser_source_mirrors_root(cfg.state_root))?
+    let mirror_dir = std.path.normalize(std.path.join(browser_source_mirrors_root(cfg.state_root), op_id))
+    try {
+        btm.adapter.browser.write_managed_profile_dir(mirror_dir, storage, meta)?
+    } catch {
+        err => fail Error.from_adapter("browser.materialize_mirror", err)
+    }
+    PreparedBrowserMirror {
+        profile_dir: mirror_dir.clone()
+        created_mirror_dir: .Some(mirror_dir)
+        source_sha256_before: .Some(digest_before)
+    }
+}
+
+priv fn check_cleanup_outcome_ok(
+    domain: str,
+    dest_id: str,
+    outcome: btm.core.CleanupOutcome,
+) -> Result<(), str> {
+    match outcome {
+        .Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. } => .Ok(())
+        .RefusedForeignOrUnowned { reason, .. } => .Err("$domain cleanup refused foreign/unowned '$dest_id': $reason")
+        .OwnershipLost { record } => .Err("$domain cleanup ownership lost on '$dest_id': ${record.reason}")
+        .TransientFailure { record } => .Err("$domain cleanup transient failure on '$dest_id': ${record.reason}")
+    }
+}
+
+/// Reconciles persisted quiescence recovery files (thawing any stuck frozen participant at
+/// `generation`), reconciles `DiskStore`, reconciles all configured adapters, and cleans up
+/// every prior `OperationJournal` (adapter staging dirs, browser source mirror dirs,
+/// and unpublished orphaned `refs/blood-tm/<cp_id>` Git refs) before retiring each journal.
+priv fn reconcile_engine_on_startup(
+    cfg: ResolvedProjectConfig,
+    jq_rt: Option<ResolvedJobQueueRuntime>,
+    generation: u64,
+    op_id: str,
+) -> btm.store.DiskStore needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    let store_fencing = make_fencing(cfg.target_identity, generation, op_id)
+
+    // 1. Open or initialize DiskStore at strictly higher generation `G` and run DiskStore startup reconcile.
+    let store = try {
+        btm.store.DiskStore.open(btm.store.DiskStoreConfig {
+            root_dir: store_root_dir(cfg.state_root)
+            target_identity: cfg.target_identity.clone()
+            generation
+        })?
+    } catch {
+        err => fail Error.from_adapter("disk_store.open", err)
+    }
+    let store_outcomes = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+        try {
+            btm.core.CheckpointStore.reconcile_on_startup(store_fencing)?
+        } catch {
+            err => fail Error.from_adapter("disk_store.reconcile_on_startup", err)
+        }
+    }
+    for out in store_outcomes {
+        match out {
+            .Clean | .DurabilitySynced { .. } | .OrphanStagingCleaned { .. } => ()
+            .CorruptStagingQuarantined { staging_ids, reason } => fail Error.ReconcileNeedsInspection {
+                reason: "DiskStore quarantined corrupt staging (${staging_ids.len()}): $reason"
+            }
+            .NeedsManualInspection { checkpoint_ids, reason } => fail Error.ReconcileNeedsInspection {
+                reason: "DiskStore requires manual inspection (${checkpoint_ids.len()} checkpoints): $reason"
+            }
+        }
+    }
+
+    // 2. Reconcile any frozen persisted QuiescenceParticipant recovery files at strictly higher `G`.
+    if cfg.sqlite is .Some(sq) {
+        let sq_rec = sqlite_quiescence_recovery_path(cfg.state_root)
+        if path_exists_regular_file(sq_rec) {
+            let sq_acfg = build_sqlite_adapter_config(cfg, sq, generation)
+            let qst = try {
+                btm.adapter.sqlite.QuiescenceState.from_persisted_file_for_adapter(sq_rec, sq_acfg)?
+            } catch {
+                btm.core.AdapterError.PreconditionFailed { reason } => fail Error.PreconditionFailed {
+                    reason: "state_root '${cfg.state_root}' sqlite quiescence state is bound to a different source identity ($reason); revert sqlite.path or pass a fresh --state-root <path>"
+                }
+                err => fail Error.ReconcileNeedsInspection {
+                    reason: "failed loading SQLite quiescence recovery file '$sq_rec': $err"
+                }
+            }
+            if qst.frozen {
+                let tok = match qst.active_token {
+                    .Some(t) => t.clone()
+                    .None => fail Error.ReconcileNeedsInspection {
+                        reason: "SQLite quiescence recovery state is frozen without active_token"
+                    }
+                }
+                let qh = std.sync.Shared.new_mutex(qst)
+                defer std.sync.Shared.release_mutex(move qh)
+                let res = provide { btm.adapter.sqlite.QuiescenceParticipant.Sqlite(std.sync.Shared.share(qh)) } {
+                    try {
+                        btm.core.QuiescenceParticipant.reconcile_after_restart(
+                            tok,
+                            make_fencing(sq.source_identity, generation, op_id),
+                        )?
+                    } catch {
+                        err => fail Error.ReconcileNeedsInspection {
+                            reason: "SQLite quiescence reconcile_after_restart failed: $err"
+                        }
+                    }
+                }
+                if !(res is .Resumed { .. } | .AlreadyResumed { .. }) {
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "SQLite quiescence reconcile_after_restart returned non-resumed outcome: $res"
+                    }
+                }
+            }
+        }
+    }
+    if cfg.uploads is .Some(up) {
+        let ucfg = build_uploads_config(cfg, up, generation)
+        let u_rec = btm.adapter.fixtures.default_quiescence_recovery_path(ucfg.state_dir, ucfg.participant_id)
+        if path_exists_regular_file(u_rec) {
+            let qst = try {
+                btm.adapter.fixtures.FixtureQuiescenceState.from_persisted_file(
+                    u_rec,
+                    .UploadsDir { config: ucfg.clone() },
+                    generation,
+                )?
+            } catch {
+                err => fail Error.ReconcileNeedsInspection {
+                    reason: "failed loading uploads quiescence recovery file '$u_rec': $err"
+                }
+            }
+            if qst.frozen {
+                let tok = match qst.active_token {
+                    .Some(t) => t.clone()
+                    .None => fail Error.ReconcileNeedsInspection {
+                        reason: "uploads quiescence recovery state is frozen without active_token"
+                    }
+                }
+                let qh = std.sync.Shared.new_mutex(qst)
+                defer btm.adapter.fixtures.release_quiescence_mutex(move qh)
+                let res = provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(std.sync.Shared.share(qh)) } {
+                    try {
+                        btm.core.QuiescenceParticipant.reconcile_after_restart(
+                            tok,
+                            make_fencing(up.source_namespace, generation, op_id),
+                        )?
+                    } catch {
+                        err => fail Error.ReconcileNeedsInspection {
+                            reason: "uploads quiescence reconcile_after_restart failed: $err"
+                        }
+                    }
+                }
+                if !(res is .Resumed { .. } | .AlreadyResumed { .. }) {
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "uploads quiescence reconcile_after_restart returned non-resumed outcome: $res"
+                    }
+                }
+            }
+        }
+    }
+    if jq_rt is .Some(jq) {
+        let jcfg = build_job_queue_config(cfg, jq, generation)
+        let j_rec = btm.adapter.fixtures.default_quiescence_recovery_path(jcfg.state_dir, jcfg.participant_id)
+        if path_exists_regular_file(j_rec) {
+            let qst = try {
+                btm.adapter.fixtures.FixtureQuiescenceState.from_persisted_file(
+                    j_rec,
+                    .JobQueue { config: jcfg.clone() },
+                    generation,
+                )?
+            } catch {
+                err => fail Error.ReconcileNeedsInspection {
+                    reason: "failed loading job_queue quiescence recovery file '$j_rec': $err"
+                }
+            }
+            if qst.frozen {
+                let tok = match qst.active_token {
+                    .Some(t) => t.clone()
+                    .None => fail Error.ReconcileNeedsInspection {
+                        reason: "job_queue quiescence recovery state is frozen without active_token"
+                    }
+                }
+                let qh = std.sync.Shared.new_mutex(qst)
+                defer btm.adapter.fixtures.release_quiescence_mutex(move qh)
+                let res = provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(std.sync.Shared.share(qh)) } {
+                    try {
+                        btm.core.QuiescenceParticipant.reconcile_after_restart(
+                            tok,
+                            make_fencing(jq.namespace_identity, generation, op_id),
+                        )?
+                    } catch {
+                        err => fail Error.ReconcileNeedsInspection {
+                            reason: "job_queue quiescence reconcile_after_restart failed: $err"
+                        }
+                    }
+                }
+                if !(res is .Resumed { .. } | .AlreadyResumed { .. }) {
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "job_queue quiescence reconcile_after_restart returned non-resumed outcome: $res"
+                    }
+                }
+            }
+        }
+    }
+    if cfg.browser is .Some(br) {
+        let br_q_path = browser_quiescence_state_path(cfg.state_root)
+        if path_exists_regular_file(br_q_path) {
+            let qst = try {
+                btm.adapter.browser.QuiescenceState.from_persisted_file(
+                    br_q_path,
+                    br.storage_state_file_path,
+                    generation,
+                )?
+            } catch {
+                err => fail Error.ReconcileNeedsInspection {
+                    reason: "failed loading browser quiescence recovery file '$br_q_path': $err"
+                }
+            }
+            if qst.frozen {
+                let tok = match qst.active_token {
+                    .Some(t) => t.clone()
+                    .None => fail Error.ReconcileNeedsInspection {
+                        reason: "browser quiescence recovery state is frozen without active_token"
+                    }
+                }
+                let qh = std.sync.Shared.new_mutex(qst)
+                defer std.sync.Shared.release_mutex(move qh)
+                let res = provide { btm.adapter.browser.QuiescenceParticipant.Browser(std.sync.Shared.share(qh)) } {
+                    try {
+                        btm.core.QuiescenceParticipant.reconcile_after_restart(
+                            tok,
+                            make_fencing(br.source_profile_identity, generation, op_id),
+                        )?
+                    } catch {
+                        err => fail Error.ReconcileNeedsInspection {
+                            reason: "browser quiescence reconcile_after_restart failed: $err"
+                        }
+                    }
+                }
+                if !(res is .Resumed { .. } | .AlreadyResumed { .. }) {
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "browser quiescence reconcile_after_restart returned non-resumed outcome: $res"
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Reconcile all configured domain adapters at generation `G`.
+    let ws_st = try {
+        btm.adapter.workspace.AdapterState.new(build_workspace_adapter_config(cfg, generation))?
+    } catch {
+        err => fail Error.from_adapter("workspace.init", err)
+    }
+    let ws_rep = try {
+        btm.adapter.workspace.reconcile_on_startup(mut ws_st)?
+    } catch {
+        err => fail Error.from_adapter("workspace.reconcile_on_startup", err)
+    }
+    for act in ws_rep.reconciled_ops {
+        if act.outcome == "manual_conflict" || act.outcome == "error" {
+            fail Error.ReconcileNeedsInspection {
+                reason: "workspace startup reconcile reported ${act.outcome} on '${act.resource_identity}': ${act.detail}"
+            }
+        }
+    }
+    let ws_h = std.sync.Shared.new_mutex(ws_st)
+    defer std.sync.Shared.release_mutex(move ws_h)
+
+    let sq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.AdapterState>>> =
+        if cfg.sqlite is .Some(sq) {
+            let st = try {
+                btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq, generation))?
+            } catch {
+                err => fail Error.from_adapter("sqlite.init", err)
+            }
+            let h = std.sync.Shared.new_mutex(st)
+            let acts = try {
+                btm.adapter.sqlite.reconcile_on_startup(
+                    h,
+                    make_fencing(sq.source_identity, generation, op_id),
+                )?
+            } catch {
+                err => {
+                    std.sync.Shared.release_mutex(move h)
+                    fail Error.from_adapter("sqlite.reconcile_on_startup", err)
+                }
+            }
+            for act in acts {
+                if act is .NeedsManualInspection { resource_identity, reason } {
+                    std.sync.Shared.release_mutex(move h)
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "SQLite startup reconcile requires manual inspection on '$resource_identity': $reason"
+                    }
+                }
+            }
+            .Some(move h)
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move sq_h_opt)
+
+    let up_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> =
+        if cfg.uploads is .Some(up) {
+            let ucfg = build_uploads_config(cfg, up, generation)
+            let rep = try {
+                btm.adapter.fixtures.reconcile_on_startup(
+                    ucfg.state_dir,
+                    ucfg.source_dir,
+                    ucfg.lock_timeout_ms,
+                )?
+            } catch {
+                err => fail Error.from_adapter("uploads.reconcile_on_startup", err)
+            }
+            if !rep.clean || !rep.preserved_journal_ids.is_empty() {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "uploads startup reconcile left ${rep.preserved_journal_ids.len()} unresolved journal(s)"
+                }
+            }
+            let st = try {
+                btm.adapter.fixtures.FixtureAdapterState.new_uploads(ucfg)?
+            } catch {
+                err => fail Error.from_adapter("uploads.open", err)
+            }
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move up_h_opt)
+
+    let jq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> =
+        if jq_rt is .Some(jq) {
+            let jcfg = build_job_queue_config(cfg, jq, generation)
+            let rep = try {
+                btm.adapter.fixtures.reconcile_on_startup(
+                    jcfg.state_dir,
+                    jcfg.source_dir,
+                    jcfg.lock_timeout_ms,
+                )?
+            } catch {
+                err => fail Error.from_adapter("job_queue.reconcile_on_startup", err)
+            }
+            if !rep.clean || !rep.preserved_journal_ids.is_empty() {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "job_queue startup reconcile left ${rep.preserved_journal_ids.len()} unresolved journal(s)"
+                }
+            }
+            let st = try {
+                btm.adapter.fixtures.FixtureAdapterState.new_job_queue(jcfg)?
+            } catch {
+                err => fail Error.from_adapter("job_queue.open", err)
+            }
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move jq_h_opt)
+
+    let br_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.AdapterState>>> =
+        if cfg.browser is .Some(br) {
+            let bdir = match try std.path.parent(br.storage_state_file_path) {
+                .Ok(p) if !p.is_empty() => std.path.normalize(p)
+                _ => cfg.config_dir.clone()
+            }
+            let st = try {
+                btm.adapter.browser.AdapterState.new(build_browser_adapter_config(cfg, br, bdir, generation))?
+            } catch {
+                err => fail Error.from_adapter("browser.init", err)
+            }
+            let acts = try {
+                st.reconcile_on_startup(make_fencing(br.source_profile_identity, generation, op_id))?
+            } catch {
+                err => fail Error.from_adapter("browser.reconcile_on_startup", err)
+            }
+            for act in acts {
+                if act is .NeedsManualInspection { destination_identity, reason } {
+                    fail Error.ReconcileNeedsInspection {
+                        reason: "browser startup reconcile requires manual inspection on '$destination_identity': $reason"
+                    }
+                }
+            }
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move br_h_opt)
+
+    // 4. Reconcile every prior OperationJournal (validating journal binding BEFORE any mutation,
+    //    cleaning every planned adapter staging marker via typed CleanupOutcome, removing any
+    //    browser mirror dir, deleting orphaned unpublished refs/blood-tm/<cp_id>, and retiring
+    //    the journal ONLY when every resource is clean).
+    let prior_journals = list_engine_journals(cfg.state_root)?
+    provide { btm.store.DiskCheckpointStore(store.clone()) } {
+        for j in prior_journals {
+            if j.generation >= generation {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' generation ${j.generation} >= current generation $generation"
+                }
+            }
+            // P2-A, P2-1 & P2-B: Validate op_id, state_root, target_identity, canonical_repo_root,
+            // and git_ref BEFORE performing ANY reconciliation mutation so a tampered or foreign
+            // journal (including one copied from another state_root of the SAME repo) can NEVER
+            // delete arbitrary files, clean foreign staging dirs, or delete another state_root's
+            // published Git ref!
+            if !is_valid_op_id(j.op_id) {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal has invalid op_id; preserving journal untouched for inspection"
+                }
+            }
+            if j.state_root != cfg.state_root {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' state_root '${j.state_root}' does not match current state_root '${cfg.state_root}'; preserving journal and Git refs untouched for inspection"
+                }
+            }
+            if j.target_identity != cfg.target_identity {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' target_identity '${j.target_identity}' does not match configured target '${cfg.target_identity}'; preserving journal for inspection"
+                }
+            }
+            if j.canonical_repo_root != cfg.canonical_repo_root {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' canonical_repo_root '${j.canonical_repo_root}' does not match configured repo '${cfg.canonical_repo_root}'; preserving journal and external repo untouched"
+                }
+            }
+            if (try bdev.contract.CheckpointId.from_str(j.checkpoint_id.value)).is_err() {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' has invalid checkpoint_id; preserving journal for inspection"
+                }
+            }
+            let expected_git_ref = checkpoint_git_ref_name(j.checkpoint_id)
+            if j.git_ref != expected_git_ref {
+                fail Error.ReconcileNeedsInspection {
+                    reason: "engine journal '${j.op_id}' git_ref '${j.git_ref}' does not match expected '$expected_git_ref'; refusing ref deletion"
+                }
+            }
+            for ps in j.planned_stagings {
+                let outcome: btm.core.CleanupOutcome = match ps.domain {
+                    "workspace" => provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+                        try {
+                            btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                                ownership: ps.ownership.clone()
+                                fencing: make_fencing(cfg.target_identity, generation, op_id)
+                            })?
+                        } catch {
+                            err => fail Error.from_adapter("reconcile.workspace.cleanup", err)
+                        }
+                    }
+                    "sqlite" => {
+                        let .Some(sq_h) = share_opt_mutex(sq_h_opt) else {
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "prior journal '${j.op_id}' recorded SQLite staging '${ps.destination_identity}' but SQLite is not configured"
+                            }
+                        }
+                        let .Some(sq_cfg) = cfg.sqlite else {
+                            std.sync.Shared.release_mutex(move sq_h)
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "missing SQLite config while reconciling '${j.op_id}'"
+                            }
+                        }
+                        provide { btm.adapter.sqlite.DbAdapter.Sqlite(move sq_h) } {
+                            try {
+                                btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                                    ownership: ps.ownership.clone()
+                                    fencing: make_fencing(sq_cfg.source_identity, generation, op_id)
+                                })?
+                            } catch {
+                                err => fail Error.from_adapter("reconcile.sqlite.cleanup", err)
+                            }
+                        }
+                    }
+                    "uploads" => {
+                        let .Some(up_h) = share_opt_mutex(up_h_opt) else {
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "prior journal '${j.op_id}' recorded uploads staging '${ps.destination_identity}' but uploads is not configured"
+                            }
+                        }
+                        let .Some(up_cfg) = cfg.uploads else {
+                            std.sync.Shared.release_mutex(move up_h)
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "missing uploads config while reconciling '${j.op_id}'"
+                            }
+                        }
+                        provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(move up_h) } {
+                            try {
+                                btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                                    ownership: ps.ownership.clone()
+                                    fencing: make_fencing(up_cfg.source_namespace, generation, op_id)
+                                })?
+                            } catch {
+                                err => fail Error.from_adapter("reconcile.uploads.cleanup", err)
+                            }
+                        }
+                    }
+                    "job_queue" => {
+                        let .Some(jq_h) = share_opt_mutex(jq_h_opt) else {
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "prior journal '${j.op_id}' recorded job_queue staging '${ps.destination_identity}' but job_queue is not configured"
+                            }
+                        }
+                        let .Some(jq_info) = jq_rt else {
+                            std.sync.Shared.release_mutex(move jq_h)
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "missing job_queue config while reconciling '${j.op_id}'"
+                            }
+                        }
+                        provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(move jq_h) } {
+                            try {
+                                btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                                    ownership: ps.ownership.clone()
+                                    fencing: make_fencing(jq_info.namespace_identity, generation, op_id)
+                                })?
+                            } catch {
+                                err => fail Error.from_adapter("reconcile.job_queue.cleanup", err)
+                            }
+                        }
+                    }
+                    "browser" => {
+                        let .Some(br_h) = share_opt_mutex(br_h_opt) else {
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "prior journal '${j.op_id}' recorded browser staging '${ps.destination_identity}' but browser is not configured"
+                            }
+                        }
+                        let .Some(br_cfg) = cfg.browser else {
+                            std.sync.Shared.release_mutex(move br_h)
+                            fail Error.ReconcileNeedsInspection {
+                                reason: "missing browser config while reconciling '${j.op_id}'"
+                            }
+                        }
+                        provide { btm.adapter.browser.BrowserAdapter.Playwright(move br_h) } {
+                            try {
+                                btm.core.BrowserAdapter.cleanup_owned(btm.core.CleanupRequest {
+                                    ownership: ps.ownership.clone()
+                                    fencing: make_fencing(br_cfg.source_profile_identity, generation, op_id)
+                                })?
+                            } catch {
+                                err => fail Error.from_adapter("reconcile.browser.cleanup", err)
+                            }
+                        }
+                    }
+                    other => fail Error.ReconcileNeedsInspection {
+                        reason: "prior journal '${j.op_id}' references unknown domain '$other'"
+                    }
+                }
+                if check_cleanup_outcome_ok(ps.domain, ps.destination_identity, outcome) is .Err(msg) {
+                    fail Error.ReconcileNeedsInspection { reason: msg }
+                }
+            }
+
+            if j.browser_source_mirror_dir is .Some(mdir) {
+                cleanup_browser_source_mirror_dir(cfg.state_root, mdir)?
+            }
+
+            // Delete orphaned private Git ref ONLY when DiskStore.get(cp_id) confirms it was NOT published!
+            let published_rec = try {
+                btm.core.CheckpointStore.get(j.checkpoint_id)?
+            } catch {
+                err => fail Error.from_adapter("reconcile.store.get", err)
+            }
+            if published_rec.is_none() {
+                let _ = unpin_checkpoint_git_ref_if_present(cfg.canonical_repo_root, expected_git_ref)?
+            }
+
+            retire_engine_journal(cfg.state_root, j.op_id)?
+        }
+    }
+
+    store
+}
+
+priv fn rewrite_artifact_and_transfer(
+    raw: btm.core.ArtifactEntry,
+    logical_name: str,
+) -> (btm.core.ArtifactEntry, btm.core.StagedArtifactTransfer) fails { Error } {
+    let art_id = try {
+        btm.core.derive_artifact_id(raw.kind, logical_name)?
+    } catch {
+        err => fail Error.from_adapter("derive_artifact_id", err)
+    }
+    let .StagedBlob { staging_root_id, relative_path, content_digest, size_bytes } = raw.locator else {
+        fail Error.SaveFailed {
+            reason: "expected StagedBlob locator for artifact '$logical_name'"
+            retryable: false
+        }
+    }
+    let rewritten = btm.core.ArtifactEntry {
+        artifact_id: art_id.clone()
+        logical_name: logical_name.clone()
+        ..raw.clone()
+    }
+    try {
+        rewritten.validate()?
+    } catch {
+        err => fail Error.from_adapter("artifact.validate", err)
+    }
+    let transfer = btm.core.StagedArtifactTransfer {
+        artifact_id: art_id
+        source_staging_root_id: staging_root_id.clone()
+        relative_path: relative_path.clone()
+        expected_digest: content_digest.clone()
+        size_bytes
+    }
+    (rewritten, transfer)
+}
+
+priv fn describe_capture_refusal(domain: str, out: btm.core.CaptureOutcome) -> Error {
+    match out {
+        .Captured { .. } => Error.SaveFailed {
+            reason: "internal error: unexpected Captured in refusal formatter for $domain"
+            retryable: false
+        }
+        .RefusedActiveWriters { active_writer_count, reason } => Error.PreconditionFailed {
+            reason: "$domain refused capture due to $active_writer_count active writer(s): $reason"
+        }
+        .RefusedUnknownConnections { unknown_connection_count, reason } => Error.PreconditionFailed {
+            reason: "$domain refused capture due to $unknown_connection_count unknown connection(s): $reason"
+        }
+        .RefusedMigrationDetected { reason } => Error.PreconditionFailed {
+            reason: "$domain refused capture due to active migration: $reason"
+        }
+        .RefusedUnsupportedState { unsupported_item, reason, .. } => Error.PreconditionFailed {
+            reason: "$domain refused unsupported state '$unsupported_item': $reason"
+        }
+        .RefusedStagingOccupied { destination_identity, current_owner_id, reason } => Error.PreconditionFailed {
+            reason: "$domain staging '$destination_identity' occupied by '$current_owner_id': $reason"
+        }
+        .CorruptSource { reason } => Error.PreconditionFailed {
+            reason: "$domain source corrupt: $reason"
+        }
+    }
+}
+
+priv fn compute_optional_lockfile_digest(
+    lockfile_path: Option<str>,
+) -> Option<str> needs { std.sys.Fs } fails { Error } {
+    let .Some(lf) = lockfile_path else {
+        return .None
+    }
+    if btm.adapter.workspace.has_untrusted_symlink_component(lf) {
+        fail Error.PreconditionFailed {
+            reason: "lockfile_path '$lf' traverses a symbolic link"
+        }
+    }
+    let bytes = try {
+        std.sys.Fs.read(lf)?
+    } catch {
+        err => fail Error.PreconditionFailed {
+            reason: "failed reading configured lockfile '$lf': $err"
+        }
+    }
+    .Some(btm.core.sha256_hex_digest(bytes))
+}
+
+/// Runs the complete Phase `5A-1a` checkpoint save workflow:
+/// 1. Validate scenario_name and load project config (refusing PG/Redis/Hook, secrets, symlinks, parent walk).
+/// 2. Acquire kernel-released (`O_CLOEXEC`) exclusive `flock` locks on `state_root` + sorted canonical sources.
+/// 3. Allocate strictly monotonic generation `G` and run full startup reconciliation (DiskStore + quiescence + adapters + prior journals).
+/// 4. Derive `scenario_id`, allocate `scenario_version`, generate `cp_...`, and persist durable `OperationJournal` BEFORE invoking any adapter.
+/// 5. Acquire ordered `QuiescencePlan` barrier with guaranteed reverse-rank thaw on every exit path.
+/// 6. Capture Workspace + optional SQLite, Uploads, JobQueue, Browser into isolated per-op staging dirs.
+/// 7. Build `CheckpointManifest` v2, stage and validate in `DiskStore`.
+/// 8. Thaw all frozen participants in reverse rank order BEFORE publishing and evaluate `evaluate_publish_gate`.
+/// 9. Pin Git HEAD commit under `refs/blood-tm/<cp_id>` (`GIT_NO_REPLACE_OBJECTS=1`).
+/// 10. Publish atomically via `DiskStore.publish_atomic`, clean adapter stagings, and retire operation journal.
+pub fn save_checkpoint(
+    req: SaveRequest,
+) -> SaveResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    save_checkpoint_with_hook(req, .None)?
+}
+
+/// Internal testable entry point allowing deterministic mid-save crash-window testing.
+pub fn save_checkpoint_with_hook(
+    req: SaveRequest,
+    hook: SaveStageHook,
+) -> SaveResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    // 1. Validate scenario_name & load/validate project configuration.
+    validate_scenario_name(req.scenario_name)?
+    let cfg = load_project_config(
+        req.cwd,
+        req.config_path,
+        req.state_root_override,
+        req.expected_route_override,
+        req.allow_untracked,
+    )?
+    // P3-2: Verify workspace.repo_root is the actual Git worktree toplevel BEFORE acquiring
+    // locks or creating state_root on disk, so a subdirectory repo_root never creates an empty
+    // state_root directory inside or outside the Git tree.
+    let git_toplevel = resolve_git_toplevel(cfg.canonical_repo_root)?
+    if git_toplevel != cfg.canonical_repo_root {
+        fail Error.PreconditionFailed {
+            reason: "configured workspace.repo_root '${cfg.canonical_repo_root}' is a subdirectory of Git worktree '$git_toplevel'; set workspace.repo_root to the Git worktree top-level '$git_toplevel'"
+        }
+    }
+    let git_common_dir = resolve_git_common_dir(cfg.canonical_repo_root)?
+    let jq_rt = resolve_job_queue_runtime(cfg.job_queue)?
+
+    // 2. Acquire deterministic sorted exclusive locks on state_root + all canonical sources.
+    let lock_specs = build_sorted_lock_specs(cfg, git_common_dir)?
+    let locks = acquire_engine_locks(lock_specs, req.lock_timeout_ms)?
+    defer release_engine_locks(move locks)
+
+    // 3. Allocate strictly monotonic generation `G` durably under locks, then run startup reconcile.
+    ensure_real_dir_durable(cfg.state_root)?
+    ensure_real_dir_durable(quiescence_root_dir(cfg.state_root))?
+    let bound_sources = bound_sources_for_config(cfg, jq_rt)
+    let existing_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+    let pre_journals = list_engine_journals(cfg.state_root)?
+    let gen_floor = scan_observed_generation_floor(cfg, pre_journals)
+    let state_alloc = allocate_and_persist_generation(
+        cfg.state_root,
+        cfg.project_id,
+        cfg.target_identity,
+        bound_sources,
+        existing_state,
+        gen_floor,
+    )?
+    let gen = state_alloc.current_generation
+    let op_id = "op_save_g${gen}_s${state_alloc.next_op_seq}"
+    let store_fencing = make_fencing(cfg.target_identity, gen, op_id)
+
+    let store = reconcile_engine_on_startup(cfg, jq_rt, gen, op_id)?
+
+    // P1-1: If startup reconciliation thawed any frozen quiescence participant (persisting
+    // `persisted_generation == gen` on disk), allocate a fresh strictly higher generation
+    // `G_save > persisted_generation` and re-open DiskStore before initializing the new save's
+    // participants so the VERY FIRST save after a mid-freeze SIGKILL always succeeds!
+    let post_reconcile_q_floor = scan_quiescence_generation_floor(cfg)
+    if post_reconcile_q_floor >= gen {
+        let post_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+        state_alloc = allocate_and_persist_generation(
+            cfg.state_root,
+            cfg.project_id,
+            cfg.target_identity,
+            bound_sources,
+            post_state,
+            post_reconcile_q_floor,
+        )?
+        gen = state_alloc.current_generation
+        op_id = "op_save_g${gen}_s${state_alloc.next_op_seq}"
+        store_fencing = make_fencing(cfg.target_identity, gen, op_id)
+        store = try {
+            btm.store.DiskStore.open(btm.store.DiskStoreConfig {
+                root_dir: store_root_dir(cfg.state_root)
+                target_identity: cfg.target_identity.clone()
+                generation: gen
+            })?
+        } catch {
+            err => fail Error.from_adapter("disk_store.reopen_post_reconcile", err)
+        }
+    }
+
+    // 4. Derive scenario_id, allocate scenario_version, create checkpoint_id, and build durable journal!
+    let scenario_id = try {
+        btm.core.derive_scenario_id(cfg.project_id, req.scenario_name)?
+    } catch {
+        err => fail Error.from_adapter("derive_scenario_id", err)
+    }
+    let scenario_version = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+        try {
+            btm.core.CheckpointStore.next_scenario_version(
+                scenario_id,
+                cfg.target_identity,
+            )?
+        } catch {
+            err => fail Error.from_adapter("store.next_scenario_version", err)
+        }
+    }
+    let created_at_ms = now_epoch_ms()
+    let cp_id = make_checkpoint_id(
+        cfg.project_id,
+        scenario_id,
+        gen,
+        state_alloc.next_checkpoint_seq,
+        created_at_ms,
+    )?
+    let git_ref = checkpoint_git_ref_name(cp_id)
+
+    // Pre-compute every adapter's isolated per-op staging destination & OwnershipMarker BEFORE writing journal!
+    let ws_stage_id = "stage:ws:${op_id}"
+    let ws_stage_dest = make_staging_dest(ws_stage_id, cfg.target_identity, op_id, gen)
+    let ws_adapter_cfg = build_workspace_adapter_config(cfg, gen)
+    let ws_st_init = try {
+        btm.adapter.workspace.AdapterState.new(ws_adapter_cfg)?
+    } catch {
+        err => fail Error.from_adapter("workspace.init", err)
+    }
+    let ws_stage_dir = btm.adapter.workspace.resolve_staging_dir_path(ws_st_init, ws_stage_id)
+
+    let planned_stagings: Vec<PlannedStagingEntry> = [
+        PlannedStagingEntry {
+            domain: "workspace"
+            destination_identity: ws_stage_id.clone()
+            staging_dir_path: ws_stage_dir.clone()
+            ownership: ws_stage_dest.ownership.clone()
+        },
+    ]
+
+    let sq_stage_dest_opt: Option<btm.core.DisposableDestination> = .None
+    let sq_stage_dir_opt: Option<str> = .None
+    let sq_st_init_opt: Option<btm.adapter.sqlite.AdapterState> = .None
+    if cfg.sqlite is .Some(sq) {
+        let sid = "stage:sq:${op_id}"
+        let sdest = make_staging_dest(sid, sq.source_identity, op_id, gen)
+        let st = try {
+            btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq, gen))?
+        } catch {
+            err => fail Error.from_adapter("sqlite.init", err)
+        }
+        let sdir = btm.adapter.sqlite.resolve_staging_dir_path(st, sid)
+        planned_stagings.push(PlannedStagingEntry {
+            domain: "sqlite"
+            destination_identity: sid
+            staging_dir_path: sdir.clone()
+            ownership: sdest.ownership.clone()
+        })
+        sq_stage_dest_opt = .Some(sdest)
+        sq_stage_dir_opt = .Some(sdir)
+        sq_st_init_opt = .Some(st)
+    }
+
+    let up_stage_dest_opt: Option<btm.core.DisposableDestination> = .None
+    let up_stage_dir_opt: Option<str> = .None
+    let up_st_init_opt: Option<btm.adapter.fixtures.FixtureAdapterState> = .None
+    if cfg.uploads is .Some(up) {
+        let sid = "stage:up:${op_id}"
+        let sdest = make_staging_dest(sid, up.source_namespace, op_id, gen)
+        let st = try {
+            btm.adapter.fixtures.FixtureAdapterState.new_uploads(build_uploads_config(cfg, up, gen))?
+        } catch {
+            err => fail Error.from_adapter("uploads.open", err)
+        }
+        let sdir = btm.adapter.fixtures.resolve_staging_dir_path(st, sid)
+        planned_stagings.push(PlannedStagingEntry {
+            domain: "uploads"
+            destination_identity: sid
+            staging_dir_path: sdir.clone()
+            ownership: sdest.ownership.clone()
+        })
+        up_stage_dest_opt = .Some(sdest)
+        up_stage_dir_opt = .Some(sdir)
+        up_st_init_opt = .Some(st)
+    }
+
+    let jq_stage_dest_opt: Option<btm.core.DisposableDestination> = .None
+    let jq_stage_dir_opt: Option<str> = .None
+    let jq_st_init_opt: Option<btm.adapter.fixtures.FixtureAdapterState> = .None
+    if jq_rt is .Some(jq) {
+        let sid = "stage:jq:${op_id}"
+        let sdest = make_staging_dest(sid, jq.namespace_identity, op_id, gen)
+        let st = try {
+            btm.adapter.fixtures.FixtureAdapterState.new_job_queue(build_job_queue_config(cfg, jq, gen))?
+        } catch {
+            err => fail Error.from_adapter("job_queue.open", err)
+        }
+        let sdir = btm.adapter.fixtures.resolve_staging_dir_path(st, sid)
+        planned_stagings.push(PlannedStagingEntry {
+            domain: "job_queue"
+            destination_identity: sid
+            staging_dir_path: sdir.clone()
+            ownership: sdest.ownership.clone()
+        })
+        jq_stage_dest_opt = .Some(sdest)
+        jq_stage_dir_opt = .Some(sdir)
+        jq_st_init_opt = .Some(st)
+    }
+
+    let br_stage_dest_opt: Option<btm.core.DisposableDestination> = .None
+    let br_planned_mirror_dir: Option<str> = .None
+    if cfg.browser is .Some(br) {
+        let sid = "stage:br:${op_id}"
+        let sdest = make_staging_dest(sid, br.source_profile_identity, op_id, gen)
+        if !br.is_managed_dir {
+            br_planned_mirror_dir = .Some(
+                std.path.normalize(std.path.join(browser_source_mirrors_root(cfg.state_root), op_id)),
+            )
+        }
+        let preview_dir = match br_planned_mirror_dir {
+            .Some(m) => m.clone()
+            .None => match try std.path.parent(br.storage_state_file_path) {
+                .Ok(p) if !p.is_empty() => std.path.normalize(p)
+                _ => cfg.config_dir.clone()
+            }
+        }
+        let tmp_br_st = try {
+            btm.adapter.browser.AdapterState.new(build_browser_adapter_config(cfg, br, preview_dir, gen))?
+        } catch {
+            err => fail Error.from_adapter("browser.init", err)
+        }
+        let sdir = btm.adapter.browser.resolve_staging_dir_path(tmp_br_st, sid)
+        planned_stagings.push(PlannedStagingEntry {
+            domain: "browser"
+            destination_identity: sid
+            staging_dir_path: sdir
+            ownership: sdest.ownership.clone()
+        })
+        br_stage_dest_opt = .Some(sdest)
+    }
+
+    // Persist durable OperationJournal BEFORE touching any adapter, browser mirror, or Git ref!
+    let journal = OperationJournal {
+        version: ENGINE_JOURNAL_VERSION
+        op_id: op_id.clone()
+        checkpoint_id: cp_id.clone()
+        scenario_id: scenario_id.clone()
+        scenario_name: req.scenario_name.clone()
+        scenario_version
+        generation: gen
+        phase: .Prepared
+        git_ref: git_ref.clone()
+        state_root: cfg.state_root.clone()
+        target_identity: cfg.target_identity.clone()
+        canonical_repo_root: cfg.canonical_repo_root.clone()
+        planned_stagings: planned_stagings.clone()
+        browser_source_mirror_dir: br_planned_mirror_dir.clone()
+        disk_store_staging_id: .None
+    }
+    persist_engine_journal(cfg.state_root, journal.clone())?
+
+    if hook is .AbortAfterJournalBeforeCapture {
+        fail Error.SaveFailed {
+            reason: "injected crash hook AbortAfterJournalBeforeCapture"
+            retryable: true
+        }
+    }
+
+    // Materialize standalone browser mirror AFTER journal is durable on disk.
+    let br_mirror_opt: Option<PreparedBrowserMirror> = if cfg.browser is .Some(br) {
+        .Some(prepare_browser_source_dir(cfg, br, op_id)?)
+    } else {
+        .None
+    }
+
+    // Wrap adapter states in Shared<Mutex<...>> with deterministic cleanup on exit.
+    let ws_h = std.sync.Shared.new_mutex(ws_st_init)
+    defer std.sync.Shared.release_mutex(move ws_h)
+
+    let sq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.AdapterState>>> = match sq_st_init_opt {
+        .Some(st) => .Some(std.sync.Shared.new_mutex(st))
+        .None => .None
+    }
+    defer release_opt_mutex(move sq_h_opt)
+
+    let up_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> = match up_st_init_opt {
+        .Some(st) => .Some(std.sync.Shared.new_mutex(st))
+        .None => .None
+    }
+    defer release_opt_mutex(move up_h_opt)
+
+    let jq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> = match jq_st_init_opt {
+        .Some(st) => .Some(std.sync.Shared.new_mutex(st))
+        .None => .None
+    }
+    defer release_opt_mutex(move jq_h_opt)
+
+    let br_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.AdapterState>>> =
+        if cfg.browser is .Some(br) && br_mirror_opt is .Some(bm) {
+            let st = try {
+                btm.adapter.browser.AdapterState.new(build_browser_adapter_config(cfg, br, bm.profile_dir, gen))?
+            } catch {
+                err => fail Error.from_adapter("browser.init", err)
+            }
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move br_h_opt)
+    let br_stage_dir_opt: Option<str> = if br_h_opt is .Some(bh) && br_stage_dest_opt is .Some(bd) {
+        .Some(std.sync.Shared.with_mutex(bh) { st =>
+            btm.adapter.browser.resolve_staging_dir_path(st, bd.destination_identity)
+        })
+    } else {
+        .None
+    }
+
+    // 5. Initialize QuiescenceParticipant states for every quiescence-capable configured domain.
+    let descriptors: Vec<btm.core.BarrierParticipantDescriptor> = []
+
+    let br_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.QuiescenceState>>> =
+        if cfg.browser is .Some(br) && br_mirror_opt is .Some(bm) {
+            let qpath = browser_quiescence_state_path(cfg.state_root)
+            let qst = if path_exists_regular_file(qpath) {
+                try {
+                    btm.adapter.browser.QuiescenceState.from_persisted_file(qpath, bm.profile_dir, gen)?
+                } catch {
+                    err => fail Error.from_adapter("browser.quiescence.load", err)
+                }
+            } else {
+                try {
+                    btm.adapter.browser.QuiescenceState.new(btm.adapter.browser.QuiescenceConfig {
+                        participant_id: "part_browser"
+                        target_identity: br.source_profile_identity.clone()
+                        source_profile_path: bm.profile_dir.clone()
+                        current_generation: gen
+                        quiescence_state_path: .Some(qpath)
+                    })?
+                } catch {
+                    err => fail Error.from_adapter("browser.quiescence.init", err)
+                }
+            }
+            descriptors.push(btm.core.BarrierParticipantDescriptor {
+                participant_id: "part_browser"
+                kind: .BrowserIngress
+                target_identity: br.source_profile_identity.clone()
+            })
+            .Some(std.sync.Shared.new_mutex(qst))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move br_q_h_opt)
+
+    let jq_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureQuiescenceState>>> =
+        if jq_rt is .Some(jq) {
+            let jcfg = build_job_queue_config(cfg, jq, gen)
+            let qrec = btm.adapter.fixtures.default_quiescence_recovery_path(jcfg.state_dir, jcfg.participant_id)
+            let qst = if path_exists_regular_file(qrec) {
+                try {
+                    btm.adapter.fixtures.FixtureQuiescenceState.from_persisted_file(
+                        qrec,
+                        .JobQueue { config: jcfg.clone() },
+                        gen,
+                    )?
+                } catch {
+                    err => fail Error.from_adapter("job_queue.quiescence.load", err)
+                }
+            } else {
+                try {
+                    btm.adapter.fixtures.FixtureQuiescenceState.new(
+                        btm.adapter.fixtures.FixtureQuiescenceConfig.for_job_queue(jcfg),
+                    )?
+                } catch {
+                    err => fail Error.from_adapter("job_queue.quiescence.init", err)
+                }
+            }
+            descriptors.push(btm.core.BarrierParticipantDescriptor {
+                participant_id: "part_job_queue"
+                kind: .JobWorkers
+                target_identity: jq.namespace_identity.clone()
+            })
+            .Some(std.sync.Shared.new_mutex(qst))
+        } else {
+            .None
+        }
+    defer release_opt_fixture_quiescence(move jq_q_h_opt)
+
+    let sq_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.QuiescenceState>>> =
+        if cfg.sqlite is .Some(sq) {
+            let sq_acfg = build_sqlite_adapter_config(cfg, sq, gen)
+            let qrec = sqlite_quiescence_recovery_path(cfg.state_root)
+            let qst = if path_exists_regular_file(qrec) {
+                try {
+                    btm.adapter.sqlite.QuiescenceState.from_persisted_file_for_adapter(qrec, sq_acfg)?
+                } catch {
+                    err => fail Error.from_adapter("sqlite.quiescence.load", err)
+                }
+            } else {
+                try {
+                    btm.adapter.sqlite.QuiescenceState.new(
+                        btm.adapter.sqlite.QuiescenceConfig.for_adapter("part_sqlite", sq_acfg, .Some(qrec)),
+                    )?
+                } catch {
+                    err => fail Error.from_adapter("sqlite.quiescence.init", err)
+                }
+            }
+            descriptors.push(btm.core.BarrierParticipantDescriptor {
+                participant_id: "part_sqlite"
+                kind: .Database
+                target_identity: sq.source_identity.clone()
+            })
+            .Some(std.sync.Shared.new_mutex(qst))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move sq_q_h_opt)
+
+    let up_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureQuiescenceState>>> =
+        if cfg.uploads is .Some(up) {
+            let ucfg = build_uploads_config(cfg, up, gen)
+            let qrec = btm.adapter.fixtures.default_quiescence_recovery_path(ucfg.state_dir, ucfg.participant_id)
+            let qst = if path_exists_regular_file(qrec) {
+                try {
+                    btm.adapter.fixtures.FixtureQuiescenceState.from_persisted_file(
+                        qrec,
+                        .UploadsDir { config: ucfg.clone() },
+                        gen,
+                    )?
+                } catch {
+                    err => fail Error.from_adapter("uploads.quiescence.load", err)
+                }
+            } else {
+                try {
+                    btm.adapter.fixtures.FixtureQuiescenceState.new(
+                        btm.adapter.fixtures.FixtureQuiescenceConfig.for_uploads(ucfg),
+                    )?
+                } catch {
+                    err => fail Error.from_adapter("uploads.quiescence.init", err)
+                }
+            }
+            descriptors.push(btm.core.BarrierParticipantDescriptor {
+                participant_id: "part_uploads"
+                kind: .ServiceStore
+                target_identity: up.source_namespace.clone()
+            })
+            .Some(std.sync.Shared.new_mutex(qst))
+        } else {
+            .None
+        }
+    defer release_opt_fixture_quiescence(move up_q_h_opt)
+
+    // 6. Acquire ordered QuiescencePlan barrier (with guaranteed reverse-rank rollback on failure!).
+    let barrier_id = "bar_${op_id}"
+    let plan_opt: Option<btm.core.QuiescencePlan> = if !descriptors.is_empty() {
+        let p = try {
+            btm.core.QuiescencePlan.build(barrier_id, descriptors)?
+        } catch {
+            err => fail Error.from_adapter("quiescence.plan", err)
+        }
+        .Some(p)
+    } else {
+        .None
+    }
+
+    let complete_proof_opt: Option<btm.core.CompleteBarrierProof> = if plan_opt is .Some(plan) {
+        let acquired_tokens: Vec<btm.core.QuiescenceRecoveryToken> = []
+        let freeze_err: Option<Error> = .None
+
+        for desc in plan.freeze_order {
+            let p_fencing = make_fencing(desc.target_identity, gen, op_id)
+            let intent = (btm.core.QuiescenceIntentRecord {
+                intent_id: "int_${op_id}_${desc.participant_id}"
+                barrier_id: barrier_id.clone()
+                participant_id: desc.participant_id.clone()
+                participant_kind: desc.kind
+                target_identity: desc.target_identity.clone()
+                fencing_generation: gen
+                holder_id: p_fencing.holder_id.clone()
+                created_at_ms: now_epoch_ms()
+                intent_digest: ""
+            }).with_computed_digest()
+            let qreq = btm.core.QuiescenceRequest {
+                barrier_id: barrier_id.clone()
+                participant_id: desc.participant_id.clone()
+                fencing: p_fencing
+                persisted_intent: intent
+                timeout_ms: req.quiescence_timeout_ms
+            }
+            let freeze_res: Result<btm.core.QuiescenceOutcome, btm.core.AdapterError> = match desc.participant_id {
+                "part_browser" => {
+                    let .Some(qh) = share_opt_mutex(br_q_h_opt) else {
+                        freeze_err = .Some(Error.QuiescenceFailed { reason: "missing browser quiescence handle" })
+                        break
+                    }
+                    provide { btm.adapter.browser.QuiescenceParticipant.Browser(move qh) } {
+                        try btm.core.QuiescenceParticipant.freeze(qreq)
+                    }
+                }
+                "part_job_queue" => {
+                    let .Some(qh) = share_opt_mutex(jq_q_h_opt) else {
+                        freeze_err = .Some(Error.QuiescenceFailed { reason: "missing job_queue quiescence handle" })
+                        break
+                    }
+                    provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(move qh) } {
+                        try btm.core.QuiescenceParticipant.freeze(qreq)
+                    }
+                }
+                "part_sqlite" => {
+                    let .Some(qh) = share_opt_mutex(sq_q_h_opt) else {
+                        freeze_err = .Some(Error.QuiescenceFailed { reason: "missing sqlite quiescence handle" })
+                        break
+                    }
+                    provide { btm.adapter.sqlite.QuiescenceParticipant.Sqlite(move qh) } {
+                        try btm.core.QuiescenceParticipant.freeze(qreq)
+                    }
+                }
+                "part_uploads" => {
+                    let .Some(qh) = share_opt_mutex(up_q_h_opt) else {
+                        freeze_err = .Some(Error.QuiescenceFailed { reason: "missing uploads quiescence handle" })
+                        break
+                    }
+                    provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(move qh) } {
+                        try btm.core.QuiescenceParticipant.freeze(qreq)
+                    }
+                }
+                other => {
+                    freeze_err = .Some(Error.QuiescenceFailed { reason: "unknown quiescence participant '$other'" })
+                    break
+                }
+            }
+            match freeze_res {
+                .Ok(.Frozen { recovery_token }) => acquired_tokens.push(recovery_token)
+                .Ok(other_out) => {
+                    freeze_err = .Some(Error.QuiescenceFailed {
+                        reason: "participant '${desc.participant_id}' refused freeze: $other_out"
+                    })
+                    break
+                }
+                .Err(err) => {
+                    freeze_err = .Some(Error.QuiescenceFailed {
+                        reason: "participant '${desc.participant_id}' freeze error: $err"
+                    })
+                    break
+                }
+            }
+        }
+
+        if freeze_err is .Some(ferr) {
+            // Guaranteed reverse-rank thaw of every already-frozen participant!
+            if !acquired_tokens.is_empty() {
+                if (try plan.rollback_tokens(acquired_tokens)) is .Ok(rb_toks) {
+                    let _ = thaw_tokens_reverse(rb_toks, gen, op_id, br_q_h_opt, jq_q_h_opt, sq_q_h_opt, up_q_h_opt)
+                }
+            }
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail ferr
+        }
+
+        let proof = match try plan.verify_complete_acquisition(acquired_tokens) {
+            .Ok(p) => p
+            .Err(err) => {
+                if (try plan.rollback_tokens(acquired_tokens)) is .Ok(rb_toks) {
+                    let _ = thaw_tokens_reverse(rb_toks, gen, op_id, br_q_h_opt, jq_q_h_opt, sq_q_h_opt, up_q_h_opt)
+                }
+                if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                    match try cleanup_browser_source_mirror_dir(cfg.state_root, mdir) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                fail Error.from_adapter("quiescence.verify_complete_acquisition", err)
+            }
+        }
+        .Some(proof)
+    } else {
+        .None
+    }
+
+    if complete_proof_opt is .Some(proof) {
+        if up_h_opt is .Some(uh) {
+            std.sync.Shared.with_mutex(uh) { mut st => st.bind_barrier_proof(proof.clone()) }
+        }
+        if jq_h_opt is .Some(jh) {
+            std.sync.Shared.with_mutex(jh) { mut st => st.bind_barrier_proof(proof.clone()) }
+        }
+    }
+    journal = OperationJournal { phase: .Frozen, ..journal }
+    match try persist_engine_journal(cfg.state_root, journal.clone()) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+
+    if hook is .SimulateSigkillWhileFrozen {
+        fail Error.SaveFailed {
+            reason: "injected crash hook SimulateSigkillWhileFrozen"
+            retryable: true
+        }
+    }
+
+    // 7 + 8. Execute all captures, build CheckpointManifest v2, and stage/validate in DiskStore.
+    //        Every exit path from this block guarantees reverse-order thaw of frozen participants!
+    let capture_stage_res: Result<(
+        btm.store.DiskStore,
+        btm.core.StagingHandle,
+        btm.core.CheckpointManifest,
+        str,
+    ), Error> = try {
+        let resolved_head_oid = resolve_head_commit_oid(cfg.canonical_repo_root)?
+        let lockfile_digest = compute_optional_lockfile_digest(cfg.lockfile_path)?
+
+        let untracked_policy: btm.core.UntrackedCapturePolicy = if cfg.allow_untracked.is_empty() {
+            .RefuseUntracked
+        } else {
+            .ApprovedAllowlist { relative_paths: cfg.allow_untracked.clone() }
+        }
+
+        // 7a. Inspect & capture Workspace
+        let (ws_desc, ws_raw_art) = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+            let desc = try {
+                btm.core.WorkspaceAdapter.inspect(cfg.worktree_id)?
+            } catch {
+                err => fail Error.from_adapter("workspace.inspect", err)
+            }
+            if hook is .AdvanceHeadBeforeWorkspaceCapture {
+                let (rc, _, stderr) = run_engine_git(
+                    cfg.canonical_repo_root,
+                    [
+                        "-c",
+                        "user.name=BTM Race",
+                        "-c",
+                        "user.email=btm-race@example.invalid",
+                        "commit",
+                        "--allow-empty",
+                        "-m",
+                        "injected head race commit",
+                    ],
+                    false,
+                    "hook.advance_head",
+                )?
+                if rc != 0i32 {
+                    fail Error.SaveFailed {
+                        reason: "AdvanceHeadBeforeWorkspaceCapture git commit failed: $stderr"
+                        retryable: false
+                    }
+                }
+            }
+            let out = try {
+                btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    worktree_id: cfg.worktree_id.clone()
+                    source_identity: cfg.target_identity.clone()
+                    staging_destination: ws_stage_dest.clone()
+                    fencing: store_fencing.clone()
+                    untracked_policy
+                })?
+            } catch {
+                err => fail Error.from_adapter("workspace.capture_snapshot", err)
+            }
+            let .Captured { artifact, .. } = out else {
+                fail describe_capture_refusal("workspace", out)
+            }
+            (desc, artifact.clone())
+        }
+        // P2-3: Verify BOTH pre-capture inspect HEAD AND the actual captured snapshot's
+        // `last_capture_report.head_revision` AND post-capture HEAD match `resolved_head_oid`!
+        let ws_report_opt: Option<(str, Vec<btm.core.ExclusionEntry>)> = std.sync.Shared.with_mutex(ws_h) { st =>
+            match st.last_capture_report {
+                .Some(rep) => .Some((rep.head_revision.clone(), rep.exclusions.clone()))
+                .None => .None
+            }
+        }
+        let .Some((captured_head_rev, ws_exclusions)) = ws_report_opt else {
+            fail Error.SaveFailed {
+                reason: "workspace capture succeeded without populating last_capture_report"
+                retryable: false
+            }
+        }
+        let post_capture_head_oid = resolve_head_commit_oid(cfg.canonical_repo_root)?
+        if ws_desc.head_revision != resolved_head_oid
+            || captured_head_rev != resolved_head_oid
+            || post_capture_head_oid != resolved_head_oid
+        {
+            fail Error.PreconditionFailed {
+                reason: "workspace HEAD revision drifted during capture (pre='$resolved_head_oid', inspect='${ws_desc.head_revision}', captured='$captured_head_rev', post='$post_capture_head_oid'); retry when repository HEAD is idle"
+            }
+        }
+        let (ws_art, ws_tr) = rewrite_artifact_and_transfer(ws_raw_art, "workspace")?
+
+        let all_exclusions: Vec<btm.core.ExclusionEntry> = []
+        for ex in ws_exclusions {
+            all_exclusions.push(ex.clone())
+        }
+
+        let staging_sources: Map<str, str> = Map.new()
+        staging_sources.insert(ws_tr.source_staging_root_id.clone(), ws_stage_dir.clone())
+        let transfers: Vec<btm.core.StagedArtifactTransfer> = [ws_tr]
+        let db_artifacts: Vec<btm.core.ArtifactEntry> = []
+        let service_artifacts: Vec<btm.core.ArtifactEntry> = []
+        let browser_artifact: Option<btm.core.ArtifactEntry> = .None
+
+        // 7b. Capture SQLite (optional)
+        if cfg.sqlite is .Some(sq) && sq_h_opt is .Some(sq_h) && sq_stage_dest_opt is .Some(sq_dest) && sq_stage_dir_opt is .Some(sq_sdir) {
+            let sq_out = provide { btm.adapter.sqlite.DbAdapter.Sqlite(std.sync.Shared.share(sq_h)) } {
+                try {
+                    btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                        checkpoint_id: cp_id.clone()
+                        source_identity: sq.source_identity.clone()
+                        staging_destination: sq_dest.clone()
+                        fencing: make_fencing(sq.source_identity, gen, op_id)
+                        require_quiesced: true
+                        quiescence_proof: complete_proof_opt.clone()
+                    })?
+                } catch {
+                    err => fail Error.from_adapter("sqlite.capture", err)
+                }
+            }
+            let .Captured { artifact: sq_raw, .. } = sq_out else {
+                fail describe_capture_refusal("sqlite", sq_out)
+            }
+            let (sq_art, sq_tr) = rewrite_artifact_and_transfer(sq_raw, sq.logical_name)?
+            staging_sources.insert(sq_tr.source_staging_root_id.clone(), sq_sdir.clone())
+            transfers.push(sq_tr)
+            db_artifacts.push(sq_art)
+        }
+
+        // 7c. Capture Uploads (optional)
+        if cfg.uploads is .Some(up) && up_h_opt is .Some(up_h) && up_stage_dest_opt is .Some(up_dest) && up_stage_dir_opt is .Some(up_sdir) {
+            let up_out = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(up_h)) } {
+                try {
+                    btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                        checkpoint_id: cp_id.clone()
+                        service_name: up.service_name.clone()
+                        kind: .UploadsDir
+                        source_namespace: up.source_namespace.clone()
+                        staging_destination: up_dest.clone()
+                        fencing: make_fencing(up.source_namespace, gen, op_id)
+                        captured_at_ms: now_epoch_ms()
+                        required: up.required
+                    })?
+                } catch {
+                    err => fail Error.from_adapter("uploads.capture_fixture", err)
+                }
+            }
+            let .Captured { artifact: up_raw, .. } = up_out else {
+                fail describe_capture_refusal("uploads", up_out)
+            }
+            let (up_art, up_tr) = rewrite_artifact_and_transfer(up_raw, up.service_name)?
+            // Extract any explicit exclusions recorded in the staged uploads archive header.
+            let up_blob_path = std.path.normalize(std.path.join(up_sdir, up_tr.relative_path))
+            if (try std.sys.Fs.read(up_blob_path)) is .Ok(raw_up_bytes) {
+                if btm.adapter.fixtures.decode_and_verify_uploads_archive(
+                    raw_up_bytes,
+                    btm.adapter.fixtures.DEFAULT_UPLOADS_MAX_TOTAL_BYTES,
+                    btm.adapter.fixtures.DEFAULT_UPLOADS_MAX_FILES,
+                ) is .Ok(dec) {
+                    for ex in dec.header.exclusions {
+                        all_exclusions.push(ex.clone())
+                    }
+                }
+            }
+            staging_sources.insert(up_tr.source_staging_root_id.clone(), up_sdir.clone())
+            transfers.push(up_tr)
+            service_artifacts.push(up_art)
+        }
+
+        // 7d. Capture JobQueue (optional)
+        if jq_rt is .Some(jq) && jq_h_opt is .Some(jq_h) && jq_stage_dest_opt is .Some(jq_dest) && jq_stage_dir_opt is .Some(jq_sdir) {
+            let jq_out = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(jq_h)) } {
+                try {
+                    btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                        checkpoint_id: cp_id.clone()
+                        service_name: jq.cfg.service_name.clone()
+                        kind: .JobQueue
+                        source_namespace: jq.namespace_identity.clone()
+                        staging_destination: jq_dest.clone()
+                        fencing: make_fencing(jq.namespace_identity, gen, op_id)
+                        captured_at_ms: now_epoch_ms()
+                        required: jq.cfg.required
+                    })?
+                } catch {
+                    err => fail Error.from_adapter("job_queue.capture_fixture", err)
+                }
+            }
+            let .Captured { artifact: jq_raw, .. } = jq_out else {
+                fail describe_capture_refusal("job_queue", jq_out)
+            }
+            let (jq_art, jq_tr) = rewrite_artifact_and_transfer(jq_raw, jq.cfg.service_name)?
+            staging_sources.insert(jq_tr.source_staging_root_id.clone(), jq_sdir.clone())
+            transfers.push(jq_tr)
+            service_artifacts.push(jq_art)
+        }
+
+        // 7e. Capture Browser (optional)
+        if cfg.browser is .Some(br) && br_h_opt is .Some(br_h) && br_stage_dest_opt is .Some(br_dest) && br_stage_dir_opt is .Some(br_sdir) {
+            let br_out = provide { btm.adapter.browser.BrowserAdapter.Playwright(std.sync.Shared.share(br_h)) } {
+                try {
+                    btm.core.BrowserAdapter.capture_context(btm.core.BrowserCaptureRequest {
+                        checkpoint_id: cp_id.clone()
+                        profile_name: br.profile_name.clone()
+                        source_profile_identity: br.source_profile_identity.clone()
+                        staging_destination: br_dest.clone()
+                        fencing: make_fencing(br.source_profile_identity, gen, op_id)
+                        redact_sensitive_storage: br.redact_sensitive_storage
+                    })?
+                } catch {
+                    err => fail Error.from_adapter("browser.capture_context", err)
+                }
+            }
+            let .Captured { artifact: br_raw, .. } = br_out else {
+                fail describe_capture_refusal("browser", br_out)
+            }
+            // If mirrored from standalone storage_state.json, verify source file did not drift during capture!
+            if br_mirror_opt is .Some(bm) && bm.source_sha256_before is .Some(before_digest) {
+                let after_bytes = try {
+                    std.sys.Fs.read(br.storage_state_file_path)?
+                } catch {
+                    err => fail Error.SaveFailed {
+                        reason: "failed re-reading browser storage_state.json '${br.storage_state_file_path}' after capture: $err"
+                        retryable: true
+                    }
+                }
+                if btm.core.sha256_hex_digest(after_bytes) != before_digest {
+                    fail Error.PreconditionFailed {
+                        reason: "browser storage_state.json '${br.storage_state_file_path}' changed concurrently during capture; retry when idle"
+                    }
+                }
+            }
+            let (br_art, br_tr) = rewrite_artifact_and_transfer(br_raw, br.profile_name)?
+            // Extract browser redaction/exclusion entries from staged ContextBundle JSON!
+            let br_blob_path = std.path.normalize(std.path.join(br_sdir, br_tr.relative_path))
+            let br_text_opt: Option<str> = try std.sys.Fs.read_text(br_blob_path)
+            if br_text_opt is .Some(br_json) {
+                if (try std.json.decode<btm.adapter.browser.ContextBundle>(br_json)) is .Ok(bundle) {
+                    for ex in bundle.exclusions {
+                        all_exclusions.push(ex.clone())
+                    }
+                }
+            }
+            staging_sources.insert(br_tr.source_staging_root_id.clone(), br_sdir.clone())
+            transfers.push(br_tr)
+            browser_artifact = .Some(br_art)
+        }
+
+        if hook is .AbortAfterCaptureBeforeStage {
+            fail Error.SaveFailed {
+                reason: "injected crash hook AbortAfterCaptureBeforeStage"
+                retryable: true
+            }
+        }
+
+        // 8. Build CheckpointManifest v2, stage in DiskStore, and validate staged entry.
+        let db_id_opt: Option<str> = match cfg.sqlite {
+            .Some(sq) => .Some(sq.source_identity.clone())
+            .None => .None
+        }
+        let br_id_opt: Option<str> = match cfg.browser {
+            .Some(br) => .Some(br.source_profile_identity.clone())
+            .None => .None
+        }
+        let manifest = (btm.core.CheckpointManifest {
+            manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+            checkpoint_id: cp_id.clone()
+            scenario_id: .Some(scenario_id.clone())
+            scenario_version: .Some(scenario_version)
+            label: req.scenario_name.clone()
+            created_at_ms
+            target: btm.core.TargetIdentity {
+                canonical_id: cfg.target_identity.clone()
+                worktree_fingerprint: ws_desc.target.worktree_fingerprint.clone()
+                db_identity: db_id_opt
+                browser_profile: br_id_opt
+            }
+            code_identity: .Some(btm.core.CodeIdentity {
+                revision: resolved_head_oid.clone()
+                lockfile_digest
+                runtime_version: cfg.runtime_version.clone()
+                migration_version: cfg.migration_version.clone()
+            })
+            expected_route: cfg.expected_route.clone()
+            data_probes: cfg.data_probes.clone()
+            workspace_artifact: .Some(ws_art)
+            db_artifacts
+            service_artifacts
+            browser_artifact
+            exclusions: all_exclusions
+            missing_evidence: []
+            manifest_digest: ""
+        }).with_computed_digest()
+
+        let store_with_sources = btm.store.DiskStore {
+            staging_sources
+            ..store.clone()
+        }
+        let store_stage_dest = make_staging_dest("stage:store:${op_id}", cfg.target_identity, op_id, gen)
+        let staging_handle = provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
+            let h = try {
+                btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: manifest.clone()
+                    publisher_id: "btm_engine"
+                    staging_destination: store_stage_dest
+                    fencing: store_fencing.clone()
+                    created_at_ms: now_epoch_ms()
+                    artifact_transfers: transfers
+                })?
+            } catch {
+                err => fail Error.from_adapter("disk_store.stage", err)
+            }
+            let vrep = try {
+                btm.core.CheckpointStore.validate_staged(h, store_fencing)?
+            } catch {
+                err => {
+                    match try btm.core.CheckpointStore.abort_staged(h, store_fencing) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                    fail Error.from_adapter("disk_store.validate_staged", err)
+                }
+            }
+            if !vrep.valid {
+                match try btm.core.CheckpointStore.abort_staged(h, store_fencing) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+                fail Error.SaveFailed {
+                    reason: "staged checkpoint validation failed: ${vrep.errors.len()} error(s)"
+                    retryable: false
+                }
+            }
+            h
+        }
+        (store_with_sources, staging_handle, manifest, resolved_head_oid)
+    }
+
+    // ALWAYS clear fixture barrier proofs and THAW all frozen participants in reverse rank order
+    // BEFORE publishing OR before unwinding on capture/stage error!
+    if up_h_opt is .Some(uh) {
+        std.sync.Shared.with_mutex(uh) { mut st => st.clear_barrier_proof() }
+    }
+    if jq_h_opt is .Some(jh) {
+        std.sync.Shared.with_mutex(jh) { mut st => st.clear_barrier_proof() }
+    }
+
+    let resume_outcomes: Vec<btm.core.ResumeOutcome> = if plan_opt is .Some(plan) && complete_proof_opt is .Some(proof) {
+        let rev_tokens = match try plan.rollback_tokens(proof.tokens.clone()) {
+            .Ok(rt) => rt
+            .Err(_) => []
+        }
+        thaw_tokens_reverse(rev_tokens, gen, op_id, br_q_h_opt, jq_q_h_opt, sq_q_h_opt, up_q_h_opt)
+    } else {
+        []
+    }
+
+    let keep_dirty_for_crash_hook = hook is .AbortAfterJournalBeforeCapture
+        | .SimulateSigkillWhileFrozen
+        | .AbortAfterCaptureBeforeStage
+        | .AbortAfterStageBeforePublish
+        | .AbortAfterRefPinBeforePublish
+    let (store_with_sources, staging_handle, manifest, resolved_head_oid) = match capture_stage_res {
+        .Ok(tuple) => tuple
+        .Err(err) => {
+            if !keep_dirty_for_crash_hook {
+                let stagings_clean = cleanup_all_adapter_stagings(
+                    cfg,
+                    jq_rt,
+                    gen,
+                    op_id,
+                    ws_h,
+                    ws_stage_dest.ownership,
+                    sq_h_opt,
+                    sq_stage_dest_opt,
+                    up_h_opt,
+                    up_stage_dest_opt,
+                    jq_h_opt,
+                    jq_stage_dest_opt,
+                    br_h_opt,
+                    br_stage_dest_opt,
+                )
+                let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                    (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+                } else {
+                    true
+                }
+                if stagings_clean && mirror_clean {
+                    match try retire_engine_journal(cfg.state_root, op_id) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+            }
+            fail err
+        }
+    }
+
+    journal = OperationJournal {
+        phase: .Staged
+        disk_store_staging_id: .Some(staging_handle.staging_id.clone())
+        ..journal
+    }
+    persist_engine_journal(cfg.state_root, journal.clone())?
+
+    if hook is .AbortAfterStageBeforePublish {
+        fail Error.SaveFailed {
+            reason: "injected crash hook AbortAfterStageBeforePublish"
+            retryable: true
+        }
+    }
+
+    // 9. Evaluate publish gate after reverse-rank thaw BEFORE pinning Git ref or publishing!
+    if plan_opt is .Some(plan) && complete_proof_opt is .Some(proof) {
+        let gate_outcomes = resume_outcomes
+        if hook is .ForceThawFailureForPublishGate && !proof.tokens.is_empty() {
+            gate_outcomes = [
+                btm.core.ResumeOutcome.Failed {
+                    reason: "injected thaw failure for publish gate test"
+                    recovery_token: proof.tokens[0].clone()
+                },
+            ]
+        }
+        let decision = try {
+            plan.evaluate_publish_gate(proof, gate_outcomes)?
+        } catch {
+            err => {
+                provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
+                    match try btm.core.CheckpointStore.abort_staged(staging_handle, store_fencing) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                fail Error.from_adapter("quiescence.evaluate_publish_gate", err)
+            }
+        }
+        if decision is .MustAbortStaging { failed_participants, reason, .. } {
+            let store_aborted = provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
+                (try btm.core.CheckpointStore.abort_staged(staging_handle, store_fencing)).is_ok()
+            }
+            let stagings_clean = cleanup_all_adapter_stagings(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                ws_h,
+                ws_stage_dest.ownership,
+                sq_h_opt,
+                sq_stage_dest_opt,
+                up_h_opt,
+                up_stage_dest_opt,
+                jq_h_opt,
+                jq_stage_dest_opt,
+                br_h_opt,
+                br_stage_dest_opt,
+            )
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if store_aborted && stagings_clean && mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail Error.QuiescenceFailed {
+                reason: "publish gate aborted staging (${failed_participants.len()} participant(s) failed thaw): $reason"
+            }
+        }
+    }
+
+    journal = OperationJournal { phase: .Thawed, ..journal }
+    persist_engine_journal(cfg.state_root, journal.clone())?
+
+    // 10. Pin saved Git commit under private ref refs/blood-tm/<cp_id> (GIT_NO_REPLACE_OBJECTS=1).
+    let pinned_ref = match try pin_checkpoint_git_ref(cfg.canonical_repo_root, cp_id, resolved_head_oid) {
+        .Ok(r) => r
+        .Err(err) => {
+            let store_aborted = provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
+                (try btm.core.CheckpointStore.abort_staged(staging_handle, store_fencing)).is_ok()
+            }
+            let stagings_clean = cleanup_all_adapter_stagings(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                ws_h,
+                ws_stage_dest.ownership,
+                sq_h_opt,
+                sq_stage_dest_opt,
+                up_h_opt,
+                up_stage_dest_opt,
+                jq_h_opt,
+                jq_stage_dest_opt,
+                br_h_opt,
+                br_stage_dest_opt,
+            )
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if store_aborted && stagings_clean && mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail err
+        }
+    }
+    journal = OperationJournal { phase: .RefPinned, ..journal }
+    persist_engine_journal(cfg.state_root, journal.clone())?
+
+    if hook is .AbortAfterRefPinBeforePublish {
+        fail Error.SaveFailed {
+            reason: "injected crash hook AbortAfterRefPinBeforePublish"
+            retryable: true
+        }
+    }
+
+    // 11. Atomic publication via DiskStore.publish_atomic!
+    let pub_out = provide { btm.store.DiskCheckpointStore(store_with_sources.clone()) } {
+        try {
+            btm.core.CheckpointStore.publish_atomic(staging_handle, store_fencing)?
+        } catch {
+            err => {
+                // Pre-visibility adapter/store error: unpin Git ref, abort staging, clean adapter stagings.
+                let store_aborted = (try btm.core.CheckpointStore.abort_staged(staging_handle, store_fencing)).is_ok()
+                let ref_clean = (try unpin_checkpoint_git_ref_if_present(cfg.canonical_repo_root, pinned_ref)).is_ok()
+                let stagings_clean = cleanup_all_adapter_stagings(
+                    cfg,
+                    jq_rt,
+                    gen,
+                    op_id,
+                    ws_h,
+                    ws_stage_dest.ownership,
+                    sq_h_opt,
+                    sq_stage_dest_opt,
+                    up_h_opt,
+                    up_stage_dest_opt,
+                    jq_h_opt,
+                    jq_stage_dest_opt,
+                    br_h_opt,
+                    br_stage_dest_opt,
+                )
+                let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                    (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+                } else {
+                    true
+                }
+                if store_aborted && ref_clean && stagings_clean && mirror_clean {
+                    match try retire_engine_journal(cfg.state_root, op_id) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                fail Error.from_adapter("disk_store.publish_atomic", err)
+            }
+        }
+    }
+
+    match pub_out {
+        .DurableAcknowledged { checkpoint_id, manifest_digest, generation: pub_gen } => {
+            // P2-6: Once DiskStore confirms durable publication, all post-publish staging cleanup
+            // and journal retirement are strictly best-effort so a durable checkpoint is NEVER
+            // reported as SAVE_FAILED. Any leftover staging or journal is idempotently retired by
+            // startup reconciliation without deleting the published checkpoint or Git ref.
+            let stagings_clean = cleanup_all_adapter_stagings(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                ws_h,
+                ws_stage_dest.ownership,
+                sq_h_opt,
+                sq_stage_dest_opt,
+                up_h_opt,
+                up_stage_dest_opt,
+                jq_h_opt,
+                jq_stage_dest_opt,
+                br_h_opt,
+                br_stage_dest_opt,
+            )
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if stagings_clean && mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            SaveResult {
+                project_id: cfg.project_id.clone()
+                checkpoint_id
+                scenario_id
+                scenario_name: req.scenario_name.clone()
+                scenario_version
+                manifest_digest
+                code_revision: resolved_head_oid
+                git_ref: pinned_ref
+                target_identity: cfg.target_identity.clone()
+                worktree_id: cfg.worktree_id.clone()
+                generation: pub_gen
+                artifact_count: manifest.all_artifacts().len()
+                exclusions: manifest.exclusions
+                state_root: cfg.state_root.clone()
+            }
+        }
+        .PublishedDurabilityUncertain { checkpoint_id, manifest_digest, generation: pub_gen, error } => {
+            // NEVER delete the published checkpoint or refs/blood-tm/<cp_id>!
+            let stagings_clean = cleanup_all_adapter_stagings(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                ws_h,
+                ws_stage_dest.ownership,
+                sq_h_opt,
+                sq_stage_dest_opt,
+                up_h_opt,
+                up_stage_dest_opt,
+                jq_h_opt,
+                jq_stage_dest_opt,
+                br_h_opt,
+                br_stage_dest_opt,
+            )
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if stagings_clean && mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail Error.DurabilityUncertain {
+                checkpoint_id
+                manifest_digest
+                generation: pub_gen
+                reason: "$error"
+            }
+        }
+        .Unpublished { error } => {
+            let store_aborted = provide { btm.store.DiskCheckpointStore(store_with_sources) } {
+                (try btm.core.CheckpointStore.abort_staged(staging_handle, store_fencing)).is_ok()
+            }
+            let ref_clean = (try unpin_checkpoint_git_ref_if_present(cfg.canonical_repo_root, pinned_ref)).is_ok()
+            let stagings_clean = cleanup_all_adapter_stagings(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                ws_h,
+                ws_stage_dest.ownership,
+                sq_h_opt,
+                sq_stage_dest_opt,
+                up_h_opt,
+                up_stage_dest_opt,
+                jq_h_opt,
+                jq_stage_dest_opt,
+                br_h_opt,
+                br_stage_dest_opt,
+            )
+            let mirror_clean = if br_mirror_opt is .Some(bm) && bm.created_mirror_dir is .Some(mdir) {
+                (try cleanup_browser_source_mirror_dir(cfg.state_root, mdir)).is_ok()
+            } else {
+                true
+            }
+            if store_aborted && ref_clean && stagings_clean && mirror_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail Error.SaveFailed {
+                reason: "atomic publish failed before visibility: $error"
+                retryable: true
+            }
+        }
+    }
+}
+
+priv fn thaw_tokens_reverse(
+    rev_tokens: Vec<btm.core.QuiescenceRecoveryToken>,
+    generation: u64,
+    op_id: str,
+    br_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.QuiescenceState>>>,
+    jq_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureQuiescenceState>>>,
+    sq_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.QuiescenceState>>>,
+    up_q_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureQuiescenceState>>>,
+) -> Vec<btm.core.ResumeOutcome> needs { std.sys.Clock, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let outcomes: Vec<btm.core.ResumeOutcome> = Vec.with_capacity(rev_tokens.len())
+    for tok in rev_tokens {
+        let p_fencing = make_fencing(tok.target_identity, generation, op_id)
+        let res: Result<btm.core.ResumeOutcome, btm.core.AdapterError> = match tok.participant_id {
+            "part_browser" => match br_q_h_opt {
+                .Some(qh) => provide { btm.adapter.browser.QuiescenceParticipant.Browser(std.sync.Shared.share(qh)) } {
+                    try btm.core.QuiescenceParticipant.resume(tok, p_fencing)
+                }
+                .None => .Ok(btm.core.ResumeOutcome.Failed {
+                    reason: "missing browser quiescence handle during thaw"
+                    recovery_token: tok.clone()
+                })
+            }
+            "part_job_queue" => match jq_q_h_opt {
+                .Some(qh) => provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(std.sync.Shared.share(qh)) } {
+                    try btm.core.QuiescenceParticipant.resume(tok, p_fencing)
+                }
+                .None => .Ok(btm.core.ResumeOutcome.Failed {
+                    reason: "missing job_queue quiescence handle during thaw"
+                    recovery_token: tok.clone()
+                })
+            }
+            "part_sqlite" => match sq_q_h_opt {
+                .Some(qh) => provide { btm.adapter.sqlite.QuiescenceParticipant.Sqlite(std.sync.Shared.share(qh)) } {
+                    try btm.core.QuiescenceParticipant.resume(tok, p_fencing)
+                }
+                .None => .Ok(btm.core.ResumeOutcome.Failed {
+                    reason: "missing sqlite quiescence handle during thaw"
+                    recovery_token: tok.clone()
+                })
+            }
+            "part_uploads" => match up_q_h_opt {
+                .Some(qh) => provide { btm.adapter.fixtures.QuiescenceParticipant.Fixtures(std.sync.Shared.share(qh)) } {
+                    try btm.core.QuiescenceParticipant.resume(tok, p_fencing)
+                }
+                .None => .Ok(btm.core.ResumeOutcome.Failed {
+                    reason: "missing uploads quiescence handle during thaw"
+                    recovery_token: tok.clone()
+                })
+            }
+            other => .Ok(btm.core.ResumeOutcome.Failed {
+                reason: "unknown participant '$other' during thaw"
+                recovery_token: tok.clone()
+            })
+        }
+        match res {
+            .Ok(out) => outcomes.push(out)
+            .Err(err) => outcomes.push(btm.core.ResumeOutcome.Failed {
+                reason: "thaw error on '${tok.participant_id}': $err"
+                recovery_token: tok.clone()
+            })
+        }
+    }
+    outcomes
+}
+
+priv fn cleanup_all_adapter_stagings(
+    cfg: ResolvedProjectConfig,
+    jq_rt: Option<ResolvedJobQueueRuntime>,
+    generation: u64,
+    op_id: str,
+    ws_h: std.sync.Shared<std.sync.Mutex<btm.adapter.workspace.AdapterState>>,
+    ws_own: btm.core.OwnershipMarker,
+    sq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.AdapterState>>>,
+    sq_dest_opt: Option<btm.core.DisposableDestination>,
+    up_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>>,
+    up_dest_opt: Option<btm.core.DisposableDestination>,
+    jq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>>,
+    jq_dest_opt: Option<btm.core.DisposableDestination>,
+    br_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.AdapterState>>>,
+    br_dest_opt: Option<btm.core.DisposableDestination>,
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let all_ok = true
+
+    let ws_res = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+        try btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+            ownership: ws_own.clone()
+            fencing: make_fencing(cfg.target_identity, generation, op_id)
+        })
+    }
+    if !(ws_res is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })) {
+        all_ok = false
+    }
+
+    if cfg.sqlite is .Some(sq) && sq_h_opt is .Some(h) && sq_dest_opt is .Some(d) {
+        let r = provide { btm.adapter.sqlite.DbAdapter.Sqlite(std.sync.Shared.share(h)) } {
+            try btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: d.ownership.clone()
+                fencing: make_fencing(sq.source_identity, generation, op_id)
+            })
+        }
+        if !(r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })) {
+            all_ok = false
+        }
+    }
+
+    if cfg.uploads is .Some(up) && up_h_opt is .Some(h) && up_dest_opt is .Some(d) {
+        let r = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(h)) } {
+            try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: d.ownership.clone()
+                fencing: make_fencing(up.source_namespace, generation, op_id)
+            })
+        }
+        if !(r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })) {
+            all_ok = false
+        }
+    }
+
+    if jq_rt is .Some(jq) && jq_h_opt is .Some(h) && jq_dest_opt is .Some(d) {
+        let r = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(h)) } {
+            try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: d.ownership.clone()
+                fencing: make_fencing(jq.namespace_identity, generation, op_id)
+            })
+        }
+        if !(r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })) {
+            all_ok = false
+        }
+    }
+
+    if cfg.browser is .Some(br) && br_h_opt is .Some(h) && br_dest_opt is .Some(d) {
+        let r = provide { btm.adapter.browser.BrowserAdapter.Playwright(std.sync.Shared.share(h)) } {
+            try btm.core.BrowserAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: d.ownership.clone()
+                fencing: make_fencing(br.source_profile_identity, generation, op_id)
+            })
+        }
+        if !(r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })) {
+            all_ok = false
+        }
+    }
+
+    all_ok
+}

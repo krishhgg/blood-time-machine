@@ -73,6 +73,7 @@ priv fn cleanup_test_prefix(
             let _ = try unlink_owned_namespace_keys(mut client, prefix.view_of(), false)
             let _ = try delete_cleaned_tombstone(mut client, ns)
             let _ = try registry_unregister_namespace(mut client, prefix.view_of())
+            let _ = try cleanup_idle_server_identity_if_unused(mut client, "")
         }
         .Err(_) => ()
     }
@@ -2464,11 +2465,12 @@ test "redis7: durable handoff journal recovers prior fork across simulated proce
             }
         }
 
-        // Verify crash state BEFORE startup reconciliation: durable journal exists on disk,
-        // v1 keys were cleared, partial v2 key exists, and live marker has pending_commit=true!
+        // Verify crash state BEFORE startup reconciliation: durable journal exists on disk in
+        // OwnershipTransitioned (zero disk-write gap!), v1 keys were cleared, partial v2 key
+        // exists, and live marker has pending_commit=true AND unlinking=true!
         assert has_pending_handoff_journal(tmp.path(), fork_ns)?
         let jrec = read_handoff_journal_file(handoff_journal_path(tmp.path(), fork_ns))?
-        assert jrec.phase == .InstallingReplacement
+        assert jrec.phase == .OwnershipTransitioned
         {
             let c = require_real_redis(cfg)?
             defer c.close()
@@ -2479,6 +2481,7 @@ test "redis7: durable handoff journal recovers prior fork across simulated proce
                 std.test.fail_msg("expected pending_commit live record after crash"); return
             }
             assert mid_rec.pending_commit
+            assert mid_rec.unlinking
             assert mid_rec.generation == 3
         }
 
@@ -3581,7 +3584,7 @@ test "redis7: competing handoffs cannot overwrite or erase winner durable journa
 
         assert has_pending_handoff_journal(tmp.path(), fork_ns)?
         let winner_journal = read_handoff_journal_file(handoff_journal_path(tmp.path(), fork_ns))?
-        assert winner_journal.phase == .InstallingReplacement
+        assert winner_journal.phase == .OwnershipTransitioned
         assert winner_journal.operation_id.starts_with("hop_")
 
         // A stale/losing caller with a DIFFERENT operation_id MUST NOT delete or overwrite the winner's journal!
@@ -4323,18 +4326,19 @@ test "redis7: destination flock blocks startup reconciliation during active Inst
         let fp = namespace_key_prefix(fork_ns)
         let op_id = generate_handoff_operation_id()?
         let backup_wall_ms = wall_clock_ms_now()
-        let (backup_snap, live_v1_bytes, live_run_id) = {
+        let (backup_snap, live_v1_bytes, live_sid, live_run_id) = {
             let c = require_real_redis(cfg)?
             defer c.close()
             let bs = capture_namespace_backup_snapshot(mut c, fork_ns, fp.view_of(), backup_wall_ms)?
             let .Some(.Ok(ls)) = read_live_ownership_snapshot(mut c, fp.view_of())? else {
                 std.test.fail_msg("expected live gen-2 marker"); return
             }
+            let sid = ensure_redis_server_identity(mut c)?
             let rid = redis_server_run_id(mut c)?
-            (bs, ls.raw_bytes, rid)
+            (bs, ls.raw_bytes, sid, rid)
         }
         let base_journal = HandoffJournalRecord.from_backup_snapshot(
-            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_run_id, cfg.db,
+            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_sid, live_run_id, cfg.db, cfg.canonical_endpoint(),
         )?
         let installing_journal = HandoffJournalRecord { phase: .InstallingReplacement, ..base_journal.clone() }
         let pending_v2_bytes = encode_live_ownership_bytes_with_op(
@@ -4618,19 +4622,20 @@ test "redis7: startup recovery and rollback refuse pending marker with missing o
         // Seed v1 fork in Redis and capture its backup snapshot.
         let op_id = generate_handoff_operation_id()?
         let backup_wall_ms = wall_clock_ms_now()
-        let (backup_snap, live_run_id) = {
+        let (backup_snap, live_sid, live_run_id) = {
             let c = require_real_redis(cfg)?
             defer c.close()
             let committed_v1 = encode_live_ownership_bytes(dest_v1.ownership, false)?
             assert eval_claim_fresh_namespace(mut c, fp.view_of(), committed_v1.view_of())? is .Claimed
             redis_set_bytes(mut c, prefixed_str_key(fp.view_of(), "k:v1_backup").view_of(), "backup_val")?
             let bs = capture_namespace_backup_snapshot(mut c, fork_ns, fp.view_of(), backup_wall_ms)?
+            let sid = ensure_redis_server_identity(mut c)?
             let rid = redis_server_run_id(mut c)?
-            (bs, rid)
+            (bs, sid, rid)
         }
 
         let base_journal = HandoffJournalRecord.from_backup_snapshot(
-            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_run_id, cfg.db,
+            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_sid, live_run_id, cfg.db, cfg.canonical_endpoint(),
         )?
         let installing_journal = HandoffJournalRecord { phase: .InstallingReplacement, ..base_journal.clone() }
         assert create_handoff_journal_exclusive(tmp.path(), base_journal, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
@@ -4864,9 +4869,9 @@ test "redis7: post-commit journal advance, journal delete, and tombstone delete 
                 }
                 assert meta.ownership.matches(fork_d3.ownership)
             }
-            // Recoverable InstallingReplacement journal preserved on disk; reconcile finishes cleanup!
+            // Recoverable OwnershipTransitioned journal preserved on disk; reconcile finishes cleanup!
             assert has_pending_handoff_journal(tmp.path(), fork_ns)?
-            assert read_handoff_journal_file(handoff_journal_path(tmp.path(), fork_ns))?.phase == .InstallingReplacement
+            assert read_handoff_journal_file(handoff_journal_path(tmp.path(), fork_ns))?.phase == .OwnershipTransitioned
             let acts_b1 = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_handoffs()? }
             assert acts_b1 == [.CompletedCommittedCleanup { destination_identity: fork_ns.clone(), committed_generation: 3 }]
             assert !has_pending_handoff_journal(tmp.path(), fork_ns)?
@@ -5220,16 +5225,17 @@ test "redis7: cleanup_owned reconciles post-commit journal advance, journal dele
             //    WITHOUT deleting committed ownership or the journal; reconcile clears it!
             let op_bp = generate_handoff_operation_id()?
             let b_wall = wall_clock_ms_now()
-            let (fa_snap, fa_run_id) = {
+            let (fa_snap, fa_sid, fa_run_id) = {
                 let c = require_real_redis(cfg)?
                 defer c.close()
                 let s = capture_namespace_backup_snapshot(mut c, fork_a, namespace_key_prefix(fork_a).view_of(), b_wall)?
+                let sid = ensure_redis_server_identity(mut c)?
                 let rid = redis_server_run_id(mut c)?
-                (s, rid)
+                (s, sid, rid)
             }
             let fa_d4 = mk_dest(.RedisNamespace, fork_a, src_ns, owner_4, 4)
             let bp_journal = HandoffJournalRecord.from_backup_snapshot(
-                op_bp, fork_a, src_ns, fa_reused.ownership, fa_d4.ownership, fa_snap, b_wall, fa_run_id, cfg.db,
+                op_bp, fork_a, src_ns, fa_reused.ownership, fa_d4.ownership, fa_snap, b_wall, fa_sid, fa_run_id, cfg.db, cfg.canonical_endpoint(),
             )?
             assert create_handoff_journal_exclusive(tmp.path(), bp_journal, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
 
@@ -5289,18 +5295,19 @@ test "redis7: concurrent cleanup_owned blocks under DestinationJournalLock while
 
         let op_id = generate_handoff_operation_id()?
         let backup_wall_ms = wall_clock_ms_now()
-        let (backup_snap, live_v1_bytes, live_run_id) = {
+        let (backup_snap, live_v1_bytes, live_sid, live_run_id) = {
             let c = require_real_redis(cfg)?
             defer c.close()
             let v1_bytes = encode_live_ownership_bytes(dest_v1.ownership, false)?
             assert eval_claim_fresh_namespace(mut c, fp.view_of(), v1_bytes.view_of())? is .Claimed
             redis_set_bytes(mut c, prefixed_str_key(fp.view_of(), "k:v1_keep").view_of(), "protected_during_handoff")?
             let bs = capture_namespace_backup_snapshot(mut c, fork_ns, fp.view_of(), backup_wall_ms)?
+            let sid = ensure_redis_server_identity(mut c)?
             let rid = redis_server_run_id(mut c)?
-            (bs, v1_bytes, rid)
+            (bs, v1_bytes, sid, rid)
         }
         let base_j = HandoffJournalRecord.from_backup_snapshot(
-            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_run_id, cfg.db,
+            op_id, fork_ns, src_ns, dest_v1.ownership, dest_v2.ownership, backup_snap, backup_wall_ms, live_sid, live_run_id, cfg.db, cfg.canonical_endpoint(),
         )?
         let inst_j = HandoffJournalRecord { phase: .InstallingReplacement, ..base_j.clone() }
         let ready_j = HandoffJournalRecord { phase: .CommittedReadyToClearJournal, ..inst_j.clone() }
@@ -6838,22 +6845,38 @@ test "redis7: fresh-restore journal recovers Claiming (preserving foreign keys),
             defer DestinationJournalLock.release(move lock)
             let c = require_real_redis(cfg)?
             defer c.close()
+            let sid = ensure_redis_server_identity(mut c)?
             let run_id = redis_server_run_id(mut c)?
-            assert create_fresh_restore_journal_with_lock(lock, FreshRestoreJournalRecord {
+            let cp = namespace_key_prefix(fork_claim)
+            let pend = encode_live_ownership_bytes_with_op(claim_dest.ownership, true, .Some(claim_op.clone()))?
+            let claim_j = FreshRestoreJournalRecord {
                 format_version: HANDOFF_JOURNAL_FORMAT_VERSION
                 operation_id: claim_op.clone()
                 destination_identity: fork_claim.clone()
                 source_namespace: src_ns.clone()
                 phase: .Claiming
                 target_ownership: claim_dest.ownership.clone()
+                server_id: .Some(sid.clone())
                 server_run_id: .Some(run_id)
                 redis_db: .Some(cfg.db)
                 target_endpoint: .Some(cfg.canonical_endpoint())
                 owned_keys_b64: []
-            }, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
-            let cp = namespace_key_prefix(fork_claim)
-            let pend = encode_live_ownership_bytes_with_op(claim_dest.ownership, true, .Some(claim_op.clone()))?
-            assert eval_claim_fresh_namespace(mut c, cp.view_of(), pend.view_of())? is .Claimed
+            }
+            assert create_fresh_restore_journal_with_lock(lock, claim_j, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
+            let cur_sid = sid
+            let claimed = false
+            for _ in 0..4u64 {
+                match eval_claim_fresh_namespace_with_sid(mut c, cp.view_of(), pend.view_of(), cur_sid)? {
+                    .Claimed => { claimed = true; break }
+                    .ServerIdChanged { current_server_id } => {
+                        cur_sid = current_server_id.clone()
+                        claim_j = FreshRestoreJournalRecord { server_id: .Some(current_server_id), ..claim_j.clone() }
+                        advance_fresh_restore_journal_with_lock(lock, claim_op, claim_j, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
+                    }
+                    _ => break
+                }
+            }
+            assert claimed
             // Simulate racing external foreign key written right after claim.
             redis_set_bytes(mut c, prefixed_str_key(cp.view_of(), "foreign:precious").view_of(), "do_not_delete")?
         }
@@ -7682,6 +7705,7 @@ test "redis7: reconciling from another Redis DB defers without deleting db0 jour
                 source_namespace: src_ns.clone()
                 phase: .Claiming
                 target_ownership: other_srv_dest.ownership.clone()
+                server_id: .Some("bsrv_other_server_0000000000000000000000")
                 server_run_id: .Some("other_redis_server_run_id_00000000000000")
                 redis_db: .Some(cfg_db0.db)
                 target_endpoint: .Some("other-redis.invalid:6379")
@@ -8656,8 +8680,14 @@ test "redis7: journals recover cleanly across Redis restart (changed run_id) whi
         }
 
         // Plant two marker-absent Claiming journals with old `run_id`:
-        // (a) fork_pre on SAME endpoint -> clears safely after restart without touching Redis!
-        // (b) fork_other_srv on DIFFERENT endpoint -> MUST defer untouched as DeferredDifferentTarget!
+        // (a) fork_pre bound to this server's persistent `server_id` (even on a dead old ephemeral port!)
+        //     -> clears safely after restart without touching Redis!
+        // (b) fork_other_srv bound to a DIFFERENT `server_id` -> MUST defer untouched as DeferredDifferentTarget!
+        let live_sid_for_pre = {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            ensure_redis_server_identity(mut c)?
+        }
         let pre_op = generate_handoff_operation_id()?
         let oth_op = generate_handoff_operation_id()?
         {
@@ -8670,9 +8700,10 @@ test "redis7: journals recover cleanly across Redis restart (changed run_id) whi
                 source_namespace: src_ns.clone()
                 phase: .Claiming
                 target_ownership: dest_pre.ownership.clone()
+                server_id: .Some(live_sid_for_pre)
                 server_run_id: .Some(old_run_id.clone())
                 redis_db: .Some(cfg.db)
-                target_endpoint: .Some(cfg.canonical_endpoint())
+                target_endpoint: .Some("127.0.0.1:59993")
                 owned_keys_b64: []
             }, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
 
@@ -8685,6 +8716,7 @@ test "redis7: journals recover cleanly across Redis restart (changed run_id) whi
                 source_namespace: src_ns.clone()
                 phase: .Claiming
                 target_ownership: dest_other_srv.ownership.clone()
+                server_id: .Some("bsrv_other_server_0000000000000000000001")
                 server_run_id: .Some(old_run_id.clone())
                 redis_db: .Some(cfg.db)
                 target_endpoint: .Some("other-redis.invalid:6379")
@@ -8988,6 +9020,650 @@ test "redis7: fresh-restore journal enforces configured max_handoff_journal_byte
             assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
                 ownership: dest.ownership, fencing: f2
             })? is .Cleaned { .. }
+        }
+    }
+}
+
+// ============================================================================
+// 49. Round 3 P1: Zero-Gap Atomic Verify-And-Unlink (Zero Lost Late Writes)
+// ============================================================================
+
+test "redis7: atomic Lua verify-and-unlink eliminates disk-write gap and loses zero concurrent fork writes" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:r3_p1:$nonce:src"
+        let fork_ns = "redis:btmtest:r3_p1:$nonce:fork"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-r3-p1-")?
+        defer tmp.close_quiet()
+
+        // Seed a multi-key source namespace (~300 KB total payload so handoff backup/journal
+        // takes nontrivial time, exercising real concurrent races against the handoff path).
+        let sp = namespace_key_prefix(src_ns)
+        let big_val = std.bytes.Bytes.with_capacity(8_192)
+        for _ in 0..8_192u64 {
+            big_val.push_byte('A')
+        }
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            for i in 0..40u64 {
+                redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:blob_$i").view_of(), big_val.view_of())?
+            }
+        }
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-r3p1"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        let captured_at: u64 = 1_735_504_000_000
+        let cp_v1 = bdev.contract.CheckpointId { value: "cp_rd_r3p1_0001" }
+        let cp_v2 = bdev.contract.CheckpointId { value: "cp_rd_r3p1_0002" }
+        let owner_1 = mk_owner("owner_r3p1_1", "run_r3p1_01", .Some("fk_r3p1_0001"))
+        let owner_2 = mk_owner("owner_r3p1_2", "run_r3p1_02", .Some("fk_r3p1_0002"))
+        let f2 = mk_fence(src_ns, 2, "holder_r3p1")
+        let f3 = mk_fence(src_ns, 3, "holder_r3p1")
+        let dest_v1 = mk_dest(.RedisNamespace, fork_ns, src_ns, owner_1, 2)
+        let dest_v2 = mk_dest(.RedisNamespace, fork_ns, src_ns, owner_2, 3)
+
+        let l1 = std.sync.Shared.share(adapter_h)
+        let (mat_v1, mat_v2) = provide { RedisServiceAdapter(move l1) } {
+            let .Captured { artifact: a1, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_v1.clone(), service_name: "redis-r3p1", kind: .Redis,
+                source_namespace: src_ns.clone(),
+                staging_destination: mk_dest(.StagingDir, "stage:r3p1:v1:$nonce", src_ns, owner_1, 2),
+                fencing: f2.clone(), captured_at_ms: captured_at, required: true
+            })? else { std.test.fail_msg("expected Captured v1"); return }
+            let m1 = materialize_staged(tmp.path(), cp_v1, a1, "lease_r3p1_1", 2)?
+
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:v2_tag").view_of(), "v2_only")?
+            }
+            let .Captured { artifact: a2, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_v2.clone(), service_name: "redis-r3p1", kind: .Redis,
+                source_namespace: src_ns.clone(),
+                staging_destination: mk_dest(.StagingDir, "stage:r3p1:v2:$nonce", src_ns, owner_2, 2),
+                fencing: f2.clone(), captured_at_ms: captured_at + 100, required: true
+            })? else { std.test.fail_msg("expected Captured v2"); return }
+            let m2 = materialize_staged(tmp.path(), cp_v2, a2, "lease_r3p1_2", 2)?
+
+            // Restore v1 into fork_ns.
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_v1.clone(), service_name: "redis-r3p1", kind: .Redis,
+                materialized: m1.clone(), destination: dest_v1.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 20
+            })? is .Restored { .. }
+
+            // 1. Direct late-write injection right AFTER `eval_transition_owner_marker`:
+            //    `LUA_ATOMIC_VERIFY_AND_BEGIN_UNLINK` MUST catch the drift atomically inside Redis,
+            //    revert `<fork>:__btm_owner__` to v1, delete zero keys, and return RefusedDestinationOccupied!
+            std.sync.Shared.with_mutex(adapter_h) { mut st =>
+                st.restore_fault_inject = .MutateForkAfterHandoffTransition
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_v2.clone(), service_name: "redis-r3p1", kind: .Redis,
+                materialized: m2.clone(), destination: dest_v2.clone(), fencing: f3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 120,
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: dest_v1.ownership.clone()
+                    new_ownership: dest_v2.ownership.clone()
+                    handoff_reason: "verify atomic Lua verify-and-unlink catches post-transition write"
+                })
+            })? is .RefusedDestinationOccupied { .. }
+            assert !has_pending_handoff_journal(tmp.path(), fork_ns)?
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let fp = namespace_key_prefix(fork_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(fp.view_of(), "k:late_fork_write").view_of())?
+                    == .Some(std.bytes.of_str("must_not_be_lost_after_transition"))
+                let .Some(.Ok(rec)) = read_live_ownership_record(mut c, fp.view_of())? else {
+                    std.test.fail_msg("expected reverted committed v1 marker"); return
+                }
+                assert !rec.pending_commit && !rec.unlinking && rec.to_ownership_marker().matches(dest_v1.ownership)
+            }
+
+            // 2. Crash AFTER `eval_atomic_verify_and_begin_unlink` sets `unlinking: true` and unlinks
+            //    prior keys (journal on disk is STILL in `OwnershipTransitioned` — zero disk write gap!):
+            //    startup recovery MUST inspect `unlinking == true` and restore the full v1 backup!
+            std.sync.Shared.with_mutex(adapter_h) { mut st =>
+                st.restore_fault_inject = .SimulateProcessCrashMidHandoff { after_keys: 1 }
+            }
+            assert (try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_v2.clone(), service_name: "redis-r3p1", kind: .Redis,
+                materialized: m2.clone(), destination: dest_v2.clone(), fencing: f3.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 140,
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: dest_v1.ownership.clone()
+                    new_ownership: dest_v2.ownership.clone()
+                    handoff_reason: "verify OwnershipTransitioned + unlinking:true restores full backup"
+                })
+            })) is .Err(.TransientFailure { .. })
+            {
+                let j_on_disk = read_handoff_journal_file(handoff_journal_path(tmp.path(), fork_ns))?
+                assert j_on_disk.phase == .OwnershipTransitioned
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let .Some(.Ok(rec)) = read_live_ownership_record(mut c, namespace_key_prefix(fork_ns).view_of())? else {
+                    std.test.fail_msg("expected pending unlinking marker"); return
+                }
+                assert rec.pending_commit && rec.unlinking
+            }
+            let rb_acts = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_handoffs()? }
+            assert rb_acts == [.RolledBackToPrior { destination_identity: fork_ns.clone(), restored_generation: 2 }]
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let fp = namespace_key_prefix(fork_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(fp.view_of(), "k:late_fork_write").view_of())?
+                    == .Some(std.bytes.of_str("must_not_be_lost_after_transition"))
+                assert redis_get_bytes(mut c, prefixed_str_key(fp.view_of(), "k:v2_tag").view_of())?.is_none()
+            }
+            (m1, m2)
+        }
+
+        // 3. Concurrent client writer hammering `SET` against live Redis WHILE handoff executes:
+        //    proves ZERO writes committed before atomic unlink can ever be silently wiped!
+        let stop_writer = std.sync.Atomic.new<u32>(0u32)
+        let writes_done = std.sync.Atomic.new<u64>(0u64)
+        let w_cfg = cfg.clone()
+        let w_fork = fork_ns.clone()
+        let handoff_outcome_refused = false
+        let handoff_outcome_restored = false
+        let handoff_err: str = ""
+        provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+            scope {
+                let t_writer = fork {
+                    if (try connect_redis(w_cfg)) is .Ok(wc) {
+                        defer wc.close()
+                        let fp = namespace_key_prefix(w_fork)
+                        let seq: u64 = 0
+                        while stop_writer.load(.Acquire) == 0u32 && seq < 500u64 {
+                            let wk = prefixed_str_key(fp.view_of(), "k:race_write_$seq")
+                            if (try redis_set_bytes(mut wc, wk.view_of(), "seq_$seq")) is .Ok(()) {
+                                seq = seq + 1
+                                writes_done.store(seq, .Release)
+                            }
+                        }
+                    }
+                }
+                // Wait until writer has landed at least 1 write or let it race directly with handoff.
+                let l2 = std.sync.Shared.share(adapter_h)
+                let ho_res: Result<btm.core.RestoreOutcome, btm.core.AdapterError> = provide { RedisServiceAdapter(move l2) } {
+                    try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                        checkpoint_id: cp_v2, service_name: "redis-r3p1", kind: .Redis,
+                        materialized: mat_v2, destination: dest_v2.clone(), fencing: f3,
+                        expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 180,
+                        ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                            previous_ownership: dest_v1.ownership.clone()
+                            new_ownership: dest_v2.ownership.clone()
+                            handoff_reason: "concurrent client writer race test"
+                        })
+                    })
+                }
+                stop_writer.store(1u32, .Release)
+                let _ = std.tasks.Task.join(move t_writer)
+                match ho_res {
+                    .Ok(.RefusedDestinationOccupied { .. }) => { handoff_outcome_refused = true }
+                    .Ok(.Restored { .. }) => { handoff_outcome_restored = true }
+                    .Ok(other) => { handoff_err = "unexpected outcome: $other" }
+                    .Err(err) => {
+                        // Backup capture itself catches concurrent mutation (`TransientFailure`) before
+                        // touching Redis — also preserves every single write intact!
+                        if err is .TransientFailure { .. } {
+                            handoff_outcome_refused = true
+                        } else {
+                            handoff_err = "unexpected err: $err"
+                        }
+                    }
+                }
+            }
+        }
+        assert handoff_err == ""
+        assert handoff_outcome_refused || handoff_outcome_restored
+        let total_writes = writes_done.load(.Acquire)
+        assert total_writes > 0
+        if handoff_outcome_refused {
+            // Every single concurrent write MUST still exist in Redis and v1 MUST remain owner!
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let fp = namespace_key_prefix(fork_ns)
+            for i in 0..total_writes {
+                assert redis_get_bytes(mut c, prefixed_str_key(fp.view_of(), "k:race_write_$i").view_of())?
+                    == .Some(std.bytes.of_str("seq_$i"))
+            }
+            let l3 = std.sync.Shared.share(adapter_h)
+            provide { RedisServiceAdapter(move l3) } {
+                assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: dest_v1.ownership, fencing: f2
+                })? is .Cleaned { .. }
+            }
+        } else {
+            // If handoff succeeded (writer started strictly after atomic unlink), clean up v2!
+            let l3 = std.sync.Shared.share(adapter_h)
+            provide { RedisServiceAdapter(move l3) } {
+                assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: dest_v2.ownership, fencing: mk_fence(src_ns, 3, "holder_r3p1")
+                })? is .Cleaned { .. }
+            }
+        }
+        let _ = mat_v1
+    }
+}
+
+// ============================================================================
+// 50. Round 3 P2-1a: Same-Endpoint Replacement Server & WritingKeys Missing Marker
+// ============================================================================
+
+test "redis7: same-endpoint replacement Redis server defers WritingKeys and Claiming journals untouched" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let base_cfg = test_redis_config(.Resp3)?
+        // Dedicated logical Redis DB (11) so direct SERVER_IDENTITY_KEY mutations never race parallel DB 0 tests.
+        let cfg = ConnectionConfig { db: 11u32, ..base_cfg }
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:r3_p21a:$nonce:src"
+        let fork_wk = "redis:btmtest:r3_p21a:$nonce:fork_wk"
+        let fork_cl = "redis:btmtest:r3_p21a:$nonce:fork_cl"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_wk)
+        defer cleanup_test_prefix(cfg, fork_cl)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-r3-p21a-")?
+        defer tmp.close_quiet()
+
+        let owner_1 = mk_owner("owner_r3_21a", "run_r3_21a", .Some("fk_r3_21a_001"))
+        let dest_wk = mk_dest(.RedisNamespace, fork_wk, src_ns, owner_1, 2)
+        let dest_cl = mk_dest(.RedisNamespace, fork_cl, src_ns, owner_1, 2)
+        let orig_sid = "bsrv_orig_server_00000000000000000000000"
+        let orig_run_id = "orig_server_run_id_000000000000000000000"
+        let op_wk = generate_handoff_operation_id()?
+        let op_cl = generate_handoff_operation_id()?
+
+        // Plant BOTH a `WritingKeys` and a `Claiming` journal bound to the EXACT SAME `host:port`
+        // (`cfg.canonical_endpoint()`) and `cfg.db`, with persistent server_id `orig_sid`.
+        {
+            let lw = DestinationJournalLock.acquire(tmp.path(), fork_wk)?
+            defer DestinationJournalLock.release(move lw)
+            assert create_fresh_restore_journal_with_lock(lw, FreshRestoreJournalRecord {
+                format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                operation_id: op_wk.clone()
+                destination_identity: fork_wk.clone()
+                source_namespace: src_ns.clone()
+                phase: .WritingKeys
+                target_ownership: dest_wk.ownership.clone()
+                server_id: .Some(orig_sid.clone())
+                server_run_id: .Some(orig_run_id.clone())
+                redis_db: .Some(cfg.db)
+                target_endpoint: .Some(cfg.canonical_endpoint())
+                owned_keys_b64: [encode_b64("k:partial")]
+            }, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
+
+            let lc = DestinationJournalLock.acquire(tmp.path(), fork_cl)?
+            defer DestinationJournalLock.release(move lc)
+            assert create_fresh_restore_journal_with_lock(lc, FreshRestoreJournalRecord {
+                format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                operation_id: op_cl.clone()
+                destination_identity: fork_cl.clone()
+                source_namespace: src_ns.clone()
+                phase: .Claiming
+                target_ownership: dest_cl.ownership.clone()
+                server_id: .Some(orig_sid.clone())
+                server_run_id: .Some(orig_run_id.clone())
+                redis_db: .Some(cfg.db)
+                target_endpoint: .Some(cfg.canonical_endpoint())
+                owned_keys_b64: []
+            }, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
+        }
+
+        // Subcase 1: Empty fresh replacement Redis at the EXACT SAME `host:port` (no SERVER_IDENTITY_KEY):
+        // MUST defer BOTH `WritingKeys` AND `Claiming` WITHOUT deleting either journal!
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let _ = redis_cmd(mut c, "DEL server_id", [.Str("DEL"), .Str(SERVER_IDENTITY_KEY)])?
+        }
+        let acts_empty = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_empty.len() == 2
+        for a in acts_empty {
+            assert a is .DeferredDifferentTarget { .. }
+        }
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_wk)?
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_cl)?
+
+        // Subcase 2: Different Redis server at the EXACT SAME `host:port` carrying a DIFFERENT server_id:
+        // MUST STILL defer BOTH without deleting either journal!
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            redis_set_bytes(mut c, std.bytes.of_str(SERVER_IDENTITY_KEY).view_of(), "bsrv_different_server_111111111111111111")?
+        }
+        let acts_diff_sid = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_diff_sid.len() == 2
+        for a in acts_diff_sid {
+            assert a is .DeferredDifferentTarget { .. }
+        }
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_wk)?
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_cl)?
+
+        // Subcase 3: Original server `orig_sid` returns, `fork_cl` (Claiming) clears cleanly while
+        // `fork_wk` (WritingKeys) STILL has a missing live marker -> Rule 2 MUST defer `fork_wk`
+        // WITHOUT deleting its `WritingKeys` journal!
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            redis_set_bytes(mut c, std.bytes.of_str(SERVER_IDENTITY_KEY).view_of(), orig_sid)?
+        }
+        let acts_rule2 = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        let saw_cl_cleared = false
+        let saw_wk_deferred = false
+        for a in acts_rule2 {
+            match a {
+                .ClearedUnstartedFreshRestore { destination_identity } => {
+                    if destination_identity == fork_cl { saw_cl_cleared = true }
+                }
+                .DeferredDifferentTarget { destination_identity, .. } => {
+                    if destination_identity == fork_wk { saw_wk_deferred = true }
+                }
+                _ => ()
+            }
+        }
+        assert saw_cl_cleared
+        assert saw_wk_deferred
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_cl)?
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_wk)?
+
+        // Subcase 4: Original server has the live pending marker + partial key for `fork_wk` ->
+        // recovers cleanly AND automatically removes idle `SERVER_IDENTITY_KEY` (`DBSIZE == 0`)!
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let wp = namespace_key_prefix(fork_wk)
+            let pend = encode_live_ownership_bytes_with_op(dest_wk.ownership, true, .Some(op_wk))?
+            assert eval_claim_fresh_namespace(mut c, wp.view_of(), pend.view_of())? is .Claimed
+            redis_set_bytes(mut c, prefixed_str_key(wp.view_of(), "k:partial").view_of(), "partial_val")?
+        }
+        let acts_ok = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_ok == [.RolledBackFreshRestore { destination_identity: fork_wk.clone() }]
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_wk)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(fork_wk).view_of())?.is_empty()
+            assert read_redis_server_identity(mut c)?.is_none()
+        }
+    }
+}
+
+// ============================================================================
+// 51. Round 3 P2-1b: Copied-RDB Clone Probe Detects Live Original Endpoint
+// ============================================================================
+
+test "redis7: copied-RDB clone probe detects live original server and allows unreachable restart and alias" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let base_cfg = test_redis_config(.Resp3)?
+        // Dedicated logical Redis DB (12) for isolated server-identity probe verification.
+        let cfg = ConnectionConfig { db: 12u32, ..base_cfg }
+        let (live_sid, live_run_id) = {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sid = ensure_redis_server_identity(mut c)?
+            let rid = redis_server_run_id(mut c)?
+            (sid, rid)
+        }
+        defer {
+            if (try connect_redis(cfg)) is .Ok(c) {
+                defer c.close()
+                let _ = try cleanup_idle_server_identity_if_unused(mut c, live_sid)
+            }
+        }
+
+        // 1. Clone process (`clone_run_id != live_run_id`) probing live original endpoint carrying
+        //    matching `live_sid` & `live_run_id`: MUST return `true` (clone detected -> DEFER)!
+        let clone_run_id = "clone_redis_run_id_000000000000000000000"
+        assert probe_endpoint_still_holds_server(
+            cfg,
+            CloneProbeRequest {
+                orig_endpoint: cfg.canonical_endpoint()
+                live_run_id: clone_run_id.clone()
+                expected_server_id: live_sid.clone()
+                expected_run_id: live_run_id.clone()
+            },
+        )
+
+        // 2. Original restarted at `cfg.canonical_endpoint()` (different run_id from journal's
+        //    `old_run_id`, SAME persistent `live_sid`) while clone probes it: STILL returns `true`!
+        assert probe_endpoint_still_holds_server(
+            cfg,
+            CloneProbeRequest {
+                orig_endpoint: cfg.canonical_endpoint()
+                live_run_id: clone_run_id.clone()
+                expected_server_id: live_sid.clone()
+                expected_run_id: "older_pre_restart_run_id_000000000000000"
+            },
+        )
+
+        // 3. Same running process reached via alias (`probe_run_id == live_run_id`): returns `false`!
+        assert !probe_endpoint_still_holds_server(
+            cfg,
+            CloneProbeRequest {
+                orig_endpoint: cfg.canonical_endpoint()
+                live_run_id: live_run_id.clone()
+                expected_server_id: live_sid.clone()
+                expected_run_id: "older_pre_restart_run_id_000000000000000"
+            },
+        )
+
+        // 4. Unreachable dead old ephemeral port / invalid host: returns `false` within <= 300ms!
+        assert !probe_endpoint_still_holds_server(
+            cfg,
+            CloneProbeRequest {
+                orig_endpoint: "other-redis.invalid:6379"
+                live_run_id: clone_run_id
+                expected_server_id: live_sid.clone()
+                expected_run_id: live_run_id
+            },
+        )
+    }
+}
+
+// ============================================================================
+// 52. Round 3 P2-2: Pre-Claim Fresh Restore & Pre-Transition Handoff After Prior
+//     Restart Survive New-Port Restart & Leave Zero Idle Server Identity Key
+// ============================================================================
+
+test "redis7: pre-claim fresh restore and pre-transition handoff after prior restart recover on new port" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let base_cfg = test_redis_config(.Resp3)?
+        // Dedicated logical Redis DB (13) to assert automatic idle SERVER_IDENTITY_KEY cleanup deterministically.
+        let cfg = ConnectionConfig { db: 13u32, ..base_cfg }
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:r3_p22:$nonce:src"
+        let fork_ho = "redis:btmtest:r3_p22:$nonce:fork_ho"
+        let fork_pre = "redis:btmtest:r3_p22:$nonce:fork_pre"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ho)
+        defer cleanup_test_prefix(cfg, fork_pre)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-r3-p22-")?
+        defer tmp.close_quiet()
+
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            redis_set_bytes(mut c, prefixed_str_key(namespace_key_prefix(src_ns).view_of(), "k:1").view_of(), "val_1")?
+        }
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-r3p22"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        let captured_at: u64 = 1_735_505_000_000
+        let cp_id = bdev.contract.CheckpointId { value: "cp_rd_r3p22_001" }
+        let owner_1 = mk_owner("owner_r3_22_1", "run_r3_22_01", .Some("fk_r3_22_001"))
+        let owner_2 = mk_owner("owner_r3_22_2", "run_r3_22_02", .Some("fk_r3_22_002"))
+        let f2 = mk_fence(src_ns, 2, "holder_r3p22")
+        let dest_ho_v1 = mk_dest(.RedisNamespace, fork_ho, src_ns, owner_1, 2)
+        let dest_ho_v2 = mk_dest(.RedisNamespace, fork_ho, src_ns, owner_2, 3)
+        let dest_pre = mk_dest(.RedisNamespace, fork_pre, src_ns, owner_1, 2)
+
+        // 1. Restore fork_ho (v1). This persists `SERVER_IDENTITY_KEY` in Redis.
+        let l1 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l1) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-r3p22", kind: .Redis,
+                source_namespace: src_ns.clone(),
+                staging_destination: mk_dest(.StagingDir, "stage:r3p22:$nonce", src_ns, owner_1, 2),
+                fencing: f2.clone(), captured_at_ms: captured_at, required: true
+            })? else { std.test.fail_msg("expected Captured"); return }
+            let mat = materialize_staged(tmp.path(), cp_id, artifact, "lease_r3p22", 2)?
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id, service_name: "redis-r3p22", kind: .Redis,
+                materialized: mat, destination: dest_ho_v1.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 20
+            })? is .Restored { .. }
+        }
+
+        // 2. Plant BOTH Round 3 P2-2 scenarios with matching persistent `live_sid` but a DIFFERENT
+        //    `run_id` (simulating prior restart since fork creation + second restart onto a new port)
+        //    and a dead old ephemeral endpoint:
+        //    (a) `fork_pre`: pre-claim fresh restore (`Claiming`, marker absent)
+        //    (b) `fork_ho`: pre-transition handoff (`BackupPersisted`, marker still committed v1 whose
+        //        `source_binding.server_run_id` differs from `run_id_2` AND live `run_id_3`!)
+        let (live_sid, backup_snap) = {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let .Some(sid) = read_redis_server_identity(mut c)? else {
+                std.test.fail_msg("expected persistent SERVER_IDENTITY_KEY after restore"); return
+            }
+            let bs = capture_namespace_backup_snapshot(mut c, fork_ho, namespace_key_prefix(fork_ho).view_of(), captured_at + 50)?
+            (sid, bs)
+        }
+        let op_pre = generate_handoff_operation_id()?
+        let op_ho = generate_handoff_operation_id()?
+        let run_id_between_restarts = "between_restarts_run_id_0000000000000000"
+        {
+            let l_pre = DestinationJournalLock.acquire(tmp.path(), fork_pre)?
+            defer DestinationJournalLock.release(move l_pre)
+            assert create_fresh_restore_journal_with_lock(l_pre, FreshRestoreJournalRecord {
+                format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                operation_id: op_pre
+                destination_identity: fork_pre.clone()
+                source_namespace: src_ns.clone()
+                phase: .Claiming
+                target_ownership: dest_pre.ownership.clone()
+                server_id: .Some(live_sid.clone())
+                server_run_id: .Some(run_id_between_restarts.clone())
+                redis_db: .Some(cfg.db)
+                target_endpoint: .Some("127.0.0.1:59994")
+                owned_keys_b64: []
+            }, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
+
+            let ho_j = HandoffJournalRecord.from_backup_snapshot(
+                op_ho,
+                fork_ho,
+                src_ns,
+                dest_ho_v1.ownership,
+                dest_ho_v2.ownership,
+                backup_snap,
+                captured_at + 50,
+                live_sid,
+                run_id_between_restarts,
+                cfg.db,
+                "127.0.0.1:59995",
+            )?
+            assert create_handoff_journal_exclusive(tmp.path(), ho_j, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)? is .Created { .. }
+        }
+
+        // 3. Reconcile on the "new port" (`cfg`): BOTH must recover cleanly (neither stuck in
+        //    DeferredDifferentTarget!), preserving fork_ho intact!
+        let acts = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        let saw_pre_cleared = false
+        let saw_ho_cleared = false
+        for a in acts {
+            match a {
+                .ClearedUnstartedFreshRestore { destination_identity } => {
+                    if destination_identity == fork_pre { saw_pre_cleared = true }
+                }
+                .ClearedUnstartedBackup { destination_identity } => {
+                    if destination_identity == fork_ho { saw_ho_cleared = true }
+                }
+                _ => ()
+            }
+        }
+        assert saw_pre_cleared
+        assert saw_ho_cleared
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_pre)?
+        assert !has_pending_handoff_journal(tmp.path(), fork_ho)?
+
+        // While fork_ho is still active, `SERVER_IDENTITY_KEY` MUST remain persisted in Redis!
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert read_redis_server_identity(mut c)? == .Some(live_sid)
+        }
+
+        // Clean up fork_ho -> `SERVER_IDENTITY_KEY` MUST be automatically removed (`DBSIZE == 0` invariant)!
+        let l2 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l2) } {
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: dest_ho_v1.ownership, fencing: f2
+            })? is .Cleaned { .. }
+        }
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert read_redis_server_identity(mut c)?.is_none()
         }
     }
 }

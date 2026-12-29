@@ -1602,6 +1602,7 @@ pub layer RedisServiceAdapter(
             let sentinel_ok = false
             let committed_handoff_journal: Option<HandoffJournalRecord> = .None
             let committed_fresh_journal_op: Option<str> = .None
+            let active_server_id: str = ""
 
             if is_occupied {
                 let (live_raw_bytes, live_marker, prior_source_binding) = match live_snap_opt {
@@ -1665,20 +1666,20 @@ pub layer RedisServiceAdapter(
                 }
 
                 // 1. Capture complete prior-namespace backup snapshot (all 6 types + remaining key &
-                //    hash-field TTLs) AND its canonical watermark in one pass, validate ALL four
-                //    encoded journal phases against `st.max_handoff_journal_bytes` through the strict
-                //    recovery parser, and exclusively create the `operation_id`-bound durable journal
-                //    (bound to `(initial_server_run_id, st.connection.db, canonical_endpoint)`) while
-                //    holding `dest_lock`.
+                //    hash-field TTLs) AND its atomic server-side Lua fingerprint (verified before and
+                //    after the scan). Preflight-validate all four journal phases against
+                //    `st.max_handoff_journal_bytes` BEFORE touching Redis, then ensure persistent
+                //    `SERVER_IDENTITY_KEY` and create the `operation_id`-bound durable journal.
                 let backup_wall_ms = wall_clock_ms_now()
-                let (backup_snap, backup_watermark) = capture_namespace_backup_snapshot_with_watermark(
+                let (backup_snap, _backup_watermark, backup_lua_fp) = capture_namespace_backup_snapshot_with_fp(
                     mut client,
                     dest_id,
                     dest_prefix.view_of(),
                     backup_wall_ms,
                 )?
                 let canonical_ep = st.connection.canonical_endpoint()
-                let journal = HandoffJournalRecord.from_backup_snapshot_with_binding(
+                let preflight_sid = read_redis_server_identity(mut client)? ?? "bsrv_00000000000000000000000000000000"
+                let preflight_journal = HandoffJournalRecord.from_backup_snapshot_with_binding(
                     operation_id,
                     dest_id,
                     st.source_namespace,
@@ -1687,11 +1688,19 @@ pub layer RedisServiceAdapter(
                     backup_snap,
                     backup_wall_ms,
                     prior_source_binding,
+                    .Some(preflight_sid),
                     .Some(initial_server_run_id.clone()),
                     .Some(st.connection.db),
                     .Some(canonical_ep.clone()),
                 )?
-                preflight_validate_handoff_journal_phases(journal, st.max_handoff_journal_bytes)?
+                preflight_validate_handoff_journal_phases(preflight_journal, st.max_handoff_journal_bytes)?
+
+                let initial_server_id = ensure_redis_server_identity(mut client)?
+                active_server_id = initial_server_id.clone()
+                let journal = HandoffJournalRecord {
+                    server_id: .Some(initial_server_id)
+                    ..preflight_journal
+                }
                 match create_handoff_journal_with_lock(
                     dest_lock,
                     journal,
@@ -1713,17 +1722,17 @@ pub layer RedisServiceAdapter(
                     )?
                 }
 
-                // 1b. Re-verify the prior fork's content watermark IMMEDIATELY before transitioning
-                //     ownership so a fork write arriving between backup capture and transition is
-                //     NEVER silently wiped on handoff or lost on rollback!
-                let pre_transition_wm = match try compute_namespace_content_watermark(mut client, dest_prefix.view_of(), []) {
-                    .Ok(wm) => wm
+                // 1b. Fast atomic server-side drift check BEFORE transitioning ownership so any fork
+                //     write arriving during backup capture or journal persistence aborts cleanly
+                //     without touching Redis.
+                let pre_transition_fp = match try eval_namespace_lua_fingerprint(mut client, dest_prefix.view_of()) {
+                    .Ok(fp) => fp
                     .Err(err) => {
                         let _ = (try clear_handoff_journal_with_lock(dest_lock, operation_id)).is_ok()
                         fail err.clone()
                     }
                 }
-                if pre_transition_wm != backup_watermark {
+                if pre_transition_fp != backup_lua_fp {
                     let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
                     return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                         destination_identity: dest_id.clone()
@@ -1733,10 +1742,10 @@ pub layer RedisServiceAdapter(
                 }
 
                 // 1c. Durably advance journal to `OwnershipTransitioned` BEFORE calling
-                //     `eval_transition_owner_marker`: if `SIGKILL` lands after ownership transition
-                //     and before any prior key is unlinked (even with a late fork write present!),
-                //     startup recovery reverts ONLY `<dest_ns>:__btm_owner__` and preserves every
-                //     live key untouched!
+                //     `eval_transition_owner_marker`. No further disk write happens between the final
+                //     drift check and unlink (0 ms gap!): Redis itself tracks `unlinking: false -> true`
+                //     atomically inside `<dest_ns>:__btm_owner__` in the SAME Lua script as drift
+                //     verification and unlink!
                 let transitioned_journal = HandoffJournalRecord { phase: .OwnershipTransitioned, ..journal.clone() }
                 if (try advance_handoff_journal_with_lock(
                     dest_lock,
@@ -1749,8 +1758,7 @@ pub layer RedisServiceAdapter(
                 }
 
                 // 2. Atomically transition `<dest_ns>:__btm_owner__` via Lua EVAL from
-                //    `live_raw_bytes` to `new_pending_bytes` (with `pending_operation_id`) while
-                //    `dest_lock` remains held. On failure, clear ONLY our own journal under lock.
+                //    `live_raw_bytes` to `new_pending_bytes` (`pending_commit: true, unlinking: false`).
                 match eval_transition_owner_marker(
                     mut client,
                     dest_prefix.view_of(),
@@ -1802,13 +1810,46 @@ pub layer RedisServiceAdapter(
                     }
                 }
 
-                // 2b. Re-verify the prior fork's content watermark IMMEDIATELY after transitioning
-                //     ownership and BEFORE unlinking a single key: if a concurrent fork write
-                //     slipped in during the transition window, revert `<dest_ns>:__btm_owner__`
-                //     back to `live_raw_bytes`, clear the journal, and preserve the write intact!
-                let post_transition_wm = match try compute_namespace_content_watermark(mut client, dest_prefix.view_of(), []) {
-                    .Ok(wm) => wm
-                    .Err(err) => {
+                // 3. ZERO-GAP ATOMIC DRIFT VERIFICATION + MARK `unlinking: true` + UNLINK PRIOR KEYS
+                //    in ONE single-threaded Redis Lua execution! No disk write between drift check and
+                //    unlink: if ANY late fork write arrived, Lua atomically reverts `<dest>:__btm_owner__`
+                //    to `live_raw_bytes` without deleting a single key!
+                let new_unlinking_bytes = encode_live_ownership_bytes_unlinking(
+                    req.destination.ownership,
+                    .Some(operation_id.clone()),
+                    true,
+                )?
+                match eval_atomic_verify_and_begin_unlink(
+                    mut client,
+                    dest_prefix.view_of(),
+                    new_pending_bytes.view_of(),
+                    new_unlinking_bytes.view_of(),
+                    live_raw_bytes.view_of(),
+                    backup_lua_fp,
+                )? {
+                    .Unlinked { .. } => ()
+                    .ForkDriftedReverted => {
+                        let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
+                        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            destination_identity: dest_id.clone()
+                            current_owner_id: live_marker.owner.owner_id.clone()
+                            reason: "prior fork namespace mutated before atomic unlink; reverted marker inside Redis Lua and preserved live fork writes"
+                        }
+                    }
+                    .OwnershipLost => {
+                        return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                            destination_identity: dest_id.clone()
+                            reason: "ownership_lost detected atomically during drift-verified unlink"
+                        }
+                    }
+                    .OwnershipMismatch => {
+                        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            destination_identity: dest_id.clone()
+                            current_owner_id: "concurrent_owner_change"
+                            reason: "live ownership marker changed concurrently before atomic unlink"
+                        }
+                    }
+                    .NestedNamespaceConflict { detail } => {
                         if (try eval_transition_owner_marker(
                             mut client,
                             dest_prefix.view_of(),
@@ -1817,103 +1858,43 @@ pub layer RedisServiceAdapter(
                         )) is .Ok(.Ok { .. }) {
                             let _ = (try clear_handoff_journal_with_lock(dest_lock, operation_id)).is_ok()
                         }
-                        fail err.clone()
-                    }
-                }
-                if post_transition_wm != backup_watermark {
-                    match eval_transition_owner_marker(
-                        mut client,
-                        dest_prefix.view_of(),
-                        new_pending_bytes.view_of(),
-                        live_raw_bytes.view_of(),
-                    )? {
-                        .Ok { .. } => {
-                            let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
-                            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
-                                destination_identity: dest_id.clone()
-                                current_owner_id: live_marker.owner.owner_id.clone()
-                                reason: "prior fork namespace mutated during handoff ownership transition; reverted marker and preserved live fork writes"
-                            }
-                        }
-                        .OwnershipLost => {
-                            return btm.core.RestoreOutcome.RefusedOwnershipLost {
-                                destination_identity: dest_id.clone()
-                                reason: "ownership_lost detected while reverting handoff after concurrent fork write"
-                            }
-                        }
-                        .OwnershipMismatch | .PendingCommitActive | .NestedNamespaceConflict { .. } => {
-                            return btm.core.RestoreOutcome.RefusedDestinationOccupied {
-                                destination_identity: dest_id.clone()
-                                current_owner_id: "concurrent_owner_change"
-                                reason: "concurrent ownership change prevented handoff revert after fork mutation"
-                            }
+                        return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                            destination_identity: dest_id.clone()
+                            current_owner_id: "prefix_conflict:$detail"
+                            reason: "nested namespace conflict detected before atomic unlink: $detail"
                         }
                     }
                 }
 
-                // 2c. Post-transition watermark verified clean: durably advance journal to
-                //     `InstallingReplacement` ONLY NOW, immediately before unlinking prior keys.
-                let installing_journal = HandoffJournalRecord { phase: .InstallingReplacement, ..journal.clone() }
-                if (try advance_handoff_journal_with_lock(
-                    dest_lock,
-                    operation_id,
-                    installing_journal,
-                    st.max_handoff_journal_bytes,
-                )) is .Err(adv_err) {
-                    if (try eval_transition_owner_marker(
-                        mut client,
-                        dest_prefix.view_of(),
-                        new_pending_bytes.view_of(),
-                        live_raw_bytes.view_of(),
-                    )) is .Ok(.Ok { .. }) {
-                        let _ = (try clear_handoff_journal_with_lock(dest_lock, operation_id)).is_ok()
-                    }
-                    fail adv_err.clone()
-                }
-
-                // 3. Clear prior user keys and install replacement under server-side atomic Lua guards.
+                // 4. Install replacement keys and commit marker under `new_unlinking_bytes` Lua guards.
                 let handoff_apply_res: Result<RestoreApplyResult, btm.core.AdapterError> = try {
-                    match unlink_owned_namespace_keys_checked(
+                    .Ok(apply_restore_and_commit_marker(
                         mut client,
+                        st.source_namespace,
+                        st.connection.db,
+                        st.unsupported_types.view_of(),
+                        initial_server_run_id,
+                        initial_source_instance_id,
+                        src_prefix.view_of(),
                         dest_prefix.view_of(),
-                        new_pending_bytes.view_of(),
-                        false,
-                    )? {
-                        .Ok { .. } => .Ok(apply_restore_and_commit_marker(
-                            mut client,
-                            st.source_namespace,
-                            st.connection.db,
-                            st.unsupported_types.view_of(),
-                            initial_server_run_id,
-                            initial_source_instance_id,
-                            src_prefix.view_of(),
-                            dest_prefix.view_of(),
-                            new_pending_bytes.view_of(),
-                            snap.records,
-                            req.restore_at_ms,
-                            req.sentinel,
-                            req.destination.ownership,
-                            fault,
-                        )?)
-                        .OwnershipLost => .Ok(.OwnershipLost)
-                        .OwnershipMismatch | .PendingCommitActive => .Ok(.OwnershipTakeover {
-                            reason: "ownership marker changed concurrently before clearing prior handoff keys"
-                        })
-                        .NestedNamespaceConflict { detail } => .Ok(.OwnershipTakeover {
-                            reason: "nested namespace conflict clearing prior handoff keys: $detail"
-                        })
-                    }
+                        new_unlinking_bytes.view_of(),
+                        snap.records,
+                        req.restore_at_ms,
+                        req.sentinel,
+                        req.destination.ownership,
+                        fault,
+                    )?)
                 } catch { err => .Err(err) }
 
                 match handoff_apply_res {
                     .Ok(.Committed { sentinel_verified }) => {
                         sentinel_ok = sentinel_verified
-                        committed_handoff_journal = .Some(installing_journal)
+                        committed_handoff_journal = .Some(transitioned_journal)
                     }
                     .Ok(.SimulatedCrash { written_keys }) => {
-                        // Intentionally leave durable `InstallingReplacement` journal on disk and
-                        // skip in-memory rollback so `reconcile_handoff_on_startup` proves real
-                        // crash recovery across process death!
+                        // Intentionally leave durable `OwnershipTransitioned` journal on disk +
+                        // `unlinking: true` in Redis marker and skip in-memory rollback so
+                        // `reconcile_handoff_on_startup` proves real crash recovery!
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "simulated_process_crash_mid_handoff"
                             reason: "simulated process crash mid-handoff after writing $written_keys replacement key(s)"
@@ -1936,8 +1917,8 @@ pub layer RedisServiceAdapter(
                         match rollback_namespace_from_journal_checked(
                             mut client,
                             dest_prefix.view_of(),
-                            new_pending_bytes.view_of(),
-                            installing_journal,
+                            new_unlinking_bytes.view_of(),
+                            transitioned_journal,
                         )? {
                             .Ok { .. } => {
                                 let _ = clear_handoff_journal_with_lock(dest_lock, operation_id)?
@@ -1958,14 +1939,11 @@ pub layer RedisServiceAdapter(
                         return btm.core.RestoreOutcome.SentinelMismatch { sentinel_key, reason }
                     }
                     .Err(err) => {
-                        // Try rolling back on current connection, falling back to a fresh Redis
-                        // connection if the original connection broke. Keep durable journal on disk
-                        // if rollback cannot complete so startup reconciliation finishes recovery!
                         let rb_res = try rollback_namespace_from_journal_checked(
                             mut client,
                             dest_prefix.view_of(),
-                            new_pending_bytes.view_of(),
-                            installing_journal,
+                            new_unlinking_bytes.view_of(),
+                            transitioned_journal,
                         )
                         match rb_res {
                             .Ok(.Ok { .. }) => {
@@ -1978,8 +1956,8 @@ pub layer RedisServiceAdapter(
                                     if (try rollback_namespace_from_journal_checked(
                                         mut fresh_c,
                                         dest_prefix.view_of(),
-                                        new_pending_bytes.view_of(),
-                                        installing_journal,
+                                        new_unlinking_bytes.view_of(),
+                                        transitioned_journal,
                                     )) is .Ok(.Ok { .. }) {
                                         let _ = (try clear_handoff_journal_with_lock(dest_lock, operation_id)).is_ok()
                                     }
@@ -2034,43 +2012,102 @@ pub layer RedisServiceAdapter(
                     owned_keys_b64.push(encode_b64(s_bs.view_of()))
                 }
 
-                // Persist a durable fresh-restore journal (phase=Claiming) bound to
-                // `(initial_server_run_id, st.connection.db, canonical_endpoint)` and exact
-                // `owned_keys_b64` BEFORE claiming Redis, enforcing `st.max_handoff_journal_bytes`
-                // across both `Claiming` and `WritingKeys` phases so oversized journals fail closed
-                // upfront without modifying Redis or writing unrecoverable files.
-                let fresh_claiming_j = FreshRestoreJournalRecord {
+                // Preflight-validate fresh-restore journal size against `st.max_handoff_journal_bytes`
+                // BEFORE writing `SERVER_IDENTITY_KEY` to Redis so upfront size-cap refusals touch
+                // neither disk nor Redis!
+                let canonical_ep = st.connection.canonical_endpoint()
+                let preflight_sid = read_redis_server_identity(mut client)? ?? "bsrv_00000000000000000000000000000000"
+                let preflight_fresh_j = FreshRestoreJournalRecord {
                     format_version: HANDOFF_JOURNAL_FORMAT_VERSION
                     operation_id: operation_id.clone()
                     destination_identity: dest_id.clone()
                     source_namespace: st.source_namespace.clone()
                     phase: .Claiming
                     target_ownership: req.destination.ownership.clone()
+                    server_id: .Some(preflight_sid)
                     server_run_id: .Some(initial_server_run_id.clone())
                     redis_db: .Some(st.connection.db)
-                    target_endpoint: .Some(st.connection.canonical_endpoint())
+                    target_endpoint: .Some(canonical_ep)
                     owned_keys_b64
+                }
+                preflight_validate_fresh_restore_journal_phases(preflight_fresh_j, st.max_handoff_journal_bytes)?
+
+                let initial_server_id = ensure_redis_server_identity(mut client)?
+                active_server_id = initial_server_id.clone()
+                let fresh_claiming_j = FreshRestoreJournalRecord {
+                    server_id: .Some(initial_server_id)
+                    ..preflight_fresh_j
                 }
                 match create_fresh_restore_journal_with_lock(dest_lock, fresh_claiming_j, st.max_handoff_journal_bytes)? {
                     .Created { .. } => ()
                     .AlreadyExists { existing_operation_id } => {
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                         fail btm.core.AdapterError.PreconditionFailed {
                             reason: "competing or unreconciled fresh restore journal '$existing_operation_id' already exists for '$dest_id'"
                         }
                     }
                 }
 
-                // Atomically claim `<dest_ns>:__btm_owner__` (`SET ... NX`) AND register `dest_prefix`
-                // in the server-side managed namespace registry via Lua EVAL, refusing any ancestor
-                // or descendant prefix overlap with active managed namespaces.
-                match eval_claim_fresh_namespace(
-                    mut client,
-                    dest_prefix.view_of(),
-                    new_pending_bytes.view_of(),
-                )? {
+                // Atomically claim `<dest_ns>:__btm_owner__` (`SET ... NX`), register `dest_prefix`
+                // in the server-side managed namespace registry, and pin `SERVER_IDENTITY_KEY`
+                // via Lua EVAL, refusing any ancestor or descendant prefix overlap.
+                // If an independent peer staging directory rotated `SERVER_IDENTITY_KEY` across an
+                // idle DB window before we claimed Redis, resync our pre-claim journal to the live
+                // `SERVER_IDENTITY_KEY` under `dest_lock` and retry immediately (zero Redis mutation).
+                let claim_outcome: Option<ClaimNamespaceResult> = .None
+                for _attempt in 0..4u64 {
+                    let claim_res = try eval_claim_fresh_namespace_with_sid(
+                        mut client,
+                        dest_prefix.view_of(),
+                        new_pending_bytes.view_of(),
+                        active_server_id,
+                    )
+                    match claim_res {
+                        .Err(claim_err) => {
+                            let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                            fail claim_err
+                        }
+                        .Ok(.ServerIdChanged { current_server_id }) => {
+                            if !is_valid_server_id_token(current_server_id) {
+                                let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                                fail btm.core.AdapterError.CorruptArtifact {
+                                    artifact_id: SERVER_IDENTITY_KEY
+                                    reason: "live Redis server identity token is malformed during claim resync"
+                                }
+                            }
+                            active_server_id = current_server_id.clone()
+                            fresh_claiming_j = FreshRestoreJournalRecord {
+                                server_id: .Some(current_server_id)
+                                ..fresh_claiming_j.clone()
+                            }
+                            if (try advance_fresh_restore_journal_with_lock(
+                                dest_lock,
+                                operation_id,
+                                fresh_claiming_j,
+                                st.max_handoff_journal_bytes,
+                            )) is .Err(adv_err) {
+                                let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                                fail adv_err
+                            }
+                        }
+                        .Ok(other) => {
+                            claim_outcome = .Some(other)
+                            break
+                        }
+                    }
+                }
+                let .Some(final_claim) = claim_outcome else {
+                    let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "EVAL claim_fresh_namespace"
+                        reason: "persistent Redis server identity rotated repeatedly before fresh namespace claim"
+                    }
+                }
+                match final_claim {
                     .Claimed => ()
                     .OwnershipLost => {
                         let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "destination namespace has ownership_lost=true"
@@ -2078,6 +2115,7 @@ pub layer RedisServiceAdapter(
                     }
                     .AlreadyOwned { current_raw } => {
                         let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                         let winner_owner = match try std.bytes.to_str(current_raw.view_of()) {
                             .Ok(txt) => match try std.json.decode<LiveOwnershipRecord>(txt) {
                                 .Ok(rec) => rec.owner.owner_id
@@ -2093,10 +2131,18 @@ pub layer RedisServiceAdapter(
                     }
                     .PrefixConflict { conflicting_prefix } => {
                         let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "prefix_conflict:$conflicting_prefix"
                             reason: "destination namespace '$dest_id' overlaps active managed namespace '$conflicting_prefix'; refusing nested or ancestor namespace restore"
+                        }
+                    }
+                    .ServerIdChanged { .. } => {
+                        let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "EVAL claim_fresh_namespace"
+                            reason: "persistent Redis server identity changed unexpectedly during claim"
                         }
                     }
                 }
@@ -2121,6 +2167,7 @@ pub layer RedisServiceAdapter(
                         false,
                     )? is .Ok { .. } {
                         let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                     }
                     return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                         destination_identity: dest_id.clone()
@@ -2133,7 +2180,7 @@ pub layer RedisServiceAdapter(
                 // BEFORE writing any user keys.
                 let fresh_writing_j = FreshRestoreJournalRecord {
                     phase: .WritingKeys
-                    ..fresh_claiming_j
+                    ..fresh_claiming_j.clone()
                 }
                 if (try advance_fresh_restore_journal_with_lock(
                     dest_lock,
@@ -2150,6 +2197,7 @@ pub layer RedisServiceAdapter(
                         false,
                     )) is .Ok(.Ok { .. }) {
                         let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                        maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                     }
                     fail adv_err
                 }
@@ -2200,8 +2248,9 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     .Ok(.SentinelMismatch { sentinel_key, reason }) => {
-                        // Atomically roll back ONLY our recorded snapshot/sentinel keys FIRST, then
-                        // remove pending marker + registry entry (preserving any foreign keys!).
+                        // Atomically roll back ONLY our recorded snapshot/sentinel keys FIRST,
+                        // demote journal to `Claiming`, then remove pending marker + registry entry
+                        // (preserving any foreign keys and surviving SIGKILL between steps!).
                         if unlink_specific_owned_keys_checked(
                             mut client,
                             dest_prefix.view_of(),
@@ -2209,6 +2258,17 @@ pub layer RedisServiceAdapter(
                             owned_logical_keys,
                             false,
                         )? is .Ok { .. } {
+                            let demoted_j = FreshRestoreJournalRecord {
+                                phase: .Claiming
+                                owned_keys_b64: []
+                                ..fresh_claiming_j.clone()
+                            }
+                            let _ = (try advance_fresh_restore_journal_with_lock(
+                                dest_lock,
+                                operation_id,
+                                demoted_j,
+                                st.max_handoff_journal_bytes,
+                            )).is_ok()
                             if eval_checked_finalize_cleanup(
                                 mut client,
                                 dest_prefix.view_of(),
@@ -2218,11 +2278,17 @@ pub layer RedisServiceAdapter(
                                 false,
                             )? is .Ok { .. } {
                                 let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                                maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                             }
                         }
                         return btm.core.RestoreOutcome.SentinelMismatch { sentinel_key, reason }
                     }
                     .Err(err) => {
+                        let demoted_j = FreshRestoreJournalRecord {
+                            phase: .Claiming
+                            owned_keys_b64: []
+                            ..fresh_claiming_j.clone()
+                        }
                         let rb_res: Result<bool, btm.core.AdapterError> = try {
                             if unlink_specific_owned_keys_checked(
                                 mut client,
@@ -2231,6 +2297,12 @@ pub layer RedisServiceAdapter(
                                 owned_logical_keys,
                                 false,
                             )? is .Ok { .. } {
+                                let _ = (try advance_fresh_restore_journal_with_lock(
+                                    dest_lock,
+                                    operation_id,
+                                    demoted_j,
+                                    st.max_handoff_journal_bytes,
+                                )).is_ok()
                                 if eval_checked_finalize_cleanup(
                                     mut client,
                                     dest_prefix.view_of(),
@@ -2250,6 +2322,7 @@ pub layer RedisServiceAdapter(
                         match rb_res {
                             .Ok(true) => {
                                 let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                                maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
                             }
                             .Ok(false) => ()
                             .Err(rb_err) => {
@@ -2263,7 +2336,13 @@ pub layer RedisServiceAdapter(
                                         owned_logical_keys,
                                         false,
                                     )) is .Ok(.Ok { .. }) {
-                                        (try eval_checked_finalize_cleanup(
+                                        let _ = (try advance_fresh_restore_journal_with_lock(
+                                            dest_lock,
+                                            operation_id,
+                                            demoted_j,
+                                            st.max_handoff_journal_bytes,
+                                        )).is_ok()
+                                        let fin = (try eval_checked_finalize_cleanup(
                                             mut fresh_c,
                                             dest_prefix.view_of(),
                                             dest_id,
@@ -2271,15 +2350,18 @@ pub layer RedisServiceAdapter(
                                             .None,
                                             false,
                                         )) is .Ok(.Ok { .. })
+                                        if fin {
+                                            let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                                            maybe_cleanup_idle_server_identity(mut fresh_c, st.staging_base_dir, .Some(active_server_id.clone()), st.connection.db)
+                                        }
+                                        fin
                                     } else {
                                         false
                                     }
                                 } else {
                                     false
                                 }
-                                if fallback_ok {
-                                    let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
-                                } else {
+                                if !fallback_ok {
                                     fail btm.core.AdapterError.TransientFailure {
                                         operation: "restore_rollback"
                                         reason: "restore failed ($err) and atomic partial-key rollback also failed ($rb_err); durable fresh-restore journal preserved for startup recovery"
@@ -2425,6 +2507,7 @@ pub layer RedisServiceAdapter(
                     if (try write_pending_tombstone_cleanup_with_lock(
                         dest_lock,
                         req.destination.ownership,
+                        active_server_id,
                         initial_server_run_id,
                         st.connection.db,
                         st.connection.canonical_endpoint(),
@@ -2747,7 +2830,7 @@ pub layer RedisServiceAdapter(
 
             // Re-verify LIVE `<ns>:__btm_owner__` in Redis BEFORE reconciling recovery records
             // or scanning/unlinking ANY key!
-            let (live_raw_bytes, live_binding_run_id): (Vec<u8>, Option<str>) = match read_live_ownership_snapshot(mut client, target_prefix.view_of())? {
+            let live_raw_bytes: Vec<u8> = match read_live_ownership_snapshot(mut client, target_prefix.view_of())? {
                 .None => {
                     let remaining = redis_scan_prefix(mut client, target_prefix.view_of())?
                     if !remaining.is_empty() {
@@ -2820,29 +2903,22 @@ pub layer RedisServiceAdapter(
                             reason: "live Redis ownership marker drifted (owner_id, resource_identity, or generation mismatch); refusing cleanup without deleting any keys"
                         }
                     }
-                    let b_run_id: Option<str> = match live_snap.record.source_binding {
-                        .Some(sb) => .Some(sb.server_run_id)
-                        .None => .None
-                    }
-                    (live_snap.raw_bytes, b_run_id)
+                    live_snap.raw_bytes
                 }
             }
 
             // Reconcile any committed on-disk recovery records (`handoff_<tag>.json` or
-            // `tombstone_cleanup_<tag>.json`) bound to this `(live_run_id, st.connection.db,
-            // canonical_endpoint / live_binding_run_id)` under `dest_lock` BEFORE deleting committed
-            // Redis ownership. If reconciliation fails or an uncommitted/unreadable/cross-DB/cross-server
-            // journal binds this destination, defer cleanup cleanly WITHOUT deleting committed ownership
-            // or touching another DB/server's journal!
+            // `tombstone_cleanup_<tag>.json`) bound to this `(live_server_id, live_run_id,
+            // st.connection.db)` under `dest_lock` BEFORE deleting committed Redis ownership.
             let live_run_id = redis_server_run_id(mut client)?
+            let live_server_id = read_redis_server_identity(mut client)?
             if reconcile_committed_recovery_records_for_cleanup_with_lock(
                 dest_lock,
                 mut client,
                 req.ownership,
+                st.connection,
+                live_server_id,
                 live_run_id,
-                st.connection.db,
-                st.connection.canonical_endpoint(),
-                live_binding_run_id,
                 st.max_handoff_journal_bytes,
                 cln_fault is .FailPendingRecoveryCleanup,
             ) is .DeferCleanup { reason } {
@@ -2917,7 +2993,9 @@ pub layer RedisServiceAdapter(
                 .Some(req.ownership.clone()),
                 true,
             )? {
-                .Ok { .. } => ()
+                .Ok { .. } => {
+                    maybe_cleanup_idle_server_identity(mut client, st.staging_base_dir, live_server_id, st.connection.db)
+                }
                 .OwnershipLost => {
                     return btm.core.CleanupOutcome.OwnershipLost {
                         record: btm.core.UnresolvedCleanupRecord {

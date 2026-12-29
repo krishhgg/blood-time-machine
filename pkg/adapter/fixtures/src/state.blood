@@ -260,6 +260,7 @@ pub struct OperationJournal {
     @std.Json(omit_empty) pub temp_marker_path: Option<str> = .None
     @std.Json(omit_empty) pub temp_marker_fid: Option<BoundFileId> = .None
     @std.Json(omit_empty) pub temp_marker_digest: Option<str> = .None
+    @std.Json(omit_empty) pub committed_temp_marker_digest: Option<str> = .None
     @std.Json(omit_empty) pub backup_dest_path: Option<str> = .None
     @std.Json(omit_empty) pub backup_marker_path: Option<str> = .None
     @std.Json(omit_empty) pub prior_dir_id: Option<BoundFileId> = .None
@@ -270,6 +271,8 @@ pub struct OperationJournal {
     @std.Json(omit_empty) pub new_ownership: Option<btm.core.OwnershipMarker> = .None
     @std.Json(omit_empty) pub hook_child_pid: Option<u64> = .None
     @std.Json(omit_empty) pub hook_child_pgid: Option<u64> = .None
+    @std.Json(omit_empty) pub hook_child_boot_id: Option<str> = .None
+    @std.Json(omit_empty) pub hook_child_starttime: Option<str> = .None
 }
 
 pub fn OperationJournal.validate(j: OperationJournal) fails { btm.core.AdapterError } {
@@ -318,6 +321,12 @@ pub fn OperationJournal.validate(j: OperationJournal) fails { btm.core.AdapterEr
             reason: "operation journal has invalid temp_marker_digest '$d'"
         }
     }
+    if j.committed_temp_marker_digest is .Some(d) && !bdev.contract.is_valid_digest(d) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.journal_id.clone()
+            reason: "operation journal has invalid committed_temp_marker_digest '$d'"
+        }
+    }
     if j.prior_sidecar is .Some(sc) {
         sc.validate()?
     }
@@ -343,6 +352,7 @@ pub enum CrashPoint {
     FailBackupDelete
     AfterCleanupJournalBeforeDelete
     AfterHookRestoreBeforeTempPopulated
+    AfterHookMarkerReplaceBeforeTempPopulated
 }
 
 /// Observable per-journal reconciliation outcome reported by `reconcile_on_startup`.
@@ -2382,17 +2392,185 @@ priv fn lookup_recorded_temp_file(
     .None
 }
 
-/// Stops any surviving `ProjectHook` child process (and its isolated process group `-pgid`)
-/// recorded in `j` and waits until the OS confirms the child has exited (`ESRCH`) BEFORE
-/// reconciling or removing any temp directory so a live hook cannot keep writing during cleanup.
-priv fn stop_surviving_hook_process(
+/// Typed outcome of verifying ownership and process-incarnation identity before stopping a
+/// recorded `ProjectHook` child process.
+@derive(Copy, Eq, Show)
+pub enum HookStopOutcome {
+    /// No hook child PID/PGID was recorded in the journal.
+    NoHookRecorded
+    /// Boot ID or process `starttime` was missing or mismatched (process already exited, host
+    /// rebooted, or PID was reused by an unrelated process): sent ZERO signals.
+    AlreadyDeadOrIncarnationMismatch
+    /// Verified exact ownership bindings AND exact live `(boot_id, starttime)` incarnation,
+    /// sent `SIGKILL` to `-pgid` (or `pid`), and confirmed exit.
+    SignaledAndExited
+}
+
+/// Verifies `Prepared`-phase `ProjectHook` ownership marker (accepting EITHER the initial pending
+/// marker matching `(temp_marker_fid, temp_marker_digest, pending_commit == true)` OR the verified
+/// marker-transition committed marker matching `(committed_temp_marker_digest, pending_commit == false)`
+/// if `SIGKILL` landed between replacing the pending marker and advancing the journal to `TempPopulated`).
+priv fn verify_prepared_project_hook_marker_and_meta(
+    state_dir: str,
     j: OperationJournal,
-) -> Result<bool, str> needs { std.sys.Process, std.sys.Clock } {
+    exp_dir_id: BoundFileId,
+    source_root: str,
+) -> Result<(BoundFileId, str), str> needs { std.sys.Fs } {
+    let .Some(new_own) = j.new_ownership else {
+        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing new_ownership binding; preserving intact")
+    }
+    if !new_own.disposable || new_own.resource_identity != j.resource_identity {
+        return .Err("Prepared ProjectHook journal '${j.journal_id}' ownership binding mismatch; preserving intact")
+    }
+    let .Some(tm_path) = j.temp_marker_path else {
+        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing temp_marker_path; preserving intact")
+    }
+    let .Some(tm_fid) = j.temp_marker_fid else {
+        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing bound temp_marker_fid; preserving intact")
+    }
+    let .Some(tm_dig) = j.temp_marker_digest else {
+        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing bound temp_marker_digest; preserving intact")
+    }
+    let norm_tm = std.path.normalize(tm_path)
+    if has_untrusted_symlink_component(norm_tm) || path_conflicts_with_source(norm_tm, source_root) {
+        return .Err("hook pending ownership marker '$norm_tm' traverses symlink or conflicts with source; preserving intact")
+    }
+    let live_tm_fid = match try stat_bound_file_id(norm_tm) {
+        .Ok(f) => f
+        .Err(err) => return .Err("hook pending ownership marker '$norm_tm' missing or unreadable ($err); preserving temp directory")
+    }
+    let live_tm_dig = match try hash_bound_regular_file(norm_tm, live_tm_fid) {
+        .Ok(d) => d
+        .Err(err) => return .Err("failed hashing hook pending ownership marker '$norm_tm' ($err); preserving temp directory")
+    }
+    let matches_pending = live_tm_fid == tm_fid && live_tm_dig == tm_dig
+    let matches_committed_transition = match j.committed_temp_marker_digest {
+        .Some(exp_comm_dig) => live_tm_dig == exp_comm_dig
+        .None => false
+    }
+    if !matches_pending && !matches_committed_transition {
+        return .Err("hook ownership marker '$norm_tm' (dev, ino) or content digest drifted from recorded pending/transition bindings; preserving temp directory")
+    }
+    let tm_bytes = match try std.sys.Fs.read(norm_tm) {
+        .Ok(b) => b
+        .Err(err) => return .Err("failed reading hook ownership marker '$norm_tm' ($err); preserving temp directory")
+    }
+    let tm_raw = match try std.text.from_utf8_slice(tm_bytes) {
+        .Ok(s) => s
+        .Err(_) => return .Err("hook ownership marker '$norm_tm' is not valid UTF-8; preserving temp directory")
+    }
+    let tm_sc = match try std.json.decode<OwnershipSidecar>(tm_raw) {
+        .Ok(sc) => sc
+        .Err(err) => return .Err("corrupt hook ownership marker '$norm_tm' ($err); preserving temp directory")
+    }
+    let expected_pending_flag = if matches_pending { true } else { false }
+    if (try tm_sc.validate()).is_err()
+        || tm_sc.pending_commit != expected_pending_flag
+        || tm_sc.ownership_lost
+        || !(tm_sc.fixture_kind is .ProjectHook)
+        || tm_sc.service_name != j.service_name
+        || tm_sc.source_identity != j.source_identity
+        || tm_sc.dir_id != exp_dir_id
+        || !tm_sc.ownership.matches(new_own)
+    {
+        return .Err("hook ownership marker '$norm_tm' failed identity/fencing verification; preserving temp directory")
+    }
+    if (try read_adapter_meta(state_dir)) is .Ok(.Some(meta)) {
+        if !(meta.fixture_kind is .ProjectHook)
+            || meta.service_name != j.service_name
+            || meta.source_namespace != j.source_identity
+        {
+            return .Err("adapter_meta fencing mismatch for Prepared ProjectHook journal '${j.journal_id}'; preserving temp directory")
+        }
+    }
+    .Ok((live_tm_fid, live_tm_dig))
+}
+
+/// Verifies ownership and fencing bindings of a `ProjectHook` journal BEFORE sending ANY OS
+/// signal to its recorded child process group so a tampered/foreign journal or replaced temp
+/// directory can never cause an unrelated process to be signaled.
+priv fn verify_journal_ownership_before_hook_signal(
+    state_dir: str,
+    j: OperationJournal,
+    source_root: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    if !(j.fixture_kind is .ProjectHook) {
+        return .Err("journal '${j.journal_id}' recorded hook PID on non-ProjectHook fixture; refusing signal")
+    }
+    if (try read_adapter_meta(state_dir)) is .Ok(.Some(meta)) {
+        if !(meta.fixture_kind is .ProjectHook)
+            || meta.service_name != j.service_name
+            || meta.source_namespace != j.source_identity
+        {
+            return .Err("adapter_meta fencing mismatch for journal '${j.journal_id}'; refusing hook signal")
+        }
+    }
+    if j.phase is .Prepared && (j.operation_kind is .FreshRestore | .OwnershipHandoff) {
+        if j.temp_dest_path is .Some(td) && j.temp_dest_dir_id is .Some(exp_dir_id) {
+            let norm_td = std.path.normalize(td)
+            if !is_btm_temp_basename(norm_td)
+                || has_untrusted_symlink_component(norm_td)
+                || path_conflicts_with_source(norm_td, source_root)
+            {
+                return .Err("hook temp directory '$norm_td' failed path/symlink check before signal; refusing signal")
+            }
+            if path_present_or_dangling(norm_td) {
+                if (try stat_bound_dir_id(norm_td)) != .Ok(exp_dir_id) {
+                    return .Err("hook temp directory '$norm_td' (dev, ino) drifted before signal; refusing signal")
+                }
+                let _ = verify_prepared_project_hook_marker_and_meta(state_dir, j, exp_dir_id, source_root)?
+            }
+        }
+    }
+    .Ok(())
+}
+
+/// Clears stale `hook_child_*` fields from a preserved journal on disk when the recorded hook
+/// incarnation is already verified dead or mismatched so subsequent reconcile passes never
+/// repeatedly probe or signal a stale PID.
+priv fn clear_stale_hook_incarnation_best_effort(
+    state_dir: str,
+    j: OperationJournal,
+    source_root: str,
+) needs { std.sys.Fs } {
+    if j.hook_child_pid.is_none()
+        && j.hook_child_pgid.is_none()
+        && j.hook_child_boot_id.is_none()
+        && j.hook_child_starttime.is_none()
+    {
+        return ()
+    }
+    let cleared = OperationJournal {
+        hook_child_pid: .None
+        hook_child_pgid: .None
+        hook_child_boot_id: .None
+        hook_child_starttime: .None
+        ..j.clone()
+    }
+    match try write_operation_journal(state_dir, cleared, source_root) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+/// Stops any surviving `ProjectHook` child process (and its isolated process group `-pgid`)
+/// recorded in `j` ONLY AFTER:
+/// 1. Rejecting invalid PID/PGID (`<= 1` or `== self_pid`) explicitly (ZERO signals sent).
+/// 2. Verifying live process-incarnation identity (`boot_id` + `starttime`) matches the journal
+///    (if missing or mismatched — process exited, rebooted, or PID reused — sends ZERO signals
+///    and returns `HookStopOutcome.AlreadyDeadOrIncarnationMismatch`!).
+/// 3. Verifying the pending restore's ownership & fencing bindings BEFORE sending any signal.
+/// 4. Re-confirming live `starttime` immediately prior to signaling `-pgid` and waiting bounded
+///    until the OS confirms exit.
+pub fn stop_surviving_hook_process(
+    state_dir: str,
+    j: OperationJournal,
+    source_root: str,
+) -> Result<HookStopOutcome, str> needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
     if j.hook_child_pid.is_none() && j.hook_child_pgid.is_none() {
-        return .Ok(false)
+        return .Ok(.NoHookRecorded)
     }
     let self_pid = std.sys.Process.pid().to_u64()
-    let signaled_any = false
 
     // 1. Validate recorded PID/PGID (never signal PID 0, PID 1, or ourselves).
     if j.hook_child_pid is .Some(pid) {
@@ -2406,10 +2584,49 @@ priv fn stop_surviving_hook_process(
         }
     }
 
-    // 2. Signal the isolated process group `-pgid` first (if recorded) using POSIX
-    //    `/bin/kill -s KILL -- -<pgid>` so both the hook leader and any background
-    //    descendants created inside `own_group: true` terminate together, without risking
-    //    signaling a reused PID in an unrelated process group.
+    // 2. Verify live process-incarnation identity (`boot_id` AND `starttime`) BEFORE sending any signal!
+    //    If boot_id or starttime is missing or mismatches (host rebooted, hook exited, or PID was
+    //    reused by an unrelated process!), treat the hook as already dead and send ZERO signals!
+    let .Some(rec_boot) = j.hook_child_boot_id else {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    let .Some(rec_start) = j.hook_child_starttime else {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    if rec_boot.is_empty() || rec_start.is_empty() {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    let .Some(live_boot) = read_host_boot_id() else {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    if live_boot != rec_boot {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    let probe_pid: u64 = match j.hook_child_pid {
+        .Some(p) => p
+        .None => match j.hook_child_pgid {
+            .Some(g) => g
+            .None => 0
+        }
+    }
+    let .Some(live_start) = read_process_starttime(probe_pid) else {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+    if live_start != rec_start {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+
+    // 3. Verify pending restore ownership & fencing bindings BEFORE sending ANY signal!
+    verify_journal_ownership_before_hook_signal(state_dir, j, source_root)?
+
+    // Re-confirm live `starttime` right before signaling to close any check-then-signal window.
+    if read_process_starttime(probe_pid) != .Some(rec_start.clone()) {
+        return .Ok(.AlreadyDeadOrIncarnationMismatch)
+    }
+
+    // 4. Signal the isolated process group `-pgid` using POSIX `/bin/kill -s KILL -- -<pgid>`
+    //    so both the hook leader and any background descendants created inside `own_group: true`
+    //    terminate together.
     if j.hook_child_pgid is .Some(pgid) {
         let kill_cmd = std.sys.Command {
             program: "/bin/kill"
@@ -2426,7 +2643,6 @@ priv fn stop_surviving_hook_process(
         }
         match kill_out.status {
             .Code { code: 0u8 } => {
-                signaled_any = true
                 // Wait bounded up to 2s until the entire process group is gone!
                 let pg_deadline = std.sys.Clock.now().saturating_add(2_000_000_000u64)
                 let pg_exited = loop (wait_ns: u64 = 5_000_000u64) {
@@ -2458,26 +2674,24 @@ priv fn stop_surviving_hook_process(
                 if !pg_exited {
                     return .Err("surviving hook process group -$pgid did not exit after SIGKILL within 2000ms; preserving temp dir and journal")
                 }
+                return .Ok(.SignaledAndExited)
             }
             _ => {
                 let err_txt = kill_out.stderr
                 if !err_txt.contains("No such process") {
                     return .Err("failed sending SIGKILL to hook process group -$pgid: ${err_txt.trim()}")
                 }
+                return .Ok(.AlreadyDeadOrIncarnationMismatch)
             }
         }
     } else if j.hook_child_pid is .Some(pid) {
-        // Fallback when only hook_child_pid was recorded (no isolated pgid):
-        // signal leader PID directly via `std.sys.Process.kill` and wait (bounded up to 2s)
-        // until `kill(pid, 0)` reports `ESRCH`.
         match try std.sys.Process.kill(pid, 9i32) {
-            .Ok(_) => {
-                signaled_any = true
-            }
+            .Ok(_) => ()
             .Err(err) => {
-                if err.code != std.os.ESRCH {
-                    return .Err("failed sending SIGKILL to surviving hook child pid=$pid: ${err.name()}")
+                if err.code == std.os.ESRCH {
+                    return .Ok(.AlreadyDeadOrIncarnationMismatch)
                 }
+                return .Err("failed sending SIGKILL to surviving hook child pid=$pid: ${err.name()}")
             }
         }
         let deadline = std.sys.Clock.now().saturating_add(2_000_000_000u64)
@@ -2500,8 +2714,9 @@ priv fn stop_surviving_hook_process(
         if !exited {
             return .Err("surviving hook child pid=$pid did not exit after SIGKILL within 2000ms; preserving temp dir and journal")
         }
+        return .Ok(.SignaledAndExited)
     }
-    .Ok(signaled_any)
+    .Ok(.NoHookRecorded)
 }
 
 /// Recursively confirms an interrupted `Prepared`-phase `ProjectHook` temp directory contains
@@ -2574,70 +2789,7 @@ priv fn verify_prepared_project_hook_temp_dir(
     if (try stat_bound_dir_id(norm)) != .Ok(exp_dir_id) {
         return .Err("hook temp directory '$norm' (dev, ino) drifted from recorded temp_dest_dir_id; preserving foreign directory")
     }
-    let .Some(new_own) = j.new_ownership else {
-        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing new_ownership binding; preserving intact")
-    }
-    if !new_own.disposable || new_own.resource_identity != j.resource_identity {
-        return .Err("Prepared ProjectHook journal '${j.journal_id}' ownership binding mismatch; preserving intact")
-    }
-    let .Some(tm_path) = j.temp_marker_path else {
-        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing temp_marker_path; preserving intact")
-    }
-    let .Some(tm_fid) = j.temp_marker_fid else {
-        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing bound temp_marker_fid; preserving intact")
-    }
-    let .Some(tm_dig) = j.temp_marker_digest else {
-        return .Err("Prepared ProjectHook journal '${j.journal_id}' is missing bound temp_marker_digest; preserving intact")
-    }
-    let norm_tm = std.path.normalize(tm_path)
-    if has_untrusted_symlink_component(norm_tm) || path_conflicts_with_source(norm_tm, source_root) {
-        return .Err("hook pending ownership marker '$norm_tm' traverses symlink or conflicts with source; preserving intact")
-    }
-    let live_tm_fid = match try stat_bound_file_id(norm_tm) {
-        .Ok(f) => f
-        .Err(err) => return .Err("hook pending ownership marker '$norm_tm' missing or unreadable ($err); preserving temp directory")
-    }
-    if live_tm_fid != tm_fid {
-        return .Err("hook pending ownership marker '$norm_tm' (dev, ino) drifted; preserving temp directory")
-    }
-    let live_tm_dig = match try hash_bound_regular_file(norm_tm, live_tm_fid) {
-        .Ok(d) => d
-        .Err(err) => return .Err("failed hashing hook pending ownership marker '$norm_tm' ($err); preserving temp directory")
-    }
-    if live_tm_dig != tm_dig {
-        return .Err("hook pending ownership marker '$norm_tm' content digest drifted; preserving temp directory")
-    }
-    let tm_bytes = match try std.sys.Fs.read(norm_tm) {
-        .Ok(b) => b
-        .Err(err) => return .Err("failed reading hook pending ownership marker '$norm_tm' ($err); preserving temp directory")
-    }
-    let tm_raw = match try std.text.from_utf8_slice(tm_bytes) {
-        .Ok(s) => s
-        .Err(_) => return .Err("hook pending ownership marker '$norm_tm' is not valid UTF-8; preserving temp directory")
-    }
-    let tm_sc = match try std.json.decode<OwnershipSidecar>(tm_raw) {
-        .Ok(sc) => sc
-        .Err(err) => return .Err("corrupt hook pending ownership marker '$norm_tm' ($err); preserving temp directory")
-    }
-    if (try tm_sc.validate()).is_err()
-        || !tm_sc.pending_commit
-        || tm_sc.ownership_lost
-        || !(tm_sc.fixture_kind is .ProjectHook)
-        || tm_sc.service_name != j.service_name
-        || tm_sc.source_identity != j.source_identity
-        || tm_sc.dir_id != exp_dir_id
-        || !tm_sc.ownership.matches(new_own)
-    {
-        return .Err("hook pending ownership marker '$norm_tm' failed identity/fencing verification; preserving temp directory")
-    }
-    if (try read_adapter_meta(state_dir)) is .Ok(.Some(meta)) {
-        if !(meta.fixture_kind is .ProjectHook)
-            || meta.service_name != j.service_name
-            || meta.source_namespace != j.source_identity
-        {
-            return .Err("adapter_meta fencing mismatch for Prepared ProjectHook journal '${j.journal_id}'; preserving temp directory")
-        }
-    }
+    let _ = verify_prepared_project_hook_marker_and_meta(state_dir, j, exp_dir_id, source_root)?
     verify_tree_only_regular_single_linked(norm, source_root, 0)?
     // Re-confirm directory (dev, ino) right before returning Ok.
     if (try stat_bound_dir_id(norm)) != .Ok(exp_dir_id) {
@@ -2726,19 +2878,25 @@ priv fn clean_recorded_temps_verified(
                         .Ok(f) => f
                         .Err(err) => return .Err("failed stating temp marker '$norm': $err")
                     }
-                    if live_fid != exp_fid {
-                        return .Err("temp marker '$norm' (dev, ino) drifted from recorded temp_marker_fid; preserving intact")
+                    let live_dig = match try hash_bound_regular_file(norm, live_fid) {
+                        .Ok(d) => d
+                        .Err(err) => return .Err("failed hashing temp marker '$norm': $err")
                     }
-                    if j.temp_marker_digest is .Some(exp_dig) {
-                        let live_dig = match try hash_bound_regular_file(norm, live_fid) {
-                            .Ok(d) => d
-                            .Err(err) => return .Err("failed hashing temp marker '$norm': $err")
+                    let pending_ok = live_fid == exp_fid
+                        && match j.temp_marker_digest {
+                            .Some(exp_dig) => live_dig == exp_dig
+                            .None => true
                         }
-                        if live_dig != exp_dig {
-                            return .Err("temp marker '$norm' content digest changed from recorded digest; preserving intact")
+                    let transition_ok = j.phase is .Prepared
+                        && j.fixture_kind is .ProjectHook
+                        && match j.committed_temp_marker_digest {
+                            .Some(exp_comm_dig) => live_dig == exp_comm_dig
+                            .None => false
                         }
+                    if !pending_ok && !transition_ok {
+                        return .Err("temp marker '$norm' (dev, ino) or content digest drifted from recorded bindings; preserving intact")
                     }
-                    match remove_if_file_id_strict(norm, exp_fid) {
+                    match remove_if_file_id_strict(norm, live_fid) {
                         .Removed => { removed += 1 }
                         .AlreadyAbsent => ()
                         .InodeMismatch { detail } | .IoFailed { detail } => {
@@ -3026,17 +3184,34 @@ priv fn reconcile_decoded_journal(
     j: OperationJournal,
     crash_point: CrashPoint,
 ) -> (ReconcileEntryStatus, Option<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { btm.core.AdapterError } {
-    // ALWAYS terminate any surviving recorded hook child process (and its isolated process group)
-    // BEFORE inspecting or removing any temp directory so a live hook cannot keep writing!
-    if stop_surviving_hook_process(j) is .Err(reason) {
-        return (
-            .NeedsManualInspection {
-                journal_id: j.journal_id.clone()
-                reason
-            },
-            .Some(j.journal_id.clone()),
-        )
+    // ALWAYS verify ownership & process-incarnation identity (`boot_id` + `starttime`) BEFORE
+    // sending any signal to a surviving recorded hook child process group!
+    let hook_stop_outcome = match stop_surviving_hook_process(state_dir, j, source_root) {
+        .Ok(out) => out
+        .Err(reason) => {
+            return (
+                .NeedsManualInspection {
+                    journal_id: j.journal_id.clone()
+                    reason
+                },
+                .Some(j.journal_id.clone()),
+            )
+        }
     }
+    let hook_dead_or_mismatched = hook_stop_outcome is .AlreadyDeadOrIncarnationMismatch | .SignaledAndExited
+    let (status, preserved_id) = reconcile_decoded_journal_body(state_dir, source_root, j, crash_point)?
+    if status is .NeedsManualInspection { .. } && hook_dead_or_mismatched {
+        clear_stale_hook_incarnation_best_effort(state_dir, j, source_root)
+    }
+    (status, preserved_id)
+}
+
+priv fn reconcile_decoded_journal_body(
+    state_dir: str,
+    source_root: str,
+    j: OperationJournal,
+    crash_point: CrashPoint,
+) -> (ReconcileEntryStatus, Option<str>) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     match j.operation_kind {
         .CaptureStaging | .FreshRestore => {
             // 1. Clean ONLY recorded, digest-verified temp paths. NEVER drop journal on failure!

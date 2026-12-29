@@ -13,6 +13,7 @@ pub struct StateFile {
     pub current_generation: u64
     pub next_op_seq: u64 = 1
     pub next_checkpoint_seq: u64 = 1
+    pub next_fork_seq: u64 = 1
     @std.Json(omit_empty) pub sqlite_identity: Option<str> = .None
     @std.Json(omit_empty) pub uploads_identity: Option<str> = .None
     @std.Json(omit_empty) pub job_queue_identity: Option<str> = .None
@@ -29,6 +30,15 @@ pub struct BoundSourceIdentities {
     pub browser_identity: Option<str> = .None
 }
 
+/// Distinguishes save vs restore engine operation journals so startup reconciliation
+/// cleans abandoned save staging/refs vs uncommitted restore forks without conflating them.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum OpKind {
+    Save
+    Restore
+}
+
 /// Lifecycle phase recorded in `<state_root>/engine_journals/<op_id>.json`.
 @derive(Copy, Eq, Show, std.Json)
 @std.Json(rename_all: "snake_case")
@@ -40,6 +50,41 @@ pub enum OpPhase {
     Thawed
     RefPinned
     Published
+    Restoring
+    RegistryCommitted
+}
+
+/// Planned disposable fork domain destination recorded durably BEFORE creating any fork
+/// directory or calling any adapter restore so startup reconciliation can deterministically
+/// discard incomplete restore forks via `CleanupMode.DiscardOwnedFork` after any crash.
+@derive(Eq, Show, std.Json)
+pub struct PlannedForkDomainEntry {
+    pub domain: str
+    pub destination_identity: str
+    pub path: str
+    pub source_identity: str
+    pub ownership: btm.core.OwnershipMarker
+}
+
+/// Validates that a fork identifier is a canonical `fk_` token strictly matching
+/// `^fk_[a-z0-9_-]{8,64}$` (single safe filename token; zero `/`, `\`, `.`, whitespace).
+pub fn is_valid_fork_id_token(raw: str) -> bool {
+    let n = raw.len()
+    if n < 11 || n > 67 || !raw.starts_with("fk_") {
+        return false
+    }
+    for i in 3..n {
+        let b = raw.byte(i)
+        let ok = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if !ok {
+            return false
+        }
+    }
+    bdev.contract.is_valid_prefixed_id(raw, "fk_")
 }
 
 /// Planned adapter staging destination recorded durably BEFORE invoking any adapter so
@@ -78,6 +123,7 @@ pub fn is_valid_op_id(op_id: str) -> bool {
 @derive(Eq, Show, std.Json)
 pub struct OperationJournal {
     pub version: u32 = ENGINE_JOURNAL_VERSION
+    pub op_kind: OpKind = .Save
     pub op_id: str
     pub checkpoint_id: bdev.contract.CheckpointId
     pub scenario_id: bdev.contract.ScenarioId
@@ -92,6 +138,29 @@ pub struct OperationJournal {
     pub planned_stagings: Vec<PlannedStagingEntry>
     @std.Json(omit_empty) pub browser_source_mirror_dir: Option<str> = .None
     @std.Json(omit_empty) pub disk_store_staging_id: Option<str> = .None
+    @std.Json(omit_empty) pub fork_id: Option<bdev.contract.ForkId> = .None
+    @std.Json(omit_empty) pub fork_dest_root: Option<str> = .None
+    pub fork_dest_root_existed: bool = false
+    pub created_dest_ancestors: Vec<str> = []
+    pub planned_fork_domains: Vec<PlannedForkDomainEntry> = []
+    @std.Json(omit_empty) pub checkpoint_lease_id: Option<str> = .None
+    @std.Json(omit_empty) pub checkpoint_lease_holder: Option<str> = .None
+}
+
+pub fn forks_root_dir(state_root: str) -> str {
+    std.path.normalize(std.path.join(state_root, "forks"))
+}
+
+pub fn fork_registry_dir(state_root: str) -> str {
+    std.path.normalize(std.path.join(forks_root_dir(state_root), "registry"))
+}
+
+pub fn fork_registry_file_path(state_root: str, fork_id: str) -> str {
+    std.path.normalize(std.path.join(fork_registry_dir(state_root), "$fork_id.json"))
+}
+
+pub fn default_fork_dest_root(state_root: str, fork_id: str) -> str {
+    std.path.normalize(std.path.join(forks_root_dir(state_root), fork_id))
 }
 
 pub fn engine_state_file_path(state_root: str) -> str {
@@ -232,7 +301,12 @@ pub fn load_engine_state(
             reason: "engine state '$path' is corrupt JSON: $err"
         }
     }
-    if st.version != ENGINE_STATE_VERSION || st.current_generation == 0 || st.next_op_seq == 0 || st.next_checkpoint_seq == 0 {
+    if st.version != ENGINE_STATE_VERSION
+        || st.current_generation == 0
+        || st.next_op_seq == 0
+        || st.next_checkpoint_seq == 0
+        || st.next_fork_seq == 0
+    {
         fail Error.ReconcileNeedsInspection {
             reason: "engine state '$path' has invalid version or zero counter"
         }
@@ -267,7 +341,8 @@ pub fn allocate_and_persist_generation(
     observed_gen_floor: u64,
 ) -> StateFile needs { std.sys.Fs } fails { Error } {
     ensure_real_dir_durable(state_root)?
-    let (base_gen, op_seq, cp_seq, prev_sq, prev_up, prev_jq, prev_br): (
+    let (base_gen, op_seq, cp_seq, fk_seq, prev_sq, prev_up, prev_jq, prev_br): (
+        u64,
         u64,
         u64,
         u64,
@@ -280,12 +355,13 @@ pub fn allocate_and_persist_generation(
             prev.current_generation,
             prev.next_op_seq,
             prev.next_checkpoint_seq,
+            prev.next_fork_seq,
             prev.sqlite_identity,
             prev.uploads_identity,
             prev.job_queue_identity,
             prev.browser_identity,
         )
-        .None => (0u64, 1u64, 1u64, .None, .None, .None, .None)
+        .None => (0u64, 1u64, 1u64, 1u64, .None, .None, .None, .None)
     }
     let merged_sq = merge_bound_identity(prev_sq, sources.sqlite_identity)
     let merged_up = merge_bound_identity(prev_up, sources.uploads_identity)
@@ -300,6 +376,7 @@ pub fn allocate_and_persist_generation(
         current_generation: new_gen
         next_op_seq: op_seq + 1u64
         next_checkpoint_seq: cp_seq + 1u64
+        next_fork_seq: fk_seq + 1u64
         sqlite_identity: merged_sq.clone()
         uploads_identity: merged_up.clone()
         job_queue_identity: merged_jq.clone()
@@ -313,6 +390,7 @@ pub fn allocate_and_persist_generation(
         current_generation: new_gen
         next_op_seq: op_seq
         next_checkpoint_seq: cp_seq
+        next_fork_seq: fk_seq
         sqlite_identity: merged_sq
         uploads_identity: merged_up
         job_queue_identity: merged_jq

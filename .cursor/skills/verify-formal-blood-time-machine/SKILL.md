@@ -21,7 +21,7 @@ Run this skill before opening or updating any pull request that touches:
 Check whether covered files changed after the recorded sync commit:
 
 ```sh
-git diff --stat c13759eb8aa9626222ac77d5d3ca7331d4942db0..HEAD -- \
+git diff --stat fff2e73fb74a96bd2c8c2b113e9cff2d116efc56..HEAD -- \
   pkg/core/src/checkpoint_sm.blood \
   pkg/core/src/fork_verify_sm.blood \
   pkg/core/src/workspace_mutation_sm.blood \
@@ -88,7 +88,7 @@ BLOOD_NO_VERDICT_CACHE=1 blood test --show-output \
 ## Coverage record and sync commit
 
 - **Pinned Blood toolchain:** `blood 0.0.23` (`pkg/verify` `0.1.0` locked in `package.lock`)
-- **Synchronized implementation commit:** `c13759eb8aa9626222ac77d5d3ca7331d4942db0`
+- **Synchronized implementation commit:** `fff2e73fb74a96bd2c8c2b113e9cff2d116efc56`
 
 | Covered production file | Covered types and functions | Formal proof suite | Exact metrics (`Proof.Proved`) |
 | --- | --- | --- | --- |

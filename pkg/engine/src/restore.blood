@@ -1,0 +1,2919 @@
+namespace btm.engine
+
+/// Deterministic fault-injection points used ONLY by `pkg/engine` crash-recovery tests
+/// (`restore_checkpoint` always runs with `.None`).
+@derive(Copy, Eq, Show)
+pub enum RestoreStageHook {
+    None
+    AbortAfterJournalBeforeDomainRestore
+    AbortAfterWorkspaceBeforeSqlite
+    AbortAfterAllDomainsBeforeRegistryCommit
+    AbortAfterRegistryCommitBeforeJournalRetire
+}
+
+/// Requested code materialization strategy for `restore_checkpoint`.
+@derive(Eq, Show)
+pub enum RestoreModeRequest {
+    CurrentCode
+    OriginalCode
+    Revision { rev: str }
+}
+
+/// Request parameters for executing an end-to-end checkpoint restore into a disposable fork.
+@derive(Eq, Show)
+pub struct RestoreRequest {
+    pub cwd: str
+    pub target: str
+    pub mode: RestoreModeRequest = .CurrentCode
+    pub dest_override: Option<str> = .None
+    pub allow_migrations: bool = false
+    pub config_path: Option<str> = .None
+    pub state_root_override: Option<str> = .None
+    pub lock_timeout_ms: u64 = DEFAULT_ENGINE_LOCK_TIMEOUT_MS
+}
+
+/// Explicit schema verification outcome included in `RestoreResult` and CLI JSON output.
+@derive(Eq, Show, std.Json)
+pub struct SchemaVerificationReport {
+    pub status: str
+    pub basis: str
+    @std.Json(omit_empty) pub checkpoint_schema_fingerprint: Option<str> = .None
+    @std.Json(omit_empty) pub expected_schema_fingerprint: Option<str> = .None
+    @std.Json(omit_empty) pub restored_schema_fingerprint: Option<str> = .None
+    @std.Json(omit_empty) pub checkpoint_migration_version: Option<str> = .None
+    @std.Json(omit_empty) pub configured_migration_version: Option<str> = .None
+}
+
+/// Result of executing one read-only `DataProbeSpec` against the restored disposable copy.
+@derive(Eq, Show, std.Json)
+pub struct DataProbeResult {
+    pub probe_id: str
+    pub domain: str
+    pub target: str
+    pub expected: str
+    pub observed: str
+    pub passed: bool
+    pub detail: str
+}
+
+/// Browser record, account, route, and redaction validation report on a restored fork.
+@derive(Eq, Show, std.Json)
+pub struct BrowserRestoreValidation {
+    pub profile_name: str
+    pub destination_identity: str
+    pub expected_storage_digest: str
+    pub actual_storage_digest: str
+    pub account_label: str
+    pub restored_route: str
+    pub redacted: bool
+    pub verified: bool
+    pub detail: str
+}
+
+/// Structured result emitted on a verified disposable checkpoint restore.
+@derive(Eq, Show, std.Json)
+pub struct RestoreResult {
+    pub project_id: str
+    pub fork_id: bdev.contract.ForkId
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub scenario_id: bdev.contract.ScenarioId
+    pub scenario_name: str
+    pub scenario_version: u64
+    pub code_mode: RestoreCodeMode
+    pub code_revision: str
+    pub workspace_materialized: bool
+    pub dest_root: str
+    pub bindings_path: str
+    pub registry_path: str
+    pub target_identity: str
+    pub worktree_id: bdev.contract.WorktreeId
+    pub generation: u64
+    pub restored_domains: Vec<str>
+    pub bindings: ForkBindings
+    pub schema_verification: SchemaVerificationReport
+    pub probe_results: Vec<DataProbeResult>
+    @std.Json(omit_empty) pub browser_validation: Option<BrowserRestoreValidation> = .None
+    pub state_root: str
+}
+
+/// Request parameters for safely discarding an owned registered fork via `CleanupMode.DiscardOwnedFork`.
+@derive(Eq, Show)
+pub struct DiscardForkRequest {
+    pub cwd: str
+    pub fork_id: str
+    pub config_path: Option<str> = .None
+    pub state_root_override: Option<str> = .None
+    pub lock_timeout_ms: u64 = DEFAULT_ENGINE_LOCK_TIMEOUT_MS
+}
+
+/// Structured result emitted when discarding a centrally registered disposable fork.
+@derive(Eq, Show, std.Json)
+pub struct DiscardForkResult {
+    pub fork_id: bdev.contract.ForkId
+    pub checkpoint_id: bdev.contract.CheckpointId
+    pub dest_root: str
+    pub status: ForkRegistryStatus
+    pub cleaned_domains: Vec<str>
+    pub generation: u64
+}
+
+priv fn make_fork_id(
+    project_id: str,
+    cp_id: bdev.contract.CheckpointId,
+    generation: u64,
+    fk_seq: u64,
+    created_at_ms: u64,
+) -> bdev.contract.ForkId fails { Error } {
+    let raw_hash = btm.core.sha256_str_digest(
+        "btm.fork_id.v1|$project_id|${cp_id.value}|$generation|$fk_seq|$created_at_ms",
+    )
+    let raw_id = "fk_${raw_hash[7..23]}_${fk_seq}"
+    if !is_valid_fork_id_token(raw_id) {
+        fail Error.RestoreFailed {
+            reason: "generated fork_id '$raw_id' failed strict token validation"
+            retryable: false
+        }
+    }
+    try {
+        bdev.contract.ForkId.from_str(raw_id)?
+    } catch {
+        err => fail Error.RestoreFailed {
+            reason: "failed constructing canonical fork_id '$raw_id': $err"
+            retryable: false
+        }
+    }
+}
+
+priv fn make_fork_dest(
+    kind: btm.core.DisposableResourceKind,
+    dest_id: str,
+    source_id: str,
+    op_id: str,
+    fork_id: bdev.contract.ForkId,
+    generation: u64,
+) -> btm.core.DisposableDestination {
+    btm.core.DisposableDestination {
+        resource_kind: kind
+        destination_identity: dest_id.clone()
+        source_identity: source_id.clone()
+        disposable: true
+        isolated_from_source: true
+        ownership: btm.core.OwnershipMarker {
+            disposable: true
+            owner: btm.core.ResourceOwner {
+                owner_id: "btm_engine"
+                run_id: bdev.contract.RunId { value: "run_$op_id" }
+                fork_id: .Some(fork_id.clone())
+            }
+            resource_kind: kind
+            resource_identity: dest_id.clone()
+            generation
+        }
+    }
+}
+
+priv fn sanitize_sqlite_filename_stem(logical_name: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(logical_name.len())
+    for i in 0..logical_name.len() {
+        let b = logical_name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let stem = out.to_str() ?? "primary"
+    if stem.is_empty() || stem.len() > 64 { "primary" } else { stem }
+}
+
+priv fn try_remove_empty_dir_safe(dir_path: str) needs { std.sys.Fs } {
+    if btm.adapter.workspace.has_untrusted_symlink_component(dir_path)
+        || btm.adapter.workspace.is_symlink_path(dir_path)
+    {
+        return
+    }
+    if (try std.sys.Fs.lstat(dir_path)) is .Ok(st) && (st.kind is .Dir) {
+        if (try std.sys.Fs.list(dir_path)) is .Ok(entries) && entries.is_empty() {
+            match try std.sys.Fs.remove(dir_path) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+/// Collects non-existent ancestor directories strictly above `dest_root` (stopping at the
+/// first existing parent, `/`, `state_root`, or `<state_root>/forks`) in outermost-to-innermost
+/// order so rollback/reconcile removes ONLY newly created empty parent dirs for nested `--dest`.
+priv fn collect_missing_ancestor_dirs(
+    dest_root: str,
+    state_root: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let rev_missing: Vec<str> = []
+    let forks_dir = canonicalize_on_disk_path(forks_root_dir(state_root))
+    let sr_canon = canonicalize_on_disk_path(state_root)
+    let cur = std.path.normalize(dest_root)
+    loop {
+        let .Ok(parent_raw) = try std.path.parent(cur) else {
+            break
+        }
+        let parent = std.path.normalize(parent_raw)
+        if parent.is_empty() || parent == cur || parent == "/" {
+            break
+        }
+        if paths_overlap_ci(parent, sr_canon) && (parent == sr_canon || parent == forks_dir) {
+            break
+        }
+        if path_exists_any(parent) {
+            break
+        }
+        rev_missing.push(parent.clone())
+        cur = parent
+    }
+    let ordered: Vec<str> = []
+    let i = rev_missing.len()
+    while i > 0 {
+        i -= 1
+        ordered.push(rev_missing[i].clone())
+    }
+    ordered
+}
+
+/// Two-phase safe shell cleanup:
+/// 1. Preflight (zero deletions): verifies `dest_root` is not a symlink, verifies `bindings.json`
+///    (if present) strictly belongs to `(expected_fork_id, expected_checkpoint_id)`, verifies NO
+///    unexpected foreign entry exists in `dest_root`, and verifies `<dest_root>/sqlite` (if
+///    `had_sqlite_domain` and present) is an empty real directory. Fails closed immediately
+///    without deleting anything if any foreign file or non-empty directory remains!
+/// 2. Delete: removes verified owned `bindings.json`, atomic temp files, empty `sqlite/` (only
+///    when `had_sqlite_domain`), empty `dest_root` (only when `!dest_root_existed`), and newly
+///    created empty `created_dest_ancestors` (innermost first).
+priv fn cleanup_fork_root_shell_safe(
+    dest_root: str,
+    dest_root_existed: bool,
+    expected_fork_id: bdev.contract.ForkId,
+    expected_checkpoint_id: bdev.contract.CheckpointId,
+    had_sqlite_domain: bool,
+    created_dest_ancestors: Vec<str>,
+    fail_as_reconcile: bool,
+) needs { std.sys.Fs } fails { Error } {
+    if btm.adapter.workspace.has_untrusted_symlink_component(dest_root)
+        || btm.adapter.workspace.is_symlink_path(dest_root)
+    {
+        let msg = "fork dest_root '$dest_root' traverses or targets a symbolic link"
+        if fail_as_reconcile {
+            fail Error.ReconcileNeedsInspection { reason: msg }
+        }
+        fail Error.PreconditionFailed { reason: msg }
+    }
+    if !path_exists_any(dest_root) {
+        if !dest_root_existed {
+            let idx = created_dest_ancestors.len()
+            while idx > 0 {
+                idx -= 1
+                try_remove_empty_dir_safe(created_dest_ancestors[idx])
+            }
+        }
+        return
+    }
+
+    // Phase 1 (Preflight — zero mutations): verify bindings.json ownership + absence of foreign entries!
+    let bindings_owned = verify_bindings_file_owned_if_present(
+        dest_root,
+        expected_fork_id,
+        expected_checkpoint_id,
+        fail_as_reconcile,
+    )?
+
+    let entries = match try std.sys.Fs.list(dest_root) {
+        .Ok(es) => es
+        .Err(err) => {
+            let msg = "failed listing fork dest_root '$dest_root': $err"
+            if fail_as_reconcile {
+                fail Error.ReconcileNeedsInspection { reason: msg }
+            }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+    }
+    let owned_tmps: Vec<str> = []
+    let has_sqlite_dir = false
+    for e in entries {
+        if e.name == FORK_BINDINGS_FILENAME {
+            if !bindings_owned {
+                let msg = "unexpected unverified bindings.json in '$dest_root'"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+        } else if e.name == "sqlite" && had_sqlite_domain {
+            let sq_dir = std.path.normalize(std.path.join(dest_root, "sqlite"))
+            if btm.adapter.workspace.has_untrusted_symlink_component(sq_dir)
+                || btm.adapter.workspace.is_symlink_path(sq_dir)
+            {
+                let msg = "fork sqlite directory '$sq_dir' is a symbolic link; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            let sq_st = match try std.sys.Fs.lstat(sq_dir) {
+                .Ok(st) => st
+                .Err(err) => {
+                    let msg = "failed stating fork sqlite directory '$sq_dir': $err"
+                    if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                    fail Error.PreconditionFailed { reason: msg }
+                }
+            }
+            if !(sq_st.kind is .Dir) {
+                let msg = "fork sqlite path '$sq_dir' is not a directory; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            let sq_children = match try std.sys.Fs.list(sq_dir) {
+                .Ok(cs) => cs
+                .Err(err) => {
+                    let msg = "failed listing fork sqlite directory '$sq_dir': $err"
+                    if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                    fail Error.PreconditionFailed { reason: msg }
+                }
+            }
+            if !sq_children.is_empty() {
+                let msg = "fork sqlite directory '$sq_dir' still contains ${sq_children.len()} unexpected entry(s) (first: '${sq_children[0].name}'); preserving untouched for manual inspection"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            has_sqlite_dir = true
+        } else if btm.store.parse_atomic_blood_tmp_leaf(e.name).is_some() {
+            let tmp_p = std.path.normalize(std.path.join(dest_root, e.name))
+            if (try std.sys.Fs.lstat(tmp_p)) is .Ok(tst) && (tst.kind is .File) && tst.nlink == 1 {
+                owned_tmps.push(tmp_p)
+            } else {
+                let msg = "unexpected non-regular or multi-linked temp entry '${e.name}' in '$dest_root'; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+        } else {
+            let msg = "fork dest_root '$dest_root' still contains unexpected entry '${e.name}'; preserving untouched for manual inspection"
+            if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+    }
+
+    // Phase 2 (Verified deletions only):
+    if bindings_owned {
+        let bindings_p = fork_bindings_file_path(dest_root)
+        match try std.sys.Fs.remove_os(std.path.OsPath.from_str(bindings_p)) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing fork bindings file '$bindings_p': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+    }
+    for tmp_p in owned_tmps {
+        match try std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_p)) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing atomic temp file '$tmp_p': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+    }
+    if has_sqlite_dir {
+        let sq_dir = std.path.normalize(std.path.join(dest_root, "sqlite"))
+        match try std.sys.Fs.remove(sq_dir) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing empty fork sqlite dir '$sq_dir': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+    }
+    if !dest_root_existed {
+        match try std.sys.Fs.remove(dest_root) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing empty fork dest_root '$dest_root': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+        let idx = created_dest_ancestors.len()
+        while idx > 0 {
+            idx -= 1
+            let anc = created_dest_ancestors[idx]
+            if btm.adapter.workspace.has_untrusted_symlink_component(anc)
+                || btm.adapter.workspace.is_symlink_path(anc)
+            {
+                break
+            }
+            match try std.sys.Fs.list(anc) {
+                .Ok(rem) if rem.is_empty() => match try std.sys.Fs.remove(anc) {
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+                _ => break
+            }
+        }
+    }
+}
+
+priv fn describe_restore_refusal(domain: str, out: btm.core.RestoreOutcome) -> Error {
+    match out {
+        .Restored { .. } => Error.RestoreFailed {
+            reason: "internal error: unexpected Restored in refusal formatter for $domain"
+            retryable: false
+        }
+        .RefusedNotDisposable { destination_identity, reason } => Error.PreconditionFailed {
+            reason: "$domain refused non-disposable destination '$destination_identity': $reason"
+        }
+        .RefusedTargetMismatch { expected, actual } => Error.PreconditionFailed {
+            reason: "$domain target mismatch: expected '$expected', got '$actual'"
+        }
+        .RefusedDestinationOccupied { destination_identity, current_owner_id, reason } => Error.PreconditionFailed {
+            reason: "$domain destination '$destination_identity' is occupied by '$current_owner_id': $reason"
+        }
+        .RefusedOwnershipLost { destination_identity, reason } => Error.PreconditionFailed {
+            reason: "$domain ownership lost on '$destination_identity': $reason"
+        }
+        .RefusedMigrationRequired { current_schema, artifact_schema, reason } => Error.SchemaDrift {
+            expected_schema: current_schema.clone()
+            checkpoint_schema: artifact_schema.clone()
+            basis: "live_source"
+            reason: "$domain schema mismatch (current='$current_schema', checkpoint='$artifact_schema'): $reason; re-run with --original-code, --revision <rev>, or --allow-migrations (Phase 5A-1c)"
+        }
+        .MissingSchemaEvidence { artifact_id, reason } => Error.PreconditionFailed {
+            reason: "$domain missing schema evidence for '$artifact_id': $reason"
+        }
+        .IntegrityFailed { artifact_id, reason } => Error.PreconditionFailed {
+            reason: "$domain artifact '$artifact_id' failed integrity verification: $reason"
+        }
+        .SentinelMismatch { sentinel_key, reason } => Error.PreconditionFailed {
+            reason: "$domain isolation sentinel '$sentinel_key' verification failed: $reason"
+        }
+    }
+}
+
+priv const U64_MAX_DIV_10: u64 = 1844674407370955161u64
+priv const U64_MAX_MOD_10: u64 = 5u64
+
+/// Overflow-safe unsigned decimal parser returning `.None` on non-digits or values > `u64::MAX`.
+pub fn parse_u64_decimal(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        let d = (b - '0').to_u64()
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+            return .None
+        }
+        acc = acc * 10u64 + d
+    }
+    .Some(acc)
+}
+
+/// Parses safe read-only `SELECT COUNT(*) FROM <table>` SQL probe targets (case-insensitive,
+/// optional quotes and trailing semicolon; rejects WHERE/JOIN/extra clauses fail-closed).
+priv fn extract_select_count_table(raw: str) -> Option<str> {
+    let norm = std.bytes.Bytes.with_capacity(raw.len())
+    let prev_ws = true
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !prev_ws {
+                norm.push_byte(' ')
+                prev_ws = true
+            }
+        } else {
+            norm.push_byte(b)
+            prev_ws = false
+        }
+    }
+    let collapsed = (norm.to_str() ?? "").trim()
+    let trimmed = if collapsed.ends_with(";") {
+        collapsed[0..(collapsed.len() - 1)].trim()
+    } else {
+        collapsed
+    }
+    let low = ascii_lower(trimmed)
+    let rest_opt: Option<str> = if low.starts_with("select count(*) from ") {
+        .Some(trimmed[21..trimmed.len()].trim())
+    } else if low.starts_with("select count( * ) from ") {
+        .Some(trimmed[23..trimmed.len()].trim())
+    } else {
+        .None
+    }
+    let .Some(rest) = rest_opt else {
+        return .None
+    }
+    if rest.is_empty() || rest.contains(" ") {
+        return .None
+    }
+    let unquoted = if rest.len() >= 2 {
+        let first = rest.byte(0)
+        let last = rest.byte(rest.len() - 1)
+        if (first == '"' && last == '"')
+            || (first == '`' && last == '`')
+            || (first == '[' && last == ']')
+        {
+            rest[1..(rest.len() - 1)].clone()
+        } else {
+            rest
+        }
+    } else {
+        rest
+    }
+    if unquoted.is_empty() { .None } else { .Some(unquoted) }
+}
+
+priv fn evaluate_sqlite_probe(
+    sqlite_dest_path: str,
+    probe: btm.core.DataProbeSpec,
+) -> DataProbeResult needs { btm.adapter.sqlite_ffi.SqliteEngine } {
+    let conn_res = try btm.adapter.sqlite_ffi.SqliteEngine.open(sqlite_dest_path, .ReadOnlyWalSafe, 50i32)
+    let .Ok(conn) = conn_res else {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "open_failed"
+            passed: false
+            detail: "failed opening restored disposable SQLite DB read-only for probe '${probe.probe_id}'"
+        }
+    }
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+
+    let tables_res = try btm.adapter.sqlite_ffi.SqliteEngine.list_user_tables(conn)
+    let .Ok(tables) = tables_res else {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "list_tables_failed"
+            passed: false
+            detail: "failed listing tables in restored disposable SQLite DB for probe '${probe.probe_id}'"
+        }
+    }
+
+    // Row lookup syntax: `row:<table_name>:<pk>`
+    if probe.target.starts_with("row:") {
+        let rest = probe.target[4..probe.target.len()].clone()
+        let colon_pos = match try rest.find(":") {
+            .Ok(p) => p
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: probe.expected.clone()
+                observed: "invalid_target"
+                passed: false
+                detail: "row probe target '${probe.target}' must have format 'row:<table>:<pk>'"
+            }
+        }
+        let tbl = rest[0..colon_pos].clone()
+        let want_pk = rest[(colon_pos + 1)..rest.len()].clone()
+        if !tables.contains(tbl) {
+            let absent_ok = probe.expected == "absent"
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: probe.expected.clone()
+                observed: "table_missing"
+                passed: absent_ok
+                detail: if absent_ok { "table '$tbl' absent as expected" } else { "table '$tbl' not found in restored SQLite DB" }
+            }
+        }
+        let rows_res = try btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(conn, tbl)
+        let .Ok(rows) = rows_res else {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: probe.expected.clone()
+                observed: "snapshot_failed"
+                passed: false
+                detail: "failed snapshotting rows of table '$tbl'"
+            }
+        }
+        let want_int_pk = "[\"I:$want_pk\"]"
+        let want_txt_pk = "[${std.json.encode("T:$want_pk")}]"
+        let found: Option<str> = for r in rows {
+            if r.pk == want_pk || r.pk == want_int_pk || r.pk == want_txt_pk {
+                break .Some(r.row_repr.clone())
+            }
+        } else {
+            .None
+        }
+        match found {
+            .None => {
+                let ok = probe.expected == "absent"
+                return DataProbeResult {
+                    probe_id: probe.probe_id.clone()
+                    domain: probe.domain.clone()
+                    target: probe.target.clone()
+                    expected: probe.expected.clone()
+                    observed: "absent"
+                    passed: ok
+                    detail: if ok { "row '$want_pk' absent in '$tbl'" } else { "row '$want_pk' not found in table '$tbl'" }
+                }
+            }
+            .Some(repr) => {
+                let ok = if probe.expected == "exists" {
+                    true
+                } else if probe.expected == "absent" {
+                    false
+                } else {
+                    repr == probe.expected || repr.contains(probe.expected)
+                }
+                return DataProbeResult {
+                    probe_id: probe.probe_id.clone()
+                    domain: probe.domain.clone()
+                    target: probe.target.clone()
+                    expected: probe.expected.clone()
+                    observed: if ok { "matched" } else { "mismatch" }
+                    passed: ok
+                    detail: if ok {
+                        "row '$want_pk' in '$tbl' satisfied expectation"
+                    } else {
+                        "row '$want_pk' in '$tbl' did not satisfy expectation '${probe.expected}'"
+                    }
+                }
+            }
+        }
+    }
+
+    // Table probe syntax: `table:<name>`, `SELECT COUNT(*) FROM <name>`, or `<name>`
+    let tbl_name = if probe.target.starts_with("table:") {
+        probe.target[6..probe.target.len()].clone()
+    } else if extract_select_count_table(probe.target) is .Some(sql_tbl) {
+        sql_tbl
+    } else {
+        probe.target.clone()
+    }
+    if !tables.contains(tbl_name) {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "table_missing"
+            passed: false
+            detail: "table '$tbl_name' not found in restored SQLite DB"
+        }
+    }
+    if probe.expected == "exists" {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "exists"
+            passed: true
+            detail: "table '$tbl_name' exists in restored SQLite DB"
+        }
+    }
+    let rows_res = try btm.adapter.sqlite_ffi.SqliteEngine.snapshot_table_rows(conn, tbl_name)
+    let .Ok(rows) = rows_res else {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "snapshot_failed"
+            passed: false
+            detail: "failed snapshotting rows of table '$tbl_name'"
+        }
+    }
+    let count = rows.len()
+    let exp = probe.expected
+    if exp == "non_empty" {
+        let ok = count > 0
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: "count=$count"
+            passed: ok
+            detail: if ok { "table '$tbl_name' has $count row(s)" } else { "table '$tbl_name' is empty (expected non_empty)" }
+        }
+    }
+    if exp == "empty" {
+        let ok = count == 0
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: "count=$count"
+            passed: ok
+            detail: if ok { "table '$tbl_name' is empty" } else { "table '$tbl_name' has $count row(s) (expected empty)" }
+        }
+    }
+    if exp.starts_with("count=") || exp.starts_with("rows=") {
+        let pfx_len: u64 = if exp.starts_with("count=") { 6u64 } else { 5u64 }
+        if parse_u64_decimal(exp[pfx_len..exp.len()].clone()) is .Some(want) {
+            let ok = count == want
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "count=$count"
+                passed: ok
+                detail: if ok {
+                    "table '$tbl_name' row count $count matches expected $want"
+                } else {
+                    "table '$tbl_name' row count $count != expected $want"
+                }
+            }
+        }
+    }
+    if exp.starts_with("min_count=") || exp.starts_with("min_rows=") {
+        let pfx_len: u64 = if exp.starts_with("min_count=") { 10u64 } else { 9u64 }
+        if parse_u64_decimal(exp[pfx_len..exp.len()].clone()) is .Some(want_min) {
+            let ok = count >= want_min
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "count=$count"
+                passed: ok
+                detail: if ok {
+                    "table '$tbl_name' row count $count >= $want_min"
+                } else {
+                    "table '$tbl_name' row count $count < minimum $want_min"
+                }
+            }
+        }
+    }
+    if exp.starts_with("contains:") {
+        let needle = exp[9..exp.len()].clone()
+        let found = for r in rows {
+            if r.pk.contains(needle) || r.row_repr.contains(needle) {
+                break true
+            }
+        } else {
+            false
+        }
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if found { "found" } else { "not_found" }
+            passed: found
+            detail: if found {
+                "table '$tbl_name' contains matching row"
+            } else {
+                "table '$tbl_name' did not contain expected substring '$needle'"
+            }
+        }
+    }
+    if parse_u64_decimal(exp) is .Some(want) {
+        let ok = count == want
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: "$count"
+            passed: ok
+            detail: if ok {
+                "table '$tbl_name' row count $count matches expected $want"
+            } else {
+                "table '$tbl_name' row count $count != expected $want"
+            }
+        }
+    }
+    DataProbeResult {
+        probe_id: probe.probe_id.clone()
+        domain: probe.domain.clone()
+        target: probe.target.clone()
+        expected: exp.clone()
+        observed: "count=$count"
+        passed: false
+        detail: "unsupported SQLite probe expectation '$exp' on table '$tbl_name'"
+    }
+}
+
+priv fn is_valid_sha256_hex_64(raw: str) -> bool {
+    if raw.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = raw.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_subslice(haystack: Vec<u8>, needle: Vec<u8>) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    for start in 0..=limit {
+        let all_match = for j in 0..needle.len() {
+            if haystack[start + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            return true
+        }
+    }
+    false
+}
+
+priv fn evaluate_file_probe(
+    base_dir: str,
+    probe: btm.core.DataProbeSpec,
+) -> DataProbeResult needs { std.sys.Fs } {
+    if !btm.core.is_safe_relative_artifact_path(probe.target) {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "unsafe_path"
+            passed: false
+            detail: "probe '${probe.probe_id}' target '${probe.target}' is not a safe relative path"
+        }
+    }
+    let full = std.path.normalize(std.path.join(base_dir, probe.target))
+    if btm.adapter.workspace.has_untrusted_symlink_component(full)
+        || btm.adapter.workspace.is_symlink_path(full)
+    {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "symlink_refused"
+            passed: false
+            detail: "probe '${probe.probe_id}' target '${probe.target}' traverses or targets a symbolic link"
+        }
+    }
+    let exists = path_exists_regular_file(full)
+    let exp = probe.expected
+
+    if exp == "present" || exp == "exists" {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if exists { "exists" } else { "absent" }
+            passed: exists
+            detail: if exists {
+                "path '${probe.target}' in ${probe.domain} exists"
+            } else {
+                "path '${probe.target}' in ${probe.domain} does not exist"
+            }
+        }
+    }
+    if exp == "absent" {
+        let is_absent = !path_exists_any(full)
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if is_absent { "absent" } else { "present" }
+            passed: is_absent
+            detail: if is_absent {
+                "path '${probe.target}' in ${probe.domain} is absent as expected"
+            } else {
+                "path '${probe.target}' in ${probe.domain} exists (expected absent)"
+            }
+        }
+    }
+    if exp.starts_with("sha256:") {
+        let want_hex = exp[7..exp.len()].clone()
+        if !is_valid_sha256_hex_64(want_hex) {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' sha256 expectation '$exp' must be 'sha256:<64-hex>'"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $exp)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for sha256 probe"
+            }
+        }
+        let actual = btm.core.sha256_hex_digest(raw)
+        let want_norm = "sha256:${ascii_lower(want_hex)}"
+        let ok = actual == want_norm
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: actual.clone()
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} matched digest $want_norm"
+            } else {
+                "path '${probe.target}' in ${probe.domain} digest '$actual' != expected '$want_norm'"
+            }
+        }
+    }
+    if exp.starts_with("contains:") {
+        let needle_str = exp[9..exp.len()].clone()
+        if needle_str.is_empty() {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' contains expectation must be non-empty"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $exp)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for contains probe"
+            }
+        }
+        let ok = bytes_contains_subslice(raw, std.bytes.of_str(needle_str))
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if ok { "found" } else { "not_found" }
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} contained expected substring"
+            } else {
+                "path '${probe.target}' in ${probe.domain} did not contain expected substring"
+            }
+        }
+    }
+    if exp.starts_with("exact:") {
+        let want_text = exp[6..exp.len()].clone()
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected exact match)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for exact probe"
+            }
+        }
+        let ok = raw == std.bytes.of_str(want_text)
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if ok { "matched" } else { "mismatch" }
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} matched exact content"
+            } else {
+                "path '${probe.target}' in ${probe.domain} did not match exact expected content"
+            }
+        }
+    }
+    if exp.starts_with("bytes:") {
+        let size_str = exp[6..exp.len()].clone()
+        let .Some(want_bytes) = parse_u64_decimal(size_str) else {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' bytes expectation '$exp' is not a valid u64 byte length"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $want_bytes bytes)"
+            }
+        }
+        let actual_len = match try std.sys.Fs.lstat(full) {
+            .Ok(st) => st.len
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "stat_failed"
+                passed: false
+                detail: "failed stating '${probe.target}' in ${probe.domain}"
+            }
+        }
+        let ok = actual_len == want_bytes
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: "bytes:$actual_len"
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} byte length $actual_len matched expected $want_bytes"
+            } else {
+                "path '${probe.target}' in ${probe.domain} byte length $actual_len != expected $want_bytes"
+            }
+        }
+    }
+
+    DataProbeResult {
+        probe_id: probe.probe_id.clone()
+        domain: probe.domain.clone()
+        target: probe.target.clone()
+        expected: exp.clone()
+        observed: "unsupported_expectation"
+        passed: false
+        detail: "unsupported ${probe.domain} probe expectation '$exp'; expected present, exists, absent, sha256:<64-hex>, contains:<text>, exact:<text>, or bytes:<u64>"
+    }
+}
+
+priv fn evaluate_data_probes(
+    probes: Vec<btm.core.DataProbeSpec>,
+    sqlite_dest_opt: Option<str>,
+    uploads_dest_opt: Option<str>,
+    workspace_path: str,
+) -> Vec<DataProbeResult> needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let results: Vec<DataProbeResult> = []
+    for probe in probes {
+        if probe.domain == "sqlite" {
+            let .Some(sq_path) = sqlite_dest_opt else {
+                results.push(DataProbeResult {
+                    probe_id: probe.probe_id.clone()
+                    domain: probe.domain.clone()
+                    target: probe.target.clone()
+                    expected: probe.expected.clone()
+                    observed: "no_sqlite_restored"
+                    passed: false
+                    detail: "SQLite probe '${probe.probe_id}' failed because no SQLite artifact was restored"
+                })
+                continue
+            }
+            results.push(evaluate_sqlite_probe(sq_path, probe))
+        } else if probe.domain == "uploads" || probe.domain == "workspace" {
+            let base_dir = if probe.domain == "uploads" {
+                let .Some(u) = uploads_dest_opt else {
+                    results.push(DataProbeResult {
+                        probe_id: probe.probe_id.clone()
+                        domain: probe.domain.clone()
+                        target: probe.target.clone()
+                        expected: probe.expected.clone()
+                        observed: "domain_not_restored"
+                        passed: false
+                        detail: "probe '${probe.probe_id}' domain '${probe.domain}' was not restored"
+                    })
+                    continue
+                }
+                u
+            } else {
+                workspace_path
+            }
+            results.push(evaluate_file_probe(base_dir, probe))
+        } else {
+            results.push(DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: probe.expected.clone()
+                observed: "unsupported_domain"
+                passed: false
+                detail: "probe '${probe.probe_id}' targets unsupported domain '${probe.domain}'"
+            })
+        }
+    }
+    results
+}
+
+priv enum RevisionMigrationLookup {
+    Declared { version: Option<str> }
+    ConfigAbsentInRevision
+}
+
+/// Reads an optional `migration_version` declared inside the materialized revision worktree's
+/// `btm.project.json` when the project config lives inside the repository, distinguishing a
+/// revision config that omits `migration_version` (`Declared { version: .None }`) from a
+/// revision where the config file does not exist (`ConfigAbsentInRevision`).
+priv fn read_revision_migration_version(
+    cfg: ResolvedProjectConfig,
+    materialized_ws_dir: str,
+) -> RevisionMigrationLookup needs { std.sys.Fs } {
+    let repo_prefix = "${cfg.canonical_repo_root}/"
+    if !cfg.config_path.starts_with(repo_prefix) {
+        return .ConfigAbsentInRevision
+    }
+    let rel_cfg = cfg.config_path[repo_prefix.len()..cfg.config_path.len()].clone()
+    if !btm.core.is_safe_relative_artifact_path(rel_cfg) {
+        return .ConfigAbsentInRevision
+    }
+    let rev_cfg_path = std.path.normalize(std.path.join(materialized_ws_dir, rel_cfg))
+    if btm.adapter.workspace.has_untrusted_symlink_component(rev_cfg_path)
+        || !path_exists_regular_file(rev_cfg_path)
+    {
+        return .ConfigAbsentInRevision
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(rev_cfg_path)
+    let .Some(raw) = raw_opt else {
+        return .ConfigAbsentInRevision
+    }
+    if (try std.json.decode<ProjectConfigFile>(raw)) is .Ok(parsed) {
+        return .Declared { version: parsed.migration_version }
+    }
+    .ConfigAbsentInRevision
+}
+
+priv fn cleanup_fork_domains_with_handles(
+    cfg: ResolvedProjectConfig,
+    jq_rt: Option<ResolvedJobQueueRuntime>,
+    generation: u64,
+    op_id: str,
+    planned_domains: Vec<PlannedForkDomainEntry>,
+    ws_h: std.sync.Shared<std.sync.Mutex<btm.adapter.workspace.AdapterState>>,
+    sq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.AdapterState>>>,
+    up_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>>,
+    jq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>>,
+    br_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.AdapterState>>>,
+) -> bool needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let all_ok = true
+    for dom in planned_domains {
+        let ok = match dom.domain {
+            "workspace" => {
+                let r = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+                    try btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(cfg.target_identity, generation, op_id)
+                        mode: .DiscardOwnedFork
+                    })
+                }
+                r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })
+            }
+            "sqlite" => match (cfg.sqlite, sq_h_opt) {
+                (.Some(sq), .Some(h)) => {
+                    let r = provide { btm.adapter.sqlite.DbAdapter.Sqlite(std.sync.Shared.share(h)) } {
+                        try btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                            ownership: dom.ownership.clone()
+                            fencing: make_fencing(sq.source_identity, generation, op_id)
+                            mode: .DiscardOwnedFork
+                        })
+                    }
+                    r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })
+                }
+                _ => false
+            }
+            "uploads" => match (cfg.uploads, up_h_opt) {
+                (.Some(up), .Some(h)) => {
+                    let r = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(h)) } {
+                        try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                            ownership: dom.ownership.clone()
+                            fencing: make_fencing(up.source_namespace, generation, op_id)
+                            mode: .DiscardOwnedFork
+                        })
+                    }
+                    r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })
+                }
+                _ => false
+            }
+            "job_queue" => match (jq_rt, jq_h_opt) {
+                (.Some(jq), .Some(h)) => {
+                    let r = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(h)) } {
+                        try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                            ownership: dom.ownership.clone()
+                            fencing: make_fencing(jq.namespace_identity, generation, op_id)
+                            mode: .DiscardOwnedFork
+                        })
+                    }
+                    r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })
+                }
+                _ => false
+            }
+            "browser" => match (cfg.browser, br_h_opt) {
+                (.Some(br), .Some(h)) => {
+                    let r = provide { btm.adapter.browser.BrowserAdapter.Playwright(std.sync.Shared.share(h)) } {
+                        try btm.core.BrowserAdapter.cleanup_owned(btm.core.CleanupRequest {
+                            ownership: dom.ownership.clone()
+                            fencing: make_fencing(br.source_profile_identity, generation, op_id)
+                            mode: .DiscardOwnedFork
+                        })
+                    }
+                    r is .Ok(.Cleaned { .. } | .AlreadyCleaned { .. } | .NotPresent { .. })
+                }
+                _ => false
+            }
+            _ => false
+        }
+        if !ok {
+            all_ok = false
+        }
+    }
+    all_ok
+}
+
+/// Restores a published checkpoint (resolved by exact `cp_...` ID or scenario name via
+/// `DiskStore.resolve_latest`) into an isolated disposable fork, verifies schema fingerprints,
+/// browser records, expected route, and data probes, writes `0600` `bindings.json`, and
+/// registers the fork centrally under `<state_root>/forks/registry/<fork_id>.json`.
+pub fn restore_checkpoint(
+    req: RestoreRequest,
+) -> RestoreResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    restore_checkpoint_with_hook(req, .None)?
+}
+
+/// Internal testable entry point supporting deterministic mid-restore crash simulation.
+/// Guarantees any generic `SaveFailed` error from shared journal/state/FS helpers is
+/// surfaced as `RestoreFailed` (`RESTORE_FAILED`, never `SAVE_FAILED`).
+pub fn restore_checkpoint_with_hook(
+    req: RestoreRequest,
+    hook: RestoreStageHook,
+) -> RestoreResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    match try restore_checkpoint_with_hook_inner(req, hook) {
+        .Ok(res) => res
+        .Err(err) => fail err.for_restore()
+    }
+}
+
+priv fn restore_checkpoint_with_hook_inner(
+    req: RestoreRequest,
+    hook: RestoreStageHook,
+) -> RestoreResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    // 1. Fail closed IMMEDIATELY on `--allow-migrations` BEFORE reading config, locking, or
+    //    creating ANY directory or copy (Phase 5A-1c scope).
+    if req.allow_migrations {
+        fail Error.NotImplemented {
+            feature: "--allow-migrations"
+            reason: "SQLite --allow-migrations lands in Phase 5A-1c; no state or directories were created"
+        }
+    }
+
+    // Validate target syntax upfront.
+    if req.target.is_empty() || req.target.len() > 128 {
+        fail Error.InvalidArgument {
+            field: "target"
+            reason: "restore target must be 1..=128 bytes"
+        }
+    }
+    let explicit_cp_id: Option<bdev.contract.CheckpointId> = if req.target.starts_with("cp_") {
+        let parsed_cp = try {
+            bdev.contract.CheckpointId.from_str(req.target)?
+        } catch {
+            err => fail Error.InvalidArgument {
+                field: "target"
+                reason: "invalid checkpoint ID '${req.target}': $err"
+            }
+        }
+        .Some(parsed_cp)
+    } else {
+        validate_scenario_name(req.target)?
+        .None
+    }
+
+    // 2. Load & strictly validate project config (refuses PG/Redis/Hook, secrets, symlinks, parent walk).
+    let cfg = load_project_config(
+        req.cwd,
+        req.config_path,
+        req.state_root_override,
+        .None,
+        [],
+    )?
+    let git_toplevel = resolve_git_toplevel(cfg.canonical_repo_root)?
+    if git_toplevel != cfg.canonical_repo_root {
+        fail Error.PreconditionFailed {
+            reason: "configured workspace.repo_root '${cfg.canonical_repo_root}' is a subdirectory of Git worktree '$git_toplevel'; set workspace.repo_root to '$git_toplevel'"
+        }
+    }
+    let git_common_dir = resolve_git_common_dir(cfg.canonical_repo_root)?
+    let jq_rt = resolve_job_queue_runtime(cfg.job_queue)?
+
+    // Resolve `--revision <rev>` early (with GIT_NO_REPLACE_OBJECTS=1) BEFORE touching state_root or dest!
+    let resolved_rev_opt: Option<str> = match req.mode {
+        .CurrentCode | .OriginalCode => .None
+        .Revision { rev } => .Some(resolve_revision_commit_oid(cfg.canonical_repo_root, rev)?)
+    }
+
+    // Validate custom `--dest` early (before touching state_root or creating any dir!).
+    // If prior crash journals exist, defer the "already exists and non-empty" occupancy check
+    // until after `reconcile_engine_on_startup` so retrying the same `--dest` after a mid-restore
+    // SIGKILL cleanly sweeps and reuses the interrupted destination.
+    let canon_cwd = canonicalize_on_disk_path(req.cwd)
+    if req.dest_override is .Some(raw_dest) {
+        let pre_forks = if path_exists_any(fork_registry_dir(cfg.state_root)) {
+            list_fork_registry_records(cfg.state_root)?
+        } else {
+            []
+        }
+        let has_pending_journals = match try std.sys.Fs.list(engine_journals_dir(cfg.state_root)) {
+            .Ok(es) => !es.is_empty()
+            .Err(_) => false
+        }
+        if has_pending_journals {
+            let _ = validate_custom_dest_confinement_only(cfg, git_common_dir, canon_cwd, raw_dest, pre_forks)?
+        } else {
+            let _ = validate_custom_dest_path(cfg, git_common_dir, canon_cwd, raw_dest, pre_forks)?
+        }
+    }
+
+    // Fail closed with zero writes if `state_root` / `store` does not exist yet (no checkpoints saved).
+    if !path_exists_any(cfg.state_root)
+        || (!path_exists_any(store_root_dir(cfg.state_root)) && !path_exists_any(engine_journals_dir(cfg.state_root)))
+    {
+        fail Error.NotFound {
+            resource: req.target.clone()
+            reason: "no checkpoint store exists at state_root '${cfg.state_root}'; run 'bdev-tm save' first"
+        }
+    }
+
+    // 3. Acquire exclusive locks, allocate strictly monotonic generation `G`, and run startup reconcile.
+    let lock_specs = build_sorted_lock_specs(cfg, git_common_dir)?
+    let locks = acquire_engine_locks(lock_specs, req.lock_timeout_ms)?
+    defer release_engine_locks(move locks)
+
+    let bound_sources = bound_sources_for_config(cfg, jq_rt)
+    let existing_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+    let pre_journals = list_engine_journals(cfg.state_root)?
+    let gen_floor = scan_observed_generation_floor(cfg, pre_journals)
+    let state_alloc = allocate_and_persist_generation(
+        cfg.state_root,
+        cfg.project_id,
+        cfg.target_identity,
+        bound_sources,
+        existing_state,
+        gen_floor,
+    )?
+    let gen = state_alloc.current_generation
+    let op_id = "op_restore_g${gen}_s${state_alloc.next_op_seq}"
+
+    let store = reconcile_engine_on_startup(cfg, jq_rt, gen, op_id)?
+
+    let post_reconcile_q_floor = scan_quiescence_generation_floor(cfg)
+    if post_reconcile_q_floor >= gen {
+        let post_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+        state_alloc = allocate_and_persist_generation(
+            cfg.state_root,
+            cfg.project_id,
+            cfg.target_identity,
+            bound_sources,
+            post_state,
+            post_reconcile_q_floor,
+        )?
+        gen = state_alloc.current_generation
+        op_id = "op_restore_g${gen}_s${state_alloc.next_op_seq}"
+        store = try {
+            btm.store.DiskStore.open(btm.store.DiskStoreConfig {
+                root_dir: store_root_dir(cfg.state_root)
+                target_identity: cfg.target_identity.clone()
+                generation: gen
+            })?
+        } catch {
+            err => fail Error.from_restore_adapter("disk_store.reopen_post_reconcile", err)
+        }
+    }
+
+    // 4. Resolve target checkpoint (fail closed with exit 2 and ZERO fork writes if missing/expired/deleted/corrupt/uncertain).
+    let rec: btm.core.HistoryRecord = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+        match explicit_cp_id {
+            .Some(cp_id) => {
+                let got = try {
+                    btm.core.CheckpointStore.get(cp_id)?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "checkpoint '${cp_id.value}' is corrupt ('$artifact_id'): $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.get", err)
+                }
+                let .Some(found) = got else {
+                    fail Error.NotFound {
+                        resource: cp_id.value.clone()
+                        reason: "checkpoint '${cp_id.value}' does not exist in store"
+                    }
+                }
+                found
+            }
+            .None => {
+                let sc_id = try {
+                    btm.core.derive_scenario_id(cfg.project_id, req.target)?
+                } catch {
+                    err => fail Error.from_restore_adapter("derive_scenario_id", err)
+                }
+                let got = try {
+                    btm.core.CheckpointStore.resolve_latest(sc_id, cfg.target_identity)?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "checkpoint store corrupt while resolving scenario '${req.target}' ('$artifact_id'): $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.resolve_latest", err)
+                }
+                let .Some(found) = got else {
+                    fail Error.NotFound {
+                        resource: req.target.clone()
+                        reason: "no active restorable checkpoint found for scenario '${req.target}'"
+                    }
+                }
+                found
+            }
+        }
+    }
+
+    let manifest = rec.manifest.clone()
+    let cp_id = manifest.checkpoint_id.clone()
+    if manifest.target.canonical_id != cfg.target_identity {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' target_identity '${manifest.target.canonical_id}' does not match project target '${cfg.target_identity}'"
+        }
+    }
+    if rec.durability_uncertain {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' has uncertain durability and cannot be restored"
+        }
+    }
+    if rec.expired {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' is expired and cannot be restored"
+        }
+    }
+    if rec.deleted {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' is deleted and cannot be restored"
+        }
+    }
+    if !rec.is_restorable() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' is not restorable"
+        }
+    }
+    if (try manifest.validate()) is .Err(err) {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' manifest failed integrity validation: $err"
+        }
+    }
+
+    // 5. Refuse unsupported manifest domains (Postgres / Redis / ProjectHook) BEFORE creating any fork dir!
+    let sqlite_art_opt: Option<btm.core.ArtifactEntry> = .None
+    let uploads_art_opt: Option<btm.core.ArtifactEntry> = .None
+    let job_queue_art_opt: Option<btm.core.ArtifactEntry> = .None
+    for db_art in manifest.db_artifacts {
+        match db_art.kind {
+            .PostgresTemplate => fail Error.NotImplemented {
+                feature: "postgres"
+                reason: "checkpoint '${cp_id.value}' contains a PostgreSQL artifact; PostgreSQL restore lands in Phase 5A-2"
+            }
+            .SqliteBackup => {
+                if sqlite_art_opt.is_some() {
+                    fail Error.PreconditionFailed {
+                        reason: "checkpoint '${cp_id.value}' contains multiple SQLite artifacts; only one SQLite database is supported in Phase 5A-1b"
+                    }
+                }
+                sqlite_art_opt = .Some(db_art.clone())
+            }
+            other => fail Error.PreconditionFailed {
+                reason: "unexpected database artifact kind '$other' in checkpoint '${cp_id.value}'"
+            }
+        }
+    }
+    for svc_art in manifest.service_artifacts {
+        match svc_art.kind {
+            .RedisSnapshot => fail Error.NotImplemented {
+                feature: "redis"
+                reason: "checkpoint '${cp_id.value}' contains a Redis artifact; Redis restore lands in Phase 5A-2"
+            }
+            .ServiceHookState => fail Error.NotImplemented {
+                feature: "project_hook"
+                reason: "checkpoint '${cp_id.value}' contains a project_hook artifact; project_hook restore lands in Phase 5A-2"
+            }
+            .UploadsArchive => {
+                if uploads_art_opt.is_some() {
+                    fail Error.PreconditionFailed {
+                        reason: "checkpoint '${cp_id.value}' contains multiple uploads artifacts"
+                    }
+                }
+                uploads_art_opt = .Some(svc_art.clone())
+            }
+            .JobQueueSnapshot => {
+                if job_queue_art_opt.is_some() {
+                    fail Error.PreconditionFailed {
+                        reason: "checkpoint '${cp_id.value}' contains multiple job_queue artifacts"
+                    }
+                }
+                job_queue_art_opt = .Some(svc_art.clone())
+            }
+            other => fail Error.PreconditionFailed {
+                reason: "unexpected service artifact kind '$other' in checkpoint '${cp_id.value}'"
+            }
+        }
+    }
+    let browser_art_opt = manifest.browser_artifact.clone()
+
+    // Verify configured domains cover every artifact present in the checkpoint manifest.
+    if sqlite_art_opt.is_some() && cfg.sqlite.is_none() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' includes a SQLite backup, but 'sqlite' is not configured in '${cfg.config_path}'"
+        }
+    }
+    if uploads_art_opt.is_some() && cfg.uploads.is_none() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' includes an uploads archive, but 'uploads' is not configured in '${cfg.config_path}'"
+        }
+    }
+    if job_queue_art_opt.is_some() && jq_rt.is_none() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' includes a job_queue snapshot, but 'job_queue' is not configured in '${cfg.config_path}'"
+        }
+    }
+    if browser_art_opt.is_some() && cfg.browser.is_none() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' includes a browser context, but 'browser' is not configured in '${cfg.config_path}'"
+        }
+    }
+    if (req.mode is .OriginalCode) && manifest.workspace_artifact.is_none() {
+        fail Error.PreconditionFailed {
+            reason: "checkpoint '${cp_id.value}' does not contain a workspace snapshot artifact required for --original-code"
+        }
+    }
+
+    // Validate manifest expected_route if present.
+    if manifest.expected_route is .Some(er) {
+        if er.trim().is_empty() || contains_inline_secret_value(er).is_some() {
+            fail Error.PreconditionFailed {
+                reason: "checkpoint '${cp_id.value}' expected_route failed safety validation"
+            }
+        }
+    }
+
+    let code_mode: RestoreCodeMode = match req.mode {
+        .CurrentCode => .CurrentCode
+        .OriginalCode => .OriginalCode
+        .Revision { .. } => .Revision
+    }
+    let schema_basis: str = match code_mode {
+        .CurrentCode => "live_source"
+        .OriginalCode => "checkpoint"
+        .Revision => "declared_revision"
+    }
+    let checkpoint_mig: Option<str> = match manifest.code_identity {
+        .Some(ci) => ci.migration_version.clone()
+        .None => .None
+    }
+    let configured_mig: Option<str> = cfg.migration_version.clone()
+
+    // 6. Pre-restore read-only schema & migration verification for `--current-code` BEFORE creating ANY directory!
+    let expected_sqlite_schema_opt: Option<str> = .None
+    let checkpoint_sqlite_schema_opt: Option<str> = .None
+    if sqlite_art_opt is .Some(sq_art) {
+        let .Some(cp_schema_fp) = sq_art.schema_fingerprint else {
+            fail Error.PreconditionFailed {
+                reason: "SQLite artifact '${sq_art.artifact_id}' is missing required schema_fingerprint"
+            }
+        }
+        checkpoint_sqlite_schema_opt = .Some(cp_schema_fp.clone())
+        match code_mode {
+            .CurrentCode => {
+                let .Some(sq_cfg) = cfg.sqlite else {
+                    fail Error.PreconditionFailed { reason: "missing sqlite config" }
+                }
+                let sq_desc_st = try {
+                    btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
+                } catch {
+                    err => fail Error.from_restore_adapter("sqlite.describe.init", err)
+                }
+                let sq_desc_h = std.sync.Shared.new_mutex(sq_desc_st)
+                let live_desc = provide { btm.adapter.sqlite.DbAdapter.Sqlite(move sq_desc_h) } {
+                    try {
+                        btm.core.DbAdapter.describe(sq_cfg.source_identity)?
+                    } catch {
+                        err => fail Error.from_restore_adapter("sqlite.describe", err)
+                    }
+                }
+                let live_schema_fp = live_desc.schema_fingerprint
+                if live_schema_fp != cp_schema_fp {
+                    fail Error.SchemaDrift {
+                        expected_schema: live_schema_fp.clone()
+                        checkpoint_schema: cp_schema_fp.clone()
+                        basis: "live_source"
+                        reason: "SQLite schema drift under --current-code (basis=live_source): live source schema '$live_schema_fp' does not match checkpoint schema '$cp_schema_fp'; re-run with --original-code, --revision <rev>, or --allow-migrations (Phase 5A-1c)"
+                    }
+                }
+                if (checkpoint_mig.is_some() || configured_mig.is_some()) && checkpoint_mig != configured_mig {
+                    let cp_m_lbl = checkpoint_mig ?? "<none>"
+                    let cfg_m_lbl = configured_mig ?? "<none>"
+                    fail Error.SchemaDrift {
+                        expected_schema: live_schema_fp.clone()
+                        checkpoint_schema: cp_schema_fp.clone()
+                        basis: "live_source"
+                        reason: "migration_version drift under --current-code (basis=live_source): checkpoint migration_version='$cp_m_lbl' does not match configured migration_version='$cfg_m_lbl'; re-run with --original-code, --revision <rev>, or --allow-migrations (Phase 5A-1c)"
+                    }
+                }
+                expected_sqlite_schema_opt = .Some(live_schema_fp.clone())
+            }
+            .OriginalCode | .Revision => {
+                expected_sqlite_schema_opt = .Some(cp_schema_fp.clone())
+            }
+        }
+    } else if (code_mode is .CurrentCode)
+        && (checkpoint_mig.is_some() || configured_mig.is_some())
+        && checkpoint_mig != configured_mig
+    {
+        let cp_m_lbl = checkpoint_mig ?? "<none>"
+        let cfg_m_lbl = configured_mig ?? "<none>"
+        fail Error.SchemaDrift {
+            expected_schema: cfg_m_lbl.clone()
+            checkpoint_schema: cp_m_lbl.clone()
+            basis: "live_source"
+            reason: "migration_version drift under --current-code (basis=live_source): checkpoint migration_version='$cp_m_lbl' != configured migration_version='$cfg_m_lbl'; re-run with --original-code, --revision <rev>, or --allow-migrations (Phase 5A-1c)"
+        }
+    }
+
+    // 7. Allocate unique `fork_id`, finalize `dest_root`, and plan every owned disposable domain
+    //    BEFORE writing the durable `OperationJournal` or creating any directory!
+    let created_at_ms = now_epoch_ms()
+    let fork_id = make_fork_id(cfg.project_id, cp_id, gen, state_alloc.next_fork_seq, created_at_ms)?
+    let existing_forks = list_fork_registry_records(cfg.state_root)?
+    let (dest_root, dest_root_existed): (str, bool) = match req.dest_override {
+        .Some(raw_dest) => validate_custom_dest_path(cfg, git_common_dir, canon_cwd, raw_dest, existing_forks)?
+        .None => {
+            let d = default_fork_dest_root(cfg.state_root, fork_id.value)
+            if path_exists_any(d) {
+                fail Error.PreconditionFailed {
+                    reason: "default fork directory '$d' already exists"
+                }
+            }
+            (d, false)
+        }
+    }
+
+    let scenario_id = match manifest.scenario_id {
+        .Some(sid) => sid.clone()
+        .None => try {
+            btm.core.derive_scenario_id(cfg.project_id, manifest.label)?
+        } catch {
+            err => fail Error.from_restore_adapter("derive_scenario_id", err)
+        }
+    }
+    let scenario_name = manifest.label.clone()
+    let scenario_version = manifest.scenario_version ?? 1u64
+
+    let code_revision = match code_mode {
+        .CurrentCode => resolve_head_commit_oid(cfg.canonical_repo_root)?
+        .OriginalCode => match manifest.code_identity {
+            .Some(ci) => ci.revision.clone()
+            .None => resolve_head_commit_oid(cfg.canonical_repo_root)?
+        }
+        .Revision => match resolved_rev_opt {
+            .Some(r) => r.clone()
+            .None => fail Error.RestoreFailed {
+                reason: "missing resolved revision commit OID"
+                retryable: false
+            }
+        }
+    }
+
+    let planned_domains: Vec<PlannedForkDomainEntry> = []
+    let ws_dest_opt: Option<(btm.core.DisposableDestination, str)> = .None
+    let workspace_materialized = !(code_mode is .CurrentCode)
+    let workspace_path = if workspace_materialized {
+        let ws_path = std.path.normalize(std.path.join(dest_root, "workspace"))
+        let ws_dest_id = "wt:fork:${fork_id.value}"
+        let ws_dest = make_fork_dest(.Worktree, ws_dest_id, cfg.target_identity, op_id, fork_id, gen)
+        planned_domains.push(PlannedForkDomainEntry {
+            domain: "workspace"
+            destination_identity: ws_dest_id
+            path: ws_path.clone()
+            source_identity: cfg.target_identity.clone()
+            ownership: ws_dest.ownership.clone()
+        })
+        ws_dest_opt = .Some((ws_dest, ws_path.clone()))
+        ws_path
+    } else {
+        cfg.canonical_repo_root.clone()
+    }
+
+    let sq_dest_opt: Option<(btm.core.DisposableDestination, str, ResolvedSqliteConfig, btm.core.ArtifactEntry)> =
+        if sqlite_art_opt is .Some(sq_art) && cfg.sqlite is .Some(sq_cfg) {
+            let sq_file = "${sanitize_sqlite_filename_stem(sq_cfg.logical_name)}.sqlite"
+            let sq_path = std.path.normalize(std.path.join(std.path.join(dest_root, "sqlite"), sq_file))
+            let sq_dest_id = "sqlite:fork:${fork_id.value}"
+            let sq_dest = make_fork_dest(.SqliteClone, sq_dest_id, sq_cfg.source_identity, op_id, fork_id, gen)
+            planned_domains.push(PlannedForkDomainEntry {
+                domain: "sqlite"
+                destination_identity: sq_dest_id
+                path: sq_path.clone()
+                source_identity: sq_cfg.source_identity.clone()
+                ownership: sq_dest.ownership.clone()
+            })
+            .Some((sq_dest, sq_path, sq_cfg.clone(), sq_art.clone()))
+        } else {
+            .None
+        }
+
+    let up_dest_opt: Option<(btm.core.DisposableDestination, str, ResolvedFixtureConfig, btm.core.ArtifactEntry)> =
+        if uploads_art_opt is .Some(up_art) && cfg.uploads is .Some(up_cfg) {
+            let up_path = std.path.normalize(std.path.join(dest_root, "uploads"))
+            let up_dest_id = "uploads:fork:${fork_id.value}"
+            let up_dest = make_fork_dest(.UploadsDir, up_dest_id, up_cfg.source_namespace, op_id, fork_id, gen)
+            planned_domains.push(PlannedForkDomainEntry {
+                domain: "uploads"
+                destination_identity: up_dest_id
+                path: up_path.clone()
+                source_identity: up_cfg.source_namespace.clone()
+                ownership: up_dest.ownership.clone()
+            })
+            .Some((up_dest, up_path, up_cfg.clone(), up_art.clone()))
+        } else {
+            .None
+        }
+
+    let jq_dest_opt: Option<(btm.core.DisposableDestination, str, ResolvedJobQueueRuntime, btm.core.ArtifactEntry)> =
+        if job_queue_art_opt is .Some(jq_art) && jq_rt is .Some(jq_info) {
+            let jq_path = std.path.normalize(std.path.join(dest_root, "job_queue"))
+            let jq_dest_id = "jobqueue:fork:${fork_id.value}"
+            let jq_dest = make_fork_dest(.JobQueueNamespace, jq_dest_id, jq_info.namespace_identity, op_id, fork_id, gen)
+            planned_domains.push(PlannedForkDomainEntry {
+                domain: "job_queue"
+                destination_identity: jq_dest_id
+                path: jq_path.clone()
+                source_identity: jq_info.namespace_identity.clone()
+                ownership: jq_dest.ownership.clone()
+            })
+            .Some((jq_dest, jq_path, jq_info.clone(), jq_art.clone()))
+        } else {
+            .None
+        }
+
+    let br_dest_opt: Option<(btm.core.DisposableDestination, str, ResolvedBrowserConfig, btm.core.ArtifactEntry)> =
+        if browser_art_opt is .Some(br_art) && cfg.browser is .Some(br_cfg) {
+            let br_path = std.path.normalize(std.path.join(dest_root, "browser"))
+            let br_dest_id = "browser:fork:${fork_id.value}"
+            let br_dest = make_fork_dest(.BrowserContext, br_dest_id, br_cfg.source_profile_identity, op_id, fork_id, gen)
+            planned_domains.push(PlannedForkDomainEntry {
+                domain: "browser"
+                destination_identity: br_dest_id
+                path: br_path.clone()
+                source_identity: br_cfg.source_profile_identity.clone()
+                ownership: br_dest.ownership.clone()
+            })
+            .Some((br_dest, br_path, br_cfg.clone(), br_art.clone()))
+        } else {
+            .None
+        }
+
+    let lease_id = "lease_rst_${fork_id.value}_g${gen}"
+    let lease_holder = "holder_$op_id"
+    let restore_store_fencing = btm.core.FencingToken {
+        target_identity: cfg.target_identity.clone()
+        generation: gen
+        lease_id: lease_id.clone()
+        holder_id: lease_holder.clone()
+    }
+
+    let created_dest_ancestors: Vec<str> = if !dest_root_existed {
+        collect_missing_ancestor_dirs(dest_root, cfg.state_root)
+    } else {
+        []
+    }
+
+    // 8. Persist durable Restore OperationJournal BEFORE creating dest_root, acquiring lease, or
+    //    restoring ANY domain so any crash or SIGKILL leaves exact cleanup instructions!
+    let journal = OperationJournal {
+        version: ENGINE_JOURNAL_VERSION
+        op_kind: .Restore
+        op_id: op_id.clone()
+        checkpoint_id: cp_id.clone()
+        scenario_id: scenario_id.clone()
+        scenario_name: scenario_name.clone()
+        scenario_version
+        generation: gen
+        phase: .Prepared
+        git_ref: ""
+        state_root: cfg.state_root.clone()
+        target_identity: cfg.target_identity.clone()
+        canonical_repo_root: cfg.canonical_repo_root.clone()
+        planned_stagings: []
+        fork_id: .Some(fork_id.clone())
+        fork_dest_root: .Some(dest_root.clone())
+        fork_dest_root_existed: dest_root_existed
+        created_dest_ancestors: created_dest_ancestors.clone()
+        planned_fork_domains: planned_domains.clone()
+        checkpoint_lease_id: .Some(lease_id.clone())
+        checkpoint_lease_holder: .Some(lease_holder.clone())
+    }
+    persist_engine_journal(cfg.state_root, journal.clone())?
+
+    if hook is .AbortAfterJournalBeforeDomainRestore {
+        fail Error.RestoreFailed {
+            reason: "injected crash hook AbortAfterJournalBeforeDomainRestore"
+            retryable: true
+        }
+    }
+
+    // Initialize adapters with explicit paths bound to `<dest_root>/...`.
+    let ws_st = try {
+        btm.adapter.workspace.AdapterState.new(build_workspace_adapter_config(cfg, gen))?
+    } catch {
+        err => fail Error.from_restore_adapter("workspace.init", err)
+    }
+    if ws_dest_opt is .Some((wd, wp)) {
+        ws_st.register_explicit_path(wd.destination_identity, wp)
+    }
+    let ws_h = std.sync.Shared.new_mutex(ws_st)
+    defer std.sync.Shared.release_mutex(move ws_h)
+
+    let sq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.sqlite.AdapterState>>> =
+        if sq_dest_opt is .Some((sd, sp, sq_cfg, _)) {
+            let st = try {
+                btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
+            } catch {
+                err => fail Error.from_restore_adapter("sqlite.init", err)
+            }
+            st.register_explicit_path(sd.destination_identity, sp)
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move sq_h_opt)
+
+    let up_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> =
+        if up_dest_opt is .Some((ud, up_p, up_cfg, _)) {
+            let st = try {
+                btm.adapter.fixtures.FixtureAdapterState.new_uploads(build_uploads_config(cfg, up_cfg, gen))?
+            } catch {
+                err => fail Error.from_restore_adapter("uploads.open", err)
+            }
+            st.register_explicit_path(ud.destination_identity, up_p)
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move up_h_opt)
+
+    let jq_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.fixtures.FixtureAdapterState>>> =
+        if jq_dest_opt is .Some((jd, jq_p, jq_info, _)) {
+            let st = try {
+                btm.adapter.fixtures.FixtureAdapterState.new_job_queue(build_job_queue_config(cfg, jq_info, gen))?
+            } catch {
+                err => fail Error.from_restore_adapter("job_queue.open", err)
+            }
+            st.register_explicit_path(jd.destination_identity, jq_p)
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move jq_h_opt)
+
+    let br_h_opt: Option<std.sync.Shared<std.sync.Mutex<btm.adapter.browser.AdapterState>>> =
+        if br_dest_opt is .Some((bd, br_p, br_cfg, _)) {
+            let st = try {
+                btm.adapter.browser.AdapterState.new(
+                    build_browser_adapter_config(cfg, br_cfg, br_cfg.canonical_input_path, gen),
+                )?
+            } catch {
+                err => fail Error.from_restore_adapter("browser.init", err)
+            }
+            st.register_explicit_path(bd.destination_identity, br_p)
+            .Some(std.sync.Shared.new_mutex(st))
+        } else {
+            .None
+        }
+    defer release_opt_mutex(move br_h_opt)
+
+    // 9. Acquire temporary retention lease, restore every domain into `<dest_root>`, validate
+    //    schema/migration, browser records, and data probes, and write `bindings.json` (`0600`).
+    let lease_acquired = false
+    let body_res: Result<(
+        Vec<str>,
+        ForkBindings,
+        str,
+        SchemaVerificationReport,
+        Vec<DataProbeResult>,
+        Option<BrowserRestoreValidation>,
+    ), Error> = try {
+        ensure_real_dir_durable(dest_root)?
+        journal = OperationJournal { phase: .Restoring, ..journal }
+        persist_engine_journal(cfg.state_root, journal.clone())?
+
+        provide { btm.store.DiskCheckpointStore(store.clone()) } {
+            let _ = try {
+                btm.core.CheckpointStore.acquire_lease(
+                    btm.core.CheckpointLease {
+                        lease_id: lease_id.clone()
+                        checkpoint_id: cp_id.clone()
+                        holder_id: lease_holder.clone()
+                        purpose: .Restore
+                    },
+                    restore_store_fencing,
+                )?
+            } catch {
+                err => fail Error.from_restore_adapter("store.acquire_lease", err)
+            }
+        }
+        lease_acquired = true
+
+        let restored_domains: Vec<str> = []
+
+        // 9a. Workspace (`--original-code` or `--revision <rev>`; untouched under `--current-code`).
+        if ws_dest_opt is .Some((ws_dest, _)) {
+            match code_mode {
+                .CurrentCode => ()
+                .OriginalCode => {
+                    let .Some(ws_art) = manifest.workspace_artifact else {
+                        fail Error.PreconditionFailed {
+                            reason: "checkpoint '${cp_id.value}' is missing workspace artifact for --original-code"
+                        }
+                    }
+                    let mat_ws = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+                        try {
+                            btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                                checkpoint_id: cp_id.clone()
+                                artifact_id: ws_art.artifact_id.clone()
+                                lease_id: lease_id.clone()
+                                holder_id: lease_holder.clone()
+                                fencing: restore_store_fencing.clone()
+                            })?
+                        } catch {
+                            btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                                reason: "workspace artifact '$artifact_id' is corrupt: $reason"
+                            }
+                            err => fail Error.from_restore_adapter("store.materialize.workspace", err)
+                        }
+                    }
+                    let ws_out = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+                        try {
+                            btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                                checkpoint_id: cp_id.clone()
+                                materialized: mat_ws
+                                destination: ws_dest.clone()
+                                fencing: make_fencing(cfg.target_identity, gen, op_id)
+                                expected_source_identity: cfg.target_identity.clone()
+                                code_only: true
+                            })?
+                        } catch {
+                            err => fail Error.from_restore_adapter("workspace.restore_disposable", err)
+                        }
+                    }
+                    if !(ws_out is .Restored { readiness, .. } && readiness.ready) {
+                        fail describe_restore_refusal("workspace", ws_out)
+                    }
+                    restored_domains.push("workspace")
+                }
+                .Revision => {
+                    let ws_out = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
+                        try {
+                            btm.core.WorkspaceAdapter.materialize_revision(btm.core.WorkspaceMaterializeRevisionRequest {
+                                checkpoint_id: cp_id.clone()
+                                resolved_commit_id: code_revision.clone()
+                                destination: ws_dest.clone()
+                                fencing: make_fencing(cfg.target_identity, gen, op_id)
+                                expected_source_identity: cfg.target_identity.clone()
+                            })?
+                        } catch {
+                            btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                                reason: "materializing revision '$artifact_id' failed verification: $reason"
+                            }
+                            err => fail Error.from_restore_adapter("workspace.materialize_revision", err)
+                        }
+                    }
+                    if !(ws_out is .Restored { readiness, .. } && readiness.ready) {
+                        fail describe_restore_refusal("workspace", ws_out)
+                    }
+                    restored_domains.push("workspace")
+                }
+            }
+        }
+
+        if hook is .AbortAfterWorkspaceBeforeSqlite {
+            fail Error.RestoreFailed {
+                reason: "injected crash hook AbortAfterWorkspaceBeforeSqlite"
+                retryable: true
+            }
+        }
+
+        // For `--revision <rev>`, inspect declared revision's migration_version (if present in materialized tree)
+        // and apply the EXACT same one-sided presence check as `--current-code` (P2.5)!
+        let effective_configured_mig: Option<str> = if code_mode is .Revision {
+            let rev_mig_check: Option<str> = match read_revision_migration_version(cfg, workspace_path) {
+                .Declared { version } => version
+                .ConfigAbsentInRevision => {
+                    let cp_rev_opt: Option<str> = match manifest.code_identity {
+                        .Some(ci) => .Some(ci.revision.clone())
+                        .None => .None
+                    }
+                    if cp_rev_opt == .Some(code_revision.clone()) {
+                        checkpoint_mig.clone()
+                    } else {
+                        configured_mig.clone()
+                    }
+                }
+            }
+            if (checkpoint_mig.is_some() || rev_mig_check.is_some()) && checkpoint_mig != rev_mig_check {
+                let cp_m_lbl = checkpoint_mig ?? "<none>"
+                let rev_m_lbl = rev_mig_check ?? "<none>"
+                fail Error.SchemaDrift {
+                    expected_schema: rev_m_lbl.clone()
+                    checkpoint_schema: cp_m_lbl.clone()
+                    basis: "declared_revision"
+                    reason: "migration_version mismatch under --revision '$code_revision' (basis=declared_revision): checkpoint migration_version='$cp_m_lbl' != revision migration_version='$rev_m_lbl'; re-run with --original-code or --allow-migrations (Phase 5A-1c)"
+                }
+            }
+            rev_mig_check
+        } else {
+            configured_mig.clone()
+        }
+
+        // 9b. SQLite disposable restore + schema fingerprint verification.
+        let restored_sqlite_path: Option<str> = .None
+        let restored_sqlite_schema_opt: Option<str> = .None
+        if sq_dest_opt is .Some((sq_dest, sq_path, sq_cfg, sq_art)) && sq_h_opt is .Some(sq_h) {
+            ensure_real_dir_durable(std.path.normalize(std.path.join(dest_root, "sqlite")))?
+            let mat_sq = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+                try {
+                    btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                        checkpoint_id: cp_id.clone()
+                        artifact_id: sq_art.artifact_id.clone()
+                        lease_id: lease_id.clone()
+                        holder_id: lease_holder.clone()
+                        fencing: restore_store_fencing.clone()
+                    })?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "SQLite artifact '$artifact_id' is corrupt: $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.materialize.sqlite", err)
+                }
+            }
+            let sq_sentinel = btm.core.IsolationSentinel {
+                sentinel_key: "btm_fork_${fork_id.value}"
+                expected_value: "${fork_id.value}:g${gen}"
+                source_identity: sq_cfg.source_identity.clone()
+                fork_identity: sq_dest.destination_identity.clone()
+            }
+            let sq_out = provide { btm.adapter.sqlite.DbAdapter.Sqlite(std.sync.Shared.share(sq_h)) } {
+                try {
+                    btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                        checkpoint_id: cp_id.clone()
+                        materialized: mat_sq
+                        destination: sq_dest.clone()
+                        fencing: make_fencing(sq_cfg.source_identity, gen, op_id)
+                        expected_source_identity: sq_cfg.source_identity.clone()
+                        expected_schema_fingerprint: expected_sqlite_schema_opt.clone()
+                        sentinel: .Some(sq_sentinel)
+                        allow_schema_migration: false
+                    })?
+                } catch {
+                    err => fail Error.from_restore_adapter("sqlite.restore_to_disposable", err)
+                }
+            }
+            let .Restored { readiness, sentinel_verified, .. } = sq_out else {
+                fail describe_restore_refusal("sqlite", sq_out)
+            }
+            if !readiness.ready || !sentinel_verified {
+                fail Error.PreconditionFailed {
+                    reason: "restored disposable SQLite copy failed readiness or isolation sentinel verification: ${readiness.detail}"
+                }
+            }
+            if expected_sqlite_schema_opt is .Some(exp_fp) {
+                if readiness.schema_fingerprint != exp_fp {
+                    fail Error.SchemaDrift {
+                        expected_schema: exp_fp.clone()
+                        checkpoint_schema: readiness.schema_fingerprint.clone()
+                        basis: schema_basis.clone()
+                        reason: "restored SQLite schema_fingerprint '${readiness.schema_fingerprint}' does not match expected '$exp_fp' (basis=$schema_basis)"
+                    }
+                }
+            }
+            restored_sqlite_schema_opt = .Some(readiness.schema_fingerprint.clone())
+            restored_sqlite_path = .Some(sq_path.clone())
+            restored_domains.push("sqlite")
+        }
+
+        // 9c. Uploads disposable restore.
+        let restored_uploads_path: Option<str> = .None
+        if up_dest_opt is .Some((up_dest, up_path, up_cfg, up_art)) && up_h_opt is .Some(up_h) {
+            let mat_up = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+                try {
+                    btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                        checkpoint_id: cp_id.clone()
+                        artifact_id: up_art.artifact_id.clone()
+                        lease_id: lease_id.clone()
+                        holder_id: lease_holder.clone()
+                        fencing: restore_store_fencing.clone()
+                    })?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "uploads artifact '$artifact_id' is corrupt: $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.materialize.uploads", err)
+                }
+            }
+            let up_sentinel = btm.core.IsolationSentinel {
+                sentinel_key: "btm_fork_${fork_id.value}"
+                expected_value: "${fork_id.value}:g${gen}"
+                source_identity: up_cfg.source_namespace.clone()
+                fork_identity: up_dest.destination_identity.clone()
+            }
+            let up_out = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(up_h)) } {
+                try {
+                    btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                        checkpoint_id: cp_id.clone()
+                        service_name: up_cfg.service_name.clone()
+                        kind: .UploadsDir
+                        materialized: mat_up
+                        destination: up_dest.clone()
+                        fencing: make_fencing(up_cfg.source_namespace, gen, op_id)
+                        expected_source_namespace: up_cfg.source_namespace.clone()
+                        restore_at_ms: now_epoch_ms()
+                        sentinel: .Some(up_sentinel)
+                    })?
+                } catch {
+                    err => fail Error.from_restore_adapter("uploads.restore_fixture", err)
+                }
+            }
+            let .Restored { readiness, sentinel_verified, .. } = up_out else {
+                fail describe_restore_refusal("uploads", up_out)
+            }
+            if !readiness.ready || !sentinel_verified {
+                fail Error.PreconditionFailed {
+                    reason: "restored disposable uploads dir failed readiness or isolation verification: ${readiness.detail}"
+                }
+            }
+            restored_uploads_path = .Some(up_path)
+            restored_domains.push("uploads")
+        }
+
+        // 9d. JobQueue disposable restore.
+        let restored_job_queue_path: Option<str> = .None
+        if jq_dest_opt is .Some((jq_dest, jq_path, jq_info, jq_art)) && jq_h_opt is .Some(jq_h) {
+            let mat_jq = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+                try {
+                    btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                        checkpoint_id: cp_id.clone()
+                        artifact_id: jq_art.artifact_id.clone()
+                        lease_id: lease_id.clone()
+                        holder_id: lease_holder.clone()
+                        fencing: restore_store_fencing.clone()
+                    })?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "job_queue artifact '$artifact_id' is corrupt: $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.materialize.job_queue", err)
+                }
+            }
+            let jq_sentinel = btm.core.IsolationSentinel {
+                sentinel_key: "btm_fork_${fork_id.value}"
+                expected_value: "${fork_id.value}:g${gen}"
+                source_identity: jq_info.namespace_identity.clone()
+                fork_identity: jq_dest.destination_identity.clone()
+            }
+            let jq_out = provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(std.sync.Shared.share(jq_h)) } {
+                try {
+                    btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                        checkpoint_id: cp_id.clone()
+                        service_name: jq_info.cfg.service_name.clone()
+                        kind: .JobQueue
+                        materialized: mat_jq
+                        destination: jq_dest.clone()
+                        fencing: make_fencing(jq_info.namespace_identity, gen, op_id)
+                        expected_source_namespace: jq_info.namespace_identity.clone()
+                        restore_at_ms: now_epoch_ms()
+                        sentinel: .Some(jq_sentinel)
+                    })?
+                } catch {
+                    err => fail Error.from_restore_adapter("job_queue.restore_fixture", err)
+                }
+            }
+            let .Restored { readiness, sentinel_verified, .. } = jq_out else {
+                fail describe_restore_refusal("job_queue", jq_out)
+            }
+            if !readiness.ready || !sentinel_verified {
+                fail Error.PreconditionFailed {
+                    reason: "restored disposable job_queue dir failed readiness or isolation verification: ${readiness.detail}"
+                }
+            }
+            restored_job_queue_path = .Some(jq_path)
+            restored_domains.push("job_queue")
+        }
+
+        // 9e. Browser disposable restore + `verify_restored_record` + account/route validation.
+        let restored_browser_ss_path: Option<str> = .None
+        let browser_validation_opt: Option<BrowserRestoreValidation> = .None
+        if br_dest_opt is .Some((br_dest, br_path, br_cfg, br_art)) && br_h_opt is .Some(br_h) {
+            let mat_br = provide { btm.store.DiskCheckpointStore(store.clone()) } {
+                try {
+                    btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                        checkpoint_id: cp_id.clone()
+                        artifact_id: br_art.artifact_id.clone()
+                        lease_id: lease_id.clone()
+                        holder_id: lease_holder.clone()
+                        fencing: restore_store_fencing.clone()
+                    })?
+                } catch {
+                    btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
+                        reason: "browser artifact '$artifact_id' is corrupt: $reason"
+                    }
+                    err => fail Error.from_restore_adapter("store.materialize.browser", err)
+                }
+            }
+            let br_fence = make_fencing(br_cfg.source_profile_identity, gen, op_id)
+            let br_check = provide { btm.adapter.browser.BrowserAdapter.Playwright(std.sync.Shared.share(br_h)) } {
+                let br_out = try {
+                    btm.core.BrowserAdapter.restore_context(btm.core.BrowserRestoreRequest {
+                        checkpoint_id: cp_id.clone()
+                        materialized: mat_br
+                        destination: br_dest.clone()
+                        fencing: br_fence.clone()
+                        expected_source_profile: br_cfg.source_profile_identity.clone()
+                    })?
+                } catch {
+                    err => fail Error.from_restore_adapter("browser.restore_context", err)
+                }
+                let .Restored { readiness, .. } = br_out else {
+                    fail describe_restore_refusal("browser", br_out)
+                }
+                if !readiness.ready {
+                    fail Error.PreconditionFailed {
+                        reason: "restored browser context failed readiness check: ${readiness.detail}"
+                    }
+                }
+                try {
+                    btm.core.BrowserAdapter.verify_restored_record(
+                        br_dest.destination_identity,
+                        br_art,
+                        br_fence,
+                    )?
+                } catch {
+                    err => fail Error.from_restore_adapter("browser.verify_restored_record", err)
+                }
+            }
+            if !br_check.verified {
+                fail Error.PreconditionFailed {
+                    reason: "restored browser context failed record verification: ${br_check.detail}"
+                }
+            }
+            let (_, disk_meta, _) = try {
+                btm.adapter.browser.read_managed_profile_from_disk(br_path)?
+            } catch {
+                err => fail Error.from_restore_adapter("browser.read_restored_meta", err)
+            }
+            if disk_meta.account_label.trim().is_empty() || disk_meta.current_route.trim().is_empty() {
+                fail Error.PreconditionFailed {
+                    reason: "restored browser profile metadata is missing account_label or current_route"
+                }
+            }
+            let ss_path = std.path.normalize(std.path.join(br_path, btm.adapter.browser.STORAGE_STATE_FILENAME))
+            restored_browser_ss_path = .Some(ss_path)
+            browser_validation_opt = .Some(BrowserRestoreValidation {
+                profile_name: br_check.profile_name
+                destination_identity: br_check.destination_identity
+                expected_storage_digest: br_check.expected_storage_digest
+                actual_storage_digest: br_check.actual_storage_digest
+                account_label: disk_meta.account_label
+                restored_route: disk_meta.current_route
+                redacted: br_check.redacted
+                verified: br_check.verified
+                detail: br_check.detail
+            })
+            restored_domains.push("browser")
+        }
+
+        // 9f. Execute read-only data probes against the disposable copy (failing closed & rolling back if any fail!).
+        let probe_results = evaluate_data_probes(
+            manifest.data_probes,
+            restored_sqlite_path,
+            restored_uploads_path,
+            workspace_path,
+        )
+        for pr in probe_results {
+            if !pr.passed {
+                fail Error.PreconditionFailed {
+                    reason: "data probe '${pr.probe_id}' (${pr.domain}:${pr.target}) failed: ${pr.detail}"
+                }
+            }
+        }
+
+        // 9g. Build & durably write `<fork_root>/bindings.json` (`0600`, zero raw secrets!).
+        let env_vars: Vec<BindingEnvVar> = [
+            BindingEnvVar { name: "BTM_FORK_ID", value: fork_id.value.clone() },
+            BindingEnvVar { name: "BTM_CHECKPOINT_ID", value: cp_id.value.clone() },
+            BindingEnvVar { name: "BTM_WORKSPACE_DIR", value: workspace_path.clone() },
+        ]
+        if restored_sqlite_path is .Some(p) {
+            env_vars.push(BindingEnvVar { name: "BTM_SQLITE_PATH", value: p.clone() })
+        }
+        if restored_uploads_path is .Some(p) {
+            env_vars.push(BindingEnvVar { name: "BTM_UPLOADS_DIR", value: p.clone() })
+        }
+        if restored_job_queue_path is .Some(p) {
+            env_vars.push(BindingEnvVar { name: "BTM_JOB_QUEUE_DIR", value: p.clone() })
+        }
+        if restored_browser_ss_path is .Some(p) {
+            env_vars.push(BindingEnvVar { name: "BTM_BROWSER_STORAGE_STATE", value: p.clone() })
+        }
+        let bindings = ForkBindings {
+            schema_version: FORK_BINDINGS_SCHEMA_VERSION
+            fork_id: fork_id.clone()
+            checkpoint_id: cp_id.clone()
+            scenario_name: scenario_name.clone()
+            scenario_version
+            code_mode
+            workspace_path: workspace_path.clone()
+            workspace_disposable: workspace_materialized
+            expected_route: manifest.expected_route.clone()
+            sqlite_path: restored_sqlite_path
+            uploads_path: restored_uploads_path
+            job_queue_path: restored_job_queue_path
+            browser_storage_state_path: restored_browser_ss_path
+            env_vars
+        }
+        let bindings_path = persist_fork_bindings(dest_root, bindings.clone())?
+
+        let schema_report = SchemaVerificationReport {
+            status: if restored_sqlite_schema_opt.is_some() { "verified" } else { "not_applicable" }
+            basis: schema_basis.clone()
+            checkpoint_schema_fingerprint: checkpoint_sqlite_schema_opt
+            expected_schema_fingerprint: expected_sqlite_schema_opt
+            restored_schema_fingerprint: restored_sqlite_schema_opt
+            checkpoint_migration_version: checkpoint_mig
+            configured_migration_version: effective_configured_mig
+        }
+
+        if hook is .AbortAfterAllDomainsBeforeRegistryCommit {
+            fail Error.RestoreFailed {
+                reason: "injected crash hook AbortAfterAllDomainsBeforeRegistryCommit"
+                retryable: true
+            }
+        }
+
+        (restored_domains, bindings, bindings_path, schema_report, probe_results, browser_validation_opt)
+    }
+
+    let keep_dirty_for_crash_hook = hook is .AbortAfterJournalBeforeDomainRestore
+        | .AbortAfterWorkspaceBeforeSqlite
+        | .AbortAfterAllDomainsBeforeRegistryCommit
+
+    // ALWAYS release temporary checkpoint restore lease on every normal/error exit path
+    // (intentionally skipped on simulated crash hooks so startup reconciliation proves lease cleanup!).
+    if lease_acquired && !keep_dirty_for_crash_hook {
+        provide { btm.store.DiskCheckpointStore(store.clone()) } {
+            match try btm.core.CheckpointStore.release_lease(cp_id, lease_id, lease_holder, restore_store_fencing) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+    }
+
+    let (restored_domains, bindings, bindings_path, schema_report, probe_results, browser_validation_opt) =
+        match body_res {
+            .Ok(t) => t
+            .Err(err) => {
+                if !keep_dirty_for_crash_hook {
+                    let doms_clean = cleanup_fork_domains_with_handles(
+                        cfg,
+                        jq_rt,
+                        gen,
+                        op_id,
+                        planned_domains,
+                        ws_h,
+                        sq_h_opt,
+                        up_h_opt,
+                        jq_h_opt,
+                        br_h_opt,
+                    )
+                    let shell_clean = (try cleanup_fork_root_shell_safe(
+                        dest_root,
+                        dest_root_existed,
+                        fork_id,
+                        cp_id,
+                        sq_dest_opt.is_some(),
+                        created_dest_ancestors,
+                        false,
+                    )).is_ok()
+                    if doms_clean && shell_clean {
+                        match try retire_engine_journal(cfg.state_root, op_id) {
+                            .Ok(_) => ()
+                            .Err(_) => ()
+                        }
+                    }
+                }
+                fail err
+            }
+        }
+
+    // 10. Commit central Fork Registry record atomically under `<state_root>/forks/registry/<fork_id>.json`!
+    let owned_domains: Vec<OwnedForkDomainRecord> = []
+    for pd in planned_domains {
+        owned_domains.push(OwnedForkDomainRecord {
+            domain: pd.domain.clone()
+            destination_identity: pd.destination_identity.clone()
+            path: pd.path.clone()
+            source_identity: pd.source_identity.clone()
+            ownership: pd.ownership.clone()
+        })
+    }
+    let reg_record = ForkRegistryRecord {
+        schema_version: FORK_REGISTRY_SCHEMA_VERSION
+        fork_id: fork_id.clone()
+        checkpoint_id: cp_id.clone()
+        scenario_id: scenario_id.clone()
+        scenario_name: scenario_name.clone()
+        scenario_version
+        code_mode
+        code_revision: code_revision.clone()
+        dest_root: dest_root.clone()
+        dest_root_existed
+        state_root: cfg.state_root.clone()
+        target_identity: cfg.target_identity.clone()
+        canonical_repo_root: cfg.canonical_repo_root.clone()
+        generation: gen
+        status: .Active
+        created_at_epoch_ms: created_at_ms
+        bindings: bindings.clone()
+        owned_domains
+    }
+    let registry_path = match try persist_fork_registry_record(cfg.state_root, reg_record) {
+        .Ok(p) => p
+        .Err(err) => {
+            let doms_clean = cleanup_fork_domains_with_handles(
+                cfg,
+                jq_rt,
+                gen,
+                op_id,
+                planned_domains,
+                ws_h,
+                sq_h_opt,
+                up_h_opt,
+                jq_h_opt,
+                br_h_opt,
+            )
+            let shell_clean = (try cleanup_fork_root_shell_safe(
+                dest_root,
+                dest_root_existed,
+                fork_id,
+                cp_id,
+                sq_dest_opt.is_some(),
+                created_dest_ancestors,
+                false,
+            )).is_ok()
+            if doms_clean && shell_clean {
+                match try retire_engine_journal(cfg.state_root, op_id) {
+                    .Ok(_) => ()
+                    .Err(_) => ()
+                }
+            }
+            fail err
+        }
+    }
+
+    if hook is .AbortAfterRegistryCommitBeforeJournalRetire {
+        fail Error.RestoreFailed {
+            reason: "injected crash hook AbortAfterRegistryCommitBeforeJournalRetire"
+            retryable: true
+        }
+    }
+
+    // Best-effort journal retirement once central registry record is durable (reconcile_on_startup
+    // preserves committed Active forks and idempotently retires the journal if interrupted here).
+    match try retire_engine_journal(cfg.state_root, op_id) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+
+    RestoreResult {
+        project_id: cfg.project_id
+        fork_id
+        checkpoint_id: cp_id
+        scenario_id
+        scenario_name
+        scenario_version
+        code_mode
+        code_revision
+        workspace_materialized
+        dest_root
+        bindings_path
+        registry_path
+        target_identity: cfg.target_identity
+        worktree_id: cfg.worktree_id
+        generation: gen
+        restored_domains
+        bindings
+        schema_verification: schema_report
+        probe_results
+        browser_validation: browser_validation_opt
+        state_root: cfg.state_root
+    }
+}
+
+/// Safely discards a centrally registered disposable fork using `CleanupMode.DiscardOwnedFork`
+/// across all owned restored domains, leaving the live source repo, live sources, and source
+/// checkpoint 100% untouched.
+pub fn discard_fork(
+    req: DiscardForkRequest,
+) -> DiscardForkResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    match try discard_fork_inner(req) {
+        .Ok(res) => res
+        .Err(err) => fail err.for_discard()
+    }
+}
+
+priv fn discard_fork_inner(
+    req: DiscardForkRequest,
+) -> DiscardForkResult needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, btm.adapter.sqlite_ffi.SqliteEngine } fails { Error } {
+    if !is_valid_fork_id_token(req.fork_id) {
+        fail Error.InvalidArgument {
+            field: "fork_id"
+            reason: "fork_id '${req.fork_id}' must match ^fk_[A-Za-z0-9_-]{8,64}$"
+        }
+    }
+    let cfg = load_project_config(
+        req.cwd,
+        req.config_path,
+        req.state_root_override,
+        .None,
+        [],
+    )?
+    let git_toplevel = resolve_git_toplevel(cfg.canonical_repo_root)?
+    if git_toplevel != cfg.canonical_repo_root {
+        fail Error.PreconditionFailed {
+            reason: "configured workspace.repo_root '${cfg.canonical_repo_root}' is not Git toplevel '$git_toplevel'"
+        }
+    }
+    let git_common_dir = resolve_git_common_dir(cfg.canonical_repo_root)?
+    let jq_rt = resolve_job_queue_runtime(cfg.job_queue)?
+
+    if !path_exists_any(cfg.state_root) || !path_exists_any(fork_registry_dir(cfg.state_root)) {
+        fail Error.NotFound {
+            resource: req.fork_id.clone()
+            reason: "fork registry does not exist at state_root '${cfg.state_root}'"
+        }
+    }
+
+    let lock_specs = build_sorted_lock_specs(cfg, git_common_dir)?
+    let locks = acquire_engine_locks(lock_specs, req.lock_timeout_ms)?
+    defer release_engine_locks(move locks)
+
+    let bound_sources = bound_sources_for_config(cfg, jq_rt)
+    let existing_state = load_engine_state(cfg.state_root, cfg.project_id, cfg.target_identity, bound_sources)?
+    let pre_journals = list_engine_journals(cfg.state_root)?
+    let gen_floor = scan_observed_generation_floor(cfg, pre_journals)
+    let state_alloc = allocate_and_persist_generation(
+        cfg.state_root,
+        cfg.project_id,
+        cfg.target_identity,
+        bound_sources,
+        existing_state,
+        gen_floor,
+    )?
+    let gen = state_alloc.current_generation
+    let op_id = "op_discard_g${gen}_s${state_alloc.next_op_seq}"
+
+    let _ = reconcile_engine_on_startup(cfg, jq_rt, gen, op_id)?
+
+    let .Some(reg) = load_fork_registry_record(cfg.state_root, req.fork_id)? else {
+        fail Error.NotFound {
+            resource: req.fork_id.clone()
+            reason: "fork '${req.fork_id}' is not registered under '${cfg.state_root}'"
+        }
+    }
+    if reg.target_identity != cfg.target_identity
+        || reg.canonical_repo_root != cfg.canonical_repo_root
+    {
+        fail Error.PreconditionFailed {
+            reason: "fork registry record '${req.fork_id}' does not match project target/repo identity"
+        }
+    }
+    if reg.status is .Discarded {
+        return DiscardForkResult {
+            fork_id: reg.fork_id
+            checkpoint_id: reg.checkpoint_id
+            dest_root: reg.dest_root
+            status: .Discarded
+            cleaned_domains: []
+            generation: gen
+        }
+    }
+
+    // Shared ownership & confinement preflight BEFORE touching ANY domain or bindings.json!
+    let existing_forks = list_fork_registry_records(cfg.state_root)?
+    let _ = validate_fork_dest_confinement(
+        cfg,
+        git_common_dir,
+        reg.dest_root,
+        existing_forks,
+        .Some(reg.fork_id.value.clone()),
+    )?
+    let had_sqlite_domain = false
+    let seen_doms: Set<str> = Set.new()
+    for dom in reg.owned_domains {
+        if !seen_doms.insert(dom.domain.clone()) {
+            fail Error.PreconditionFailed {
+                reason: "fork registry record '${reg.fork_id.value}' contains duplicate domain '${dom.domain}'"
+            }
+        }
+        validate_expected_fork_domain_layout(
+            cfg,
+            git_common_dir,
+            ForkDomainLayoutCheck {
+                fork_id: reg.fork_id.clone()
+                dest_root: reg.dest_root.clone()
+                domain: dom.domain.clone()
+                destination_identity: dom.destination_identity.clone()
+                domain_path: dom.path.clone()
+                ownership: dom.ownership.clone()
+            },
+            existing_forks,
+            .Some(reg.fork_id.value.clone()),
+        )?
+        if dom.domain == "sqlite" {
+            had_sqlite_domain = true
+        }
+    }
+    let _ = verify_bindings_file_owned_if_present(
+        reg.dest_root,
+        reg.fork_id,
+        reg.checkpoint_id,
+        false,
+    )?
+
+    let cleaned_domains: Vec<str> = []
+    let failures: Vec<str> = []
+    let has_non_retryable = false
+    for dom in reg.owned_domains {
+        let outcome_res: Result<btm.core.CleanupOutcome, Error> = match dom.domain {
+            "workspace" => {
+                let st = try {
+                    btm.adapter.workspace.AdapterState.new(build_workspace_adapter_config(cfg, gen))?
+                } catch {
+                    err => fail Error.from_discard_adapter("discard.workspace.init", err)
+                }
+                st.register_explicit_path(dom.destination_identity, dom.path)
+                let h = std.sync.Shared.new_mutex(st)
+                provide { btm.adapter.workspace.WorkspaceAdapter.Git(move h) } {
+                    match try btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(cfg.target_identity, gen, op_id)
+                        mode: .DiscardOwnedFork
+                    }) {
+                        .Ok(o) => .Ok(o)
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.workspace.cleanup", err))
+                    }
+                }
+            }
+            "sqlite" => {
+                let .Some(sq_cfg) = cfg.sqlite else {
+                    has_non_retryable = true
+                    failures.push("sqlite: sqlite is not configured")
+                    continue
+                }
+                let st = try {
+                    btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
+                } catch {
+                    err => fail Error.from_discard_adapter("discard.sqlite.init", err)
+                }
+                st.register_explicit_path(dom.destination_identity, dom.path)
+                let h = std.sync.Shared.new_mutex(st)
+                provide { btm.adapter.sqlite.DbAdapter.Sqlite(move h) } {
+                    match try btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(sq_cfg.source_identity, gen, op_id)
+                        mode: .DiscardOwnedFork
+                    }) {
+                        .Ok(o) => .Ok(o)
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.sqlite.cleanup", err))
+                    }
+                }
+            }
+            "uploads" => {
+                let .Some(up_cfg) = cfg.uploads else {
+                    has_non_retryable = true
+                    failures.push("uploads: uploads is not configured")
+                    continue
+                }
+                let st = try {
+                    btm.adapter.fixtures.FixtureAdapterState.new_uploads(build_uploads_config(cfg, up_cfg, gen))?
+                } catch {
+                    err => fail Error.from_discard_adapter("discard.uploads.init", err)
+                }
+                st.register_explicit_path(dom.destination_identity, dom.path)
+                let h = std.sync.Shared.new_mutex(st)
+                provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(move h) } {
+                    match try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(up_cfg.source_namespace, gen, op_id)
+                        mode: .DiscardOwnedFork
+                    }) {
+                        .Ok(o) => .Ok(o)
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.uploads.cleanup", err))
+                    }
+                }
+            }
+            "job_queue" => {
+                let .Some(jq_info) = jq_rt else {
+                    has_non_retryable = true
+                    failures.push("job_queue: job_queue is not configured")
+                    continue
+                }
+                let st = try {
+                    btm.adapter.fixtures.FixtureAdapterState.new_job_queue(build_job_queue_config(cfg, jq_info, gen))?
+                } catch {
+                    err => fail Error.from_discard_adapter("discard.job_queue.init", err)
+                }
+                st.register_explicit_path(dom.destination_identity, dom.path)
+                let h = std.sync.Shared.new_mutex(st)
+                provide { btm.adapter.fixtures.ServiceAdapter.Fixtures(move h) } {
+                    match try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(jq_info.namespace_identity, gen, op_id)
+                        mode: .DiscardOwnedFork
+                    }) {
+                        .Ok(o) => .Ok(o)
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.job_queue.cleanup", err))
+                    }
+                }
+            }
+            "browser" => {
+                let .Some(br_cfg) = cfg.browser else {
+                    has_non_retryable = true
+                    failures.push("browser: browser is not configured")
+                    continue
+                }
+                let st = try {
+                    btm.adapter.browser.AdapterState.new(
+                        build_browser_adapter_config(cfg, br_cfg, br_cfg.canonical_input_path, gen),
+                    )?
+                } catch {
+                    err => fail Error.from_discard_adapter("discard.browser.init", err)
+                }
+                st.register_explicit_path(dom.destination_identity, dom.path)
+                let h = std.sync.Shared.new_mutex(st)
+                provide { btm.adapter.browser.BrowserAdapter.Playwright(move h) } {
+                    match try btm.core.BrowserAdapter.cleanup_owned(btm.core.CleanupRequest {
+                        ownership: dom.ownership.clone()
+                        fencing: make_fencing(br_cfg.source_profile_identity, gen, op_id)
+                        mode: .DiscardOwnedFork
+                    }) {
+                        .Ok(o) => .Ok(o)
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.browser.cleanup", err))
+                    }
+                }
+            }
+            other => {
+                has_non_retryable = true
+                failures.push("unknown domain '$other'")
+                continue
+            }
+        }
+        match outcome_res {
+            .Ok(outcome) => match check_cleanup_outcome_ok(dom.domain, dom.destination_identity, outcome) {
+                .Ok(_) => cleaned_domains.push(dom.domain.clone())
+                .Err(msg) => {
+                    if !(outcome is .TransientFailure { .. }) {
+                        has_non_retryable = true
+                    }
+                    failures.push(msg)
+                }
+            }
+            .Err(err) => {
+                if !err.is_retryable() {
+                    has_non_retryable = true
+                }
+                failures.push("${dom.domain}: ${err.message()}")
+            }
+        }
+    }
+
+    if !failures.is_empty() {
+        let partial = ForkRegistryRecord { status: .PartialCleanup, ..reg.clone() }
+        if (try persist_fork_registry_record(cfg.state_root, partial)) is .Err(perr) {
+            failures.push("registry_update: ${perr.message()}")
+        }
+        let joined = std.text.join(failures, "; ")
+        if has_non_retryable {
+            fail Error.PreconditionFailed {
+                reason: "discard refused for fork '${reg.fork_id.value}' (requires operator inspection): $joined"
+            }
+        }
+        fail Error.DiscardFailed {
+            reason: "partial cleanup discarding fork '${reg.fork_id.value}': $joined"
+            retryable: true
+        }
+    }
+
+    if (try cleanup_fork_root_shell_safe(
+        reg.dest_root,
+        reg.dest_root_existed,
+        reg.fork_id,
+        reg.checkpoint_id,
+        had_sqlite_domain,
+        [],
+        false,
+    )) is .Err(shell_err) {
+        if !cleaned_domains.is_empty() {
+            let partial = ForkRegistryRecord { status: .PartialCleanup, ..reg.clone() }
+            match try persist_fork_registry_record(cfg.state_root, partial) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail shell_err
+    }
+    let updated = ForkRegistryRecord { status: .Discarded, ..reg.clone() }
+    let _ = persist_fork_registry_record(cfg.state_root, updated)?
+
+    DiscardForkResult {
+        fork_id: reg.fork_id
+        checkpoint_id: reg.checkpoint_id
+        dest_root: reg.dest_root
+        status: .Discarded
+        cleaned_domains
+        generation: gen
+    }
+}

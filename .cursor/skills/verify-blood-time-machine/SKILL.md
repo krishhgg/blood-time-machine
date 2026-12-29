@@ -1,6 +1,6 @@
 ---
 name: verify-blood-time-machine
-description: "End-to-end verification skill for the Blood Time Machine (bdev-tm) CLI. Use when verifying bdev-tm version, help, save checkpoint capture, blood-suite/v1 JSON contract output, malformed-argument diagnostics, or non-mutating command refusals against a real compiled binary, and whenever a PR adds, changes, or removes a user-facing CLI feature."
+description: "End-to-end verification skill for the Blood Time Machine (bdev-tm) CLI. Use when verifying bdev-tm version, help, save checkpoint capture, restore disposable forks and bindings, blood-suite/v1 JSON contract output, malformed-argument diagnostics, or non-mutating command refusals against a real compiled binary, and whenever a PR adds, changes, or removes a user-facing CLI feature."
 ---
 
 # Verify Blood Time Machine
@@ -44,9 +44,9 @@ Run Doctor before the first Drive step and again whenever any invocation behaves
 
 ## Drive
 
-Drive executes the real compiled binary in `<run-dir>/bin/bdev-tm` and contract parity validators against all 156 mapped cases across the five feature groups in [features/README.md](features/README.md) (133 CLI cases + 23 contract linkage parity cases; 99 positive JSON envelopes strictly schema-validated with duplicate-key, non-standard JSON constant, and explicit-`null` rejection). Each invocation runs with `cwd` set to `<run-dir>/workspace` (or the isolated `<run-dir>/save-fixtures` project for `cli-save`, keeping `<run-dir>/workspace`, `<run-dir>/env`, and the repository working tree untouched) and clean isolated `HOME`, `TMPDIR`, `TMP`, `TEMP`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME` inside `<run-dir>/env/`. Before and after every invocation (including after subprocess timeouts), the driver computes SHA-256 fingerprints of every file path, permission mode, raw byte payload, and symlink target hash in `<run-dir>/workspace`, `<run-dir>/env/`, and the repository working tree (excluding only `.git/`, `.blood/`, `__pycache__/`, `node_modules/`, `.pnpm-store/`, top-level `target/`, `build/`, `dist/`, `out/`, `*.k2`, and `*.pyc`, while covering all tracked, modified, and untracked files plus repo-root `./bdev-tm`).
+Drive executes the real compiled binary in `<run-dir>/bin/bdev-tm` and contract parity validators against all 171 mapped cases across the six feature groups in [features/README.md](features/README.md) (148 CLI cases + 23 contract linkage parity cases; 109 positive JSON envelopes strictly schema-validated with duplicate-key, non-standard JSON constant, and explicit-`null` rejection). Each invocation runs with `cwd` set to `<run-dir>/workspace` (or the isolated `<run-dir>/save-fixtures` / `<run-dir>/restore-fixtures` project for `cli-save` / `cli-restore`, keeping `<run-dir>/workspace`, `<run-dir>/env`, and the repository working tree untouched) and clean isolated `HOME`, `TMPDIR`, `TMP`, `TEMP`, `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, and `XDG_CACHE_HOME` inside `<run-dir>/env/`. Before and after every invocation (including after subprocess timeouts), the driver computes SHA-256 fingerprints of every file path, permission mode, raw byte payload, and symlink target hash in `<run-dir>/workspace`, `<run-dir>/env/`, and the repository working tree (excluding only `.git/`, `.blood/`, `__pycache__/`, `node_modules/`, `.pnpm-store/`, top-level `target/`, `build/`, `dist/`, `out/`, `*.k2`, and `*.pyc`, while covering all tracked, modified, and untracked files plus repo-root `./bdev-tm`).
 
-Drive all five mapped feature groups in both human text and `--json` / `--format json` modes plus contract linkage parity:
+Drive all six mapped feature groups in both human text and `--json` / `--format json` modes plus contract linkage parity:
 
 ```sh
 .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py \
@@ -56,7 +56,7 @@ Drive all five mapped feature groups in both human text and `--json` / `--format
   --evidence-dir "$EVIDENCE_DIR"
 ```
 
-To drive a single feature file from [features/README.md](features/README.md), pass one of `cli-version-help-json`, `cli-malformed-arguments`, `cli-unsupported-commands`, `cli-save`, or `contract-linkage-parity` to `--feature`:
+To drive a single feature file from [features/README.md](features/README.md), pass one of `cli-version-help-json`, `cli-malformed-arguments`, `cli-unsupported-commands`, `cli-save`, `cli-restore`, or `contract-linkage-parity` to `--feature`:
 
 ```sh
 .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py \
@@ -80,7 +80,7 @@ To drive one literal CLI invocation from a feature recipe with `HEAD` verificati
   -- --version --json
 ```
 
-To run the full lifecycle (Launch, Doctor, Drive all 156 cases across all five feature groups, and automatic `try/finally` Cleanup on both success and failure) in one command:
+To run the full lifecycle (Launch, Doctor, Drive all 171 cases across all six feature groups, and automatic `try/finally` Cleanup on both success and failure) in one command:
 
 ```sh
 .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py \
@@ -100,7 +100,7 @@ Every run binds all artifacts to the same `(run_id, git_revision, binary_sha256)
 - `features/<feature-id>.json`: one entry per CLI invocation recording `case_id`, `feature_id`, `sub_feature`, `run_id`, `git_revision`, logical `binary_path`, `binary_sha256`, exact `argv`, separate `stdout` and `stderr`, raw byte lengths, `exit_code`, `timed_out`, independent schema validation outcome against `contracts/v1/bdev-contract.schema.json`, and before/after SHA-256 content fingerprints.
 - `exec/<case-id>.json`: per-command proof produced by `--mode exec` (with `expected_exit_code`, `exit_code`, `timed_out`, schema check, and fingerprints).
 - `cleanup.json`: confirmation that `<run-dir>` was removed and `<evidence-dir>` survived.
-- `summary.json` and `summary.md`: aggregate pass/fail counts, schema counts, non-mutation counts, stale/mismatched report checks, pre-write hygiene block counts, and hygiene audit. `overall_passed` is `true` only when Launch, Doctor, all five feature groups, all exec records, Cleanup, and hygiene pass for the same `(run_id, git_revision, binary_sha256)` with zero stale/mismatched reports and zero run-bound `hygiene-block.json` entries.
+- `summary.json` and `summary.md`: aggregate pass/fail counts, schema counts, non-mutation counts, stale/mismatched report checks, pre-write hygiene block counts, and hygiene audit. `overall_passed` is `true` only when Launch, Doctor, all six feature groups, all exec records, Cleanup, and hygiene pass for the same `(run_id, git_revision, binary_sha256)` with zero stale/mismatched reports and zero run-bound `hygiene-block.json` entries.
 
 Proof standards:
 
@@ -148,7 +148,7 @@ All verification helpers live under `.cursor/skills/verify-blood-time-machine/he
    .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode cleanup --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"
 
    # Single-command isolated invocation with explicit expected exit code
-   .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode exec --feature cli-unsupported-commands --case restore-json --expect-exit 2 --expect-json --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR" -- restore --json
+   .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode exec --feature cli-unsupported-commands --case undo-json --expect-exit 2 --expect-json --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR" -- undo --json
 
    # Full lifecycle with automatic try/finally cleanup (optional --sentinel-file <path>, --timeout-sec <sec>)
    .cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode all --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"

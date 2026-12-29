@@ -185,6 +185,7 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
         "features/cli-malformed-arguments.json",
         "features/cli-unsupported-commands.json",
         "features/cli-save.json",
+        "features/cli-restore.json",
         "features/contract-linkage-parity.json",
     ]
     for rel in required_files:
@@ -193,15 +194,16 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
     summary = json.loads((ok_evidence / "summary.json").read_text(encoding="utf-8"))
     assert summary["overall_passed"] is True and summary["passed"] is True
     assert summary["hygiene"]["passed"] is True and summary["hygiene"]["findings_count"] == 0
-    assert summary["totals"]["cases"] == 156 and summary["totals"]["passed"] == 156
-    assert summary["totals"]["schema_checked"] == 99 and summary["totals"]["schema_passed"] == 99
-    assert summary["totals"]["non_mutation_clean"] == 156
+    assert summary["totals"]["cases"] == 171 and summary["totals"]["passed"] == 171
+    assert summary["totals"]["schema_checked"] == 109 and summary["totals"]["schema_passed"] == 109
+    assert summary["totals"]["non_mutation_clean"] == 171
 
     by_feature = {entry["feature_id"]: entry for entry in summary["features"]}
-    assert by_feature["cli-version-help-json"]["passed_cases"] == 20
+    assert by_feature["cli-version-help-json"]["passed_cases"] == 23
     assert by_feature["cli-malformed-arguments"]["passed_cases"] == 45
-    assert by_feature["cli-unsupported-commands"]["passed_cases"] == 50
+    assert by_feature["cli-unsupported-commands"]["passed_cases"] == 45
     assert by_feature["cli-save"]["passed_cases"] == 18
+    assert by_feature["cli-restore"]["passed_cases"] == 17
     assert by_feature["contract-linkage-parity"]["passed_cases"] == 23
 
     run_id = summary["run_id"]
@@ -215,6 +217,7 @@ def test_normal_and_simulated_failure_all(ctx: TestContext) -> None:
         "features/cli-malformed-arguments.json",
         "features/cli-unsupported-commands.json",
         "features/cli-save.json",
+        "features/cli-restore.json",
         "features/contract-linkage-parity.json",
     ):
         doc = json.loads((ok_evidence / rel).read_text(encoding="utf-8"))
@@ -506,12 +509,12 @@ def test_p0_2_evidence_escape_and_symlinks(ctx: TestContext) -> None:
                 "--feature",
                 "cli-unsupported-commands",
                 "--case",
-                "restore-expect-2",
+                "undo-expect-2",
                 "--expect-json",
                 "--expect-exit",
                 "2",
                 "--",
-                "restore",
+                "undo",
                 "--json",
             ]
         )
@@ -528,17 +531,17 @@ def test_p0_2_evidence_escape_and_symlinks(ctx: TestContext) -> None:
                 "--feature",
                 "cli-unsupported-commands",
                 "--case",
-                "restore-expect-0-mismatch",
+                "undo-expect-0-mismatch",
                 "--expect-json",
                 "--expect-exit",
                 "0",
                 "--",
-                "restore",
+                "undo",
                 "--json",
             ]
         )
         assert proc_ex_bad.returncode != 0
-        mismatch_doc = json.loads((ev_dir / "exec" / "restore-expect-0-mismatch.json").read_text(encoding="utf-8"))
+        mismatch_doc = json.loads((ev_dir / "exec" / "undo-expect-0-mismatch.json").read_text(encoding="utf-8"))
         assert mismatch_doc["passed"] is False and mismatch_doc["exit_code"] == 2
 
         victim_out = base / "symlink-victim-out.json"
@@ -565,8 +568,8 @@ def test_p0_2_evidence_escape_and_symlinks(ctx: TestContext) -> None:
 
         victim_subdir = base / "symlink-victim-subdir"
         victim_subdir.mkdir()
-        (ev_dir / "exec" / "restore-expect-2.json").unlink()
-        (ev_dir / "exec" / "restore-expect-0-mismatch.json").unlink()
+        (ev_dir / "exec" / "undo-expect-2.json").unlink()
+        (ev_dir / "exec" / "undo-expect-0-mismatch.json").unlink()
         (ev_dir / "exec").rmdir()
         os.symlink(victim_subdir, ev_dir / "exec")
         proc_sym_dir = run_helper(
@@ -718,7 +721,7 @@ def test_p1_3_pre_write_hygiene_leaves_credentials_and_browser_storage(ctx: Test
 
 
 def test_p1_hygiene_block_fails_final_summary_through_cleanup(ctx: TestContext) -> None:
-    """Start from a fully passing 156/156 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
+    """Start from a fully passing 171/171 run, inject hygiene blocks, run cleanup, assert summary FAILS."""
     base = ctx.base
     run_dir = base / "run-hb-summary"
     ev_dir = base / "ev-hb-summary"
@@ -936,7 +939,7 @@ def test_p1_duplicate_exec_case_id_preserves_failure(ctx: TestContext) -> None:
     )
 
     try:
-        # 1. Failing exec --case-id dup-case (restore exits 2, asserting exit 0 fails and records passed=False).
+        # 1. Failing exec --case-id dup-case (undo exits 2, asserting exit 0 fails and records passed=False).
         proc_fail = run_helper(
             [
                 "--mode",
@@ -953,7 +956,7 @@ def test_p1_duplicate_exec_case_id_preserves_failure(ctx: TestContext) -> None:
                 "--expect-exit",
                 "0",
                 "--",
-                "restore",
+                "undo",
                 "--json",
             ]
         )
@@ -1072,8 +1075,9 @@ def test_p2_manual_cleanup_without_drive_generates_summary(ctx: TestContext) -> 
     assert summary_json["cleanup_passed"] is True
     assert summary_json["exec_count"] == 1
     assert summary_json["missing_features"] == sorted(verify_cli.FEATURE_IDS)
-    assert len(summary_json["missing_features"]) == 5
+    assert len(summary_json["missing_features"]) == 6
     assert "cli-save" in summary_json["missing_features"]
+    assert "cli-restore" in summary_json["missing_features"]
     assert "contract-linkage-parity" in summary_json["missing_features"]
     assert summary_json["overall_passed"] is False and summary_json["passed"] is False
     assert any("missing feature report(s)" in reason for reason in summary_json["incomplete_reasons"])
@@ -1238,7 +1242,7 @@ def main() -> int:
     total = len(SUITES)
     print(
         f"OK: cleanup and isolation self-test passed all {total}/{total} registered regression suites "
-        "(156/156 cases: 133 CLI + 23 contract linkage parity, 99/99 positive schema checks, "
+        "(171/171 cases: 148 CLI + 23 contract linkage parity, 109/109 positive schema checks, "
         "working-tree dirty/untracked fingerprinting, atomic ownership/pairing/symlink guards, "
         "--case escape guards, pre-write leaf/credential/storage hygiene canaries, "
         "hygiene-block summary failure through cleanup, standalone launch failure cleanup, "

@@ -28,7 +28,6 @@ import validate_contracts  # noqa: E402
 
 
 PLANNED_COMMANDS = [
-    "restore",
     "undo",
     "fork",
     "diff",
@@ -321,7 +320,16 @@ def main() -> int:
             checks += 1
 
         # 2. Help commands (text & JSON)
-        for args in ([], ["--help"], ["-h"], ["help"], ["save", "--help"], ["help", "save"]):
+        for args in (
+            [],
+            ["--help"],
+            ["-h"],
+            ["help"],
+            ["save", "--help"],
+            ["help", "save"],
+            ["restore", "--help"],
+            ["help", "restore"],
+        ):
             proc = run_bdev(binary, args, workdir)
             assert proc.returncode == 0, f"{args}: expected exit 0, got {proc.returncode}"
             assert proc.stderr == "", f"{args}: unexpected stderr {proc.stderr!r}"
@@ -336,7 +344,12 @@ def main() -> int:
             assert env["command"] == "help"
             assert env["ok"] is True
             by_name = {entry["name"]: entry["implemented"] for entry in env["data"]["commands"]}
-            assert by_name["version"] is True and by_name["help"] is True and by_name["save"] is True
+            assert (
+                by_name["version"] is True
+                and by_name["help"] is True
+                and by_name["save"] is True
+                and by_name["restore"] is True
+            )
             for planned in PLANNED_COMMANDS:
                 assert by_name[planned] is False, f"help JSON marked {planned} implemented"
             checks += 1
@@ -379,6 +392,9 @@ def main() -> int:
             ["save", "--unknown-flag"],
             ["save"],
             ["save", "cp_reserved01"],
+            ["restore"],
+            ["restore", "scen", "--current-code", "--original-code"],
+            ["restore", "scen", "--revision", "-badflag"],
         ]
         for args in malformed_text:
             proc = run_bdev(binary, args, workdir)
@@ -401,6 +417,10 @@ def main() -> int:
             ["save", "--unknown-flag", "--json"],
             ["save", "--json"],
             ["save", "cp_reserved01", "--json"],
+            ["restore", "--json"],
+            ["restore", "scen", "--current-code", "--original-code", "--json"],
+            ["restore", "scen", "--original-code", "--revision", "HEAD", "--json"],
+            ["restore", "scen", "--revision", "-badflag", "--json"],
         ]
         for args in malformed_json:
             proc = run_bdev(binary, args, workdir)
@@ -1049,9 +1069,367 @@ def main() -> int:
                     assert list(clean_dir.iterdir()) == [], f"{combo_name}: leftovers in {clean_dir}"
             checks += 1
 
+        # 7. Real end-to-end `bdev-tm restore` tests (Phase 5A-1b)
+        restore_root = root / "restore-e2e"
+        restore_root.mkdir()
+        r_state = restore_root / "state"
+        r_locks = restore_root / "locks"
+        r_locks.mkdir()
+        r_env = {**os.environ, "BTM_LOCK_DIR": str(r_locks)}
+        rfx = seed_five_domain_project(restore_root)
+        r_repo: Path = rfx["repo"]
+        r_cfg: Path = rfx["cfg_file"]
+        r_c1_oid: str = rfx["head_oid"]
+        r_canaries: list[str] = rfx["canaries"]
+
+        # Enhance config with expected_route + data_probes and create commit c2
+        r_cfg_doc = json.loads(r_cfg.read_text(encoding="utf-8"))
+        r_cfg_doc["expected_route"] = "/checkout"
+        r_cfg_doc["data_probes"] = [
+            {"probe_id": "p_cnt", "domain": "sqlite", "target": "SELECT COUNT(*) FROM orders", "expected": "2"},
+            {"probe_id": "p_row1", "domain": "sqlite", "target": "row:orders:1", "expected": "open"},
+        ]
+        r_cfg.write_text(json.dumps(r_cfg_doc, indent=2), encoding="utf-8")
+        (r_repo / "src" / "app.txt").write_text("v2-e2e-committed\n", encoding="utf-8")
+        git_run(r_repo, "add", ".")
+        git_run(r_repo, "commit", "-m", "v2 with probes")
+        r_c2_oid = git_run(r_repo, "rev-parse", "HEAD")
+        assert r_c2_oid != r_c1_oid
+
+        # Dirty edit + staged file + allowlisted untracked file saved in cp1, then v2 in cp2
+        (r_repo / "src" / "app.txt").write_text("v2-e2e-saved-dirty\n", encoding="utf-8")
+        (r_repo / "staged.txt").write_text("staged-e2e\n", encoding="utf-8")
+        git_run(r_repo, "add", "staged.txt")
+        (r_repo / "allow_ok.txt").write_text("allowlisted-e2e\n", encoding="utf-8")
+
+        proc_rs1 = run_bdev(
+            binary,
+            [
+                "save",
+                "checkout-flow",
+                "--state-root",
+                str(r_state),
+                "--allow-untracked",
+                "allow_ok.txt",
+                "--json",
+            ],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rs1.returncode == 0, f"restore setup save v1 failed: {proc_rs1.stdout} {proc_rs1.stderr}"
+        r_cp1 = assert_valid_json_envelope(proc_rs1.stdout, root_schema, "r-save-1")["correlation_ids"]["checkpoint_id"]
+
+        (r_repo / "src" / "app.txt").write_text("v2-e2e-latest-dirty\n", encoding="utf-8")
+        proc_rs2 = run_bdev(
+            binary,
+            [
+                "save",
+                "checkout-flow",
+                "--state-root",
+                str(r_state),
+                "--allow-untracked",
+                "allow_ok.txt",
+                "--json",
+            ],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rs2.returncode == 0
+        r_cp2 = assert_valid_json_envelope(proc_rs2.stdout, root_schema, "r-save-2")["correlation_ids"]["checkpoint_id"]
+        checks += 1
+
+        # 7a. --allow-migrations fails closed immediately with NOT_IMPLEMENTED exit 2 BEFORE creating dest!
+        am_dest = restore_root / "never-allow-mig-dest"
+        proc_am = run_bdev(
+            binary,
+            [
+                "restore",
+                "checkout-flow",
+                "--allow-migrations",
+                "--dest",
+                str(am_dest),
+                "--state-root",
+                str(r_state),
+                "--json",
+            ],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_am.returncode == 2 and proc_am.stderr == ""
+        env_am = assert_valid_json_envelope(proc_am.stdout, root_schema, "restore-allow-migrations")
+        assert env_am["command"] == "restore" and env_am["status"] == "blocked" and env_am["ok"] is False
+        assert env_am["errors"][0]["code"] == "NOT_IMPLEMENTED"
+        assert "5A-1c" in env_am["errors"][0]["message"]
+        assert not am_dest.exists()
+        checks += 1
+
+        # 7b. Mutate live working tree + live SQLite (same schema, extra row) + live uploads AFTER save
+        (r_repo / "src" / "app.txt").write_text("v3-e2e-live-human-edit\n", encoding="utf-8")
+        r_db = restore_root / "sqlite" / "app.sqlite"
+        conn = sqlite3.connect(str(r_db))
+        conn.execute("INSERT INTO orders VALUES (3, 'live_after_save', 777)")
+        conn.commit()
+        conn.close()
+        (restore_root / "uploads" / "avatar.bin").write_bytes(b"\x99\x88")
+        live_snap_before = snapshot_files_sha256(rfx["source_files"])
+
+        # 7c. Default --current-code by scenario name (resolves latest cp2)
+        proc_rcur = run_bdev(
+            binary,
+            ["restore", "checkout-flow", "--state-root", str(r_state), "--json"],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rcur.returncode == 0, f"restore --current-code failed: {proc_rcur.stdout} {proc_rcur.stderr}"
+        assert proc_rcur.stderr == ""
+        env_rcur = assert_valid_json_envelope(proc_rcur.stdout, root_schema, "restore-current-code")
+        assert env_rcur["command"] == "restore" and env_rcur["status"] == "ok" and env_rcur["ok"] is True
+        assert env_rcur["correlation_ids"]["checkpoint_id"] == r_cp2
+        fk_cur = env_rcur["correlation_ids"]["fork_id"]
+        assert fk_cur.startswith("fk_")
+        d_cur = env_rcur["data"]
+        assert d_cur["code_mode"] == "current_code"
+        assert d_cur["workspace_materialized"] is False
+        assert d_cur["schema_verification"]["basis"] == "live_source"
+        assert d_cur["schema_verification"]["status"] == "verified"
+        assert len(d_cur["probe_results"]) == 2 and all(p["passed"] for p in d_cur["probe_results"])
+        assert d_cur["browser_validation"]["verified"] is True
+        assert (r_repo / "src" / "app.txt").read_text(encoding="utf-8") == "v3-e2e-live-human-edit\n"
+        # Verify 0600 bindings.json + central registry + restored SQLite has 2 rows while live has 3!
+        b_path = Path(d_cur["bindings_path"])
+        assert b_path.is_file() and (os.lstat(b_path).st_mode & 0o777) == 0o600
+        reg_path = r_state / "forks" / "registry" / f"{fk_cur}.json"
+        assert reg_path.is_file() and json.loads(reg_path.read_text(encoding="utf-8"))["status"] == "active"
+        conn_fk = sqlite3.connect(d_cur["bindings"]["sqlite_path"])
+        assert conn_fk.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 2
+        conn_fk.close()
+        conn_live = sqlite3.connect(str(r_db))
+        assert conn_live.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 3
+        conn_live.close()
+        assert snapshot_files_sha256(rfx["source_files"]) == live_snap_before
+        for canary in r_canaries:
+            assert canary not in proc_rcur.stdout and canary not in proc_rcur.stderr
+            for p in Path(d_cur["dest_root"]).rglob("*"):
+                if p.is_file():
+                    assert canary.encode("utf-8") not in p.read_bytes()
+        checks += 1
+
+        # 7d. --original-code by exact cp1 ID with custom --dest (central registry STILL in state_root!)
+        custom_orig_dest = restore_root / "custom-orig-fork"
+        proc_rorig = run_bdev(
+            binary,
+            [
+                "restore",
+                r_cp1,
+                "--original-code",
+                "--dest",
+                str(custom_orig_dest),
+                "--state-root",
+                str(r_state),
+                "--json",
+            ],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rorig.returncode == 0, f"restore --original-code failed: {proc_rorig.stdout} {proc_rorig.stderr}"
+        env_rorig = assert_valid_json_envelope(proc_rorig.stdout, root_schema, "restore-original-code")
+        fk_orig = env_rorig["correlation_ids"]["fork_id"]
+        d_orig = env_rorig["data"]
+        assert d_orig["code_mode"] == "original_code" and d_orig["workspace_materialized"] is True
+        assert d_orig["schema_verification"]["basis"] == "checkpoint"
+        assert (custom_orig_dest / "workspace" / "src" / "app.txt").read_text(encoding="utf-8") == "v2-e2e-saved-dirty\n"
+        assert (custom_orig_dest / "workspace" / "staged.txt").read_text(encoding="utf-8") == "staged-e2e\n"
+        assert (custom_orig_dest / "workspace" / "allow_ok.txt").read_text(encoding="utf-8") == "allowlisted-e2e\n"
+        assert (r_state / "forks" / "registry" / f"{fk_orig}.json").is_file()
+        assert snapshot_files_sha256(rfx["source_files"]) == live_snap_before
+        checks += 1
+
+        # 7e. --revision <c1> with refs/replace AND core.sparseCheckout=true planted on source repo!
+        git_run(r_repo, "replace", r_c1_oid, r_c2_oid)
+        git_run(r_repo, "config", "core.sparseCheckout", "true")
+        (r_repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+        (r_repo / ".git" / "info" / "sparse-checkout").write_text("src/\n", encoding="utf-8")
+        proc_rrev = run_bdev(
+            binary,
+            ["restore", r_cp1, "--revision", r_c1_oid, "--state-root", str(r_state), "--json"],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rrev.returncode == 0, f"restore --revision failed: {proc_rrev.stdout} {proc_rrev.stderr}"
+        env_rrev = assert_valid_json_envelope(proc_rrev.stdout, root_schema, "restore-revision")
+        d_rev = env_rrev["data"]
+        assert d_rev["code_mode"] == "revision" and d_rev["code_revision"] == r_c1_oid
+        assert d_rev["schema_verification"]["basis"] == "declared_revision"
+        rev_ws = Path(d_rev["bindings"]["workspace_path"])
+        assert (rev_ws / "src" / "app.txt").read_text(encoding="utf-8") == "v1-e2e-committed\n"
+        assert (rev_ws / "package-lock.json").is_file()
+        assert snapshot_files_sha256(rfx["source_files"]) == live_snap_before
+        checks += 1
+
+        # 7f. --dest refusals (inside repo, overlapping uploads, symlink) -> exit 2, zero residue!
+        sym_dest = restore_root / "sym-dest"
+        sym_tgt = restore_root / "sym-target"
+        sym_tgt.mkdir()
+        os.symlink(sym_tgt, sym_dest)
+        for d_lbl, bad_d in (
+            ("dest-in-repo", r_repo / "nested_fork"),
+            ("dest-uploads", restore_root / "uploads"),
+            ("dest-symlink", sym_dest),
+            ("dest-state-store", r_state / "store" / "bad"),
+        ):
+            proc_bd = run_bdev(
+                binary,
+                [
+                    "restore",
+                    "checkout-flow",
+                    "--dest",
+                    str(bad_d),
+                    "--state-root",
+                    str(r_state),
+                    "--json",
+                ],
+                r_repo,
+                env=r_env,
+                check_cwd_unchanged=False,
+            )
+            assert proc_bd.returncode == 2 and proc_bd.stderr == "", f"{d_lbl}: got {proc_bd.returncode}"
+            env_bd = assert_valid_json_envelope(proc_bd.stdout, root_schema, d_lbl)
+            assert env_bd["status"] == "error" and env_bd["ok"] is False
+            checks += 1
+
+        # 7g. Schema drift refusal (ALTER TABLE on live SQLite -> --current-code fails exit 2 SCHEMA_DRIFT,
+        #     zero leftover fork dir created!)
+        forks_before_drift = sorted(p.name for p in (r_state / "forks").iterdir())
+        conn_dr = sqlite3.connect(str(r_db))
+        conn_dr.execute("ALTER TABLE orders ADD COLUMN notes TEXT")
+        conn_dr.commit()
+        conn_dr.close()
+        proc_drift = run_bdev(
+            binary,
+            ["restore", "checkout-flow", "--current-code", "--state-root", str(r_state), "--json"],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_drift.returncode == 2 and proc_drift.stderr == ""
+        env_drift = assert_valid_json_envelope(proc_drift.stdout, root_schema, "restore-schema-drift")
+        assert env_drift["errors"][0]["code"] == "SCHEMA_DRIFT"
+        assert sorted(p.name for p in (r_state / "forks").iterdir()) == forks_before_drift
+        checks += 1
+
+        # 7h. REAL OS SIGKILL mid-restore recovery against compiled `./bdev-tm restore --original-code`!
+        r_shim_dir = root / "git-restore-sigkill-shim"
+        r_shim_dir.mkdir()
+        r_shim_git = r_shim_dir / "git"
+        r_shim_git.write_text(
+            "#!/bin/sh\n"
+            f'REAL_GIT="{real_git}"\n'
+            'if [ -n "$BTM_RESTORE_SIGKILL_READY" ]; then\n'
+            '  saw_wt=0\n'
+            '  saw_add=0\n'
+            '  for arg in "$@"; do\n'
+            '    if [ "$arg" = "worktree" ]; then saw_wt=1; fi\n'
+            '    if [ "$arg" = "add" ]; then saw_add=1; fi\n'
+            '  done\n'
+            '  if [ "$saw_wt" -eq 1 ] && [ "$saw_add" -eq 1 ]; then\n'
+            '    "$REAL_GIT" "$@"\n'
+            '    rc=$?\n'
+            '    touch "$BTM_RESTORE_SIGKILL_READY"\n'
+            '    sleep 30\n'
+            '    exit $rc\n'
+            '  fi\n'
+            'fi\n'
+            'exec "$REAL_GIT" "$@"\n',
+            encoding="utf-8",
+        )
+        os.chmod(r_shim_git, 0o755)
+
+        sk_ready = restore_root / "restore-sigkill.ready"
+        sk_dest = restore_root / "sigkill-mid-restore-fork"
+        wt_count_before = len(
+            [l for l in git_run(r_repo, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+        )
+        sk_env = {
+            **os.environ,
+            "PATH": f"{r_shim_dir}:{os.environ.get('PATH', '')}",
+            "BTM_LOCK_DIR": str(r_locks),
+            "BTM_RESTORE_SIGKILL_READY": str(sk_ready),
+        }
+        proc_rkill = subprocess.Popen(
+            [
+                str(binary),
+                "restore",
+                r_cp1,
+                "--original-code",
+                "--dest",
+                str(sk_dest),
+                "--state-root",
+                str(r_state),
+                "--json",
+            ],
+            cwd=str(r_repo),
+            env=sk_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 15.0
+        while not sk_ready.exists() and time.monotonic() < deadline:
+            if proc_rkill.poll() is not None:
+                out_b, err_b = proc_rkill.communicate()
+                raise AssertionError(
+                    f"mid-restore SIGKILL victim exited early ({proc_rkill.returncode}): "
+                    f"stdout={out_b!r} stderr={err_b!r}"
+                )
+            time.sleep(0.02)
+        assert sk_ready.exists(), "mid-restore SIGKILL victim did not reach worktree add"
+        assert sk_dest.exists(), "mid-restore SIGKILL victim did not materialize partial fork dir"
+        j_restore = list((r_state / "engine_journals").glob("op_restore_*.json"))
+        assert len(j_restore) == 1, f"expected 1 restore journal before SIGKILL, got {j_restore}"
+
+        os.killpg(proc_rkill.pid, signal.SIGKILL)
+        assert proc_rkill.wait(timeout=10) == -signal.SIGKILL
+
+        # VERY NEXT `bdev-tm restore --original-code` MUST recover cleanly, delete sk_dest & orphaned worktree,
+        # and preserve all previously committed Active forks & live sources!
+        proc_rrec = run_bdev(
+            binary,
+            ["restore", r_cp1, "--original-code", "--state-root", str(r_state), "--json"],
+            r_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rrec.returncode == 0, (
+            f"restore after mid-restore SIGKILL failed ({proc_rrec.returncode}): "
+            f"stdout={proc_rrec.stdout!r} stderr={proc_rrec.stderr!r}"
+        )
+        assert proc_rrec.stderr == ""
+        env_rrec = assert_valid_json_envelope(proc_rrec.stdout, root_schema, "restore-after-sigkill")
+        assert env_rrec["status"] == "ok" and env_rrec["ok"] is True
+        assert not sk_dest.exists(), "mid-restore SIGKILL orphan dest_root was not cleaned up!"
+        assert list((r_state / "engine_journals").iterdir()) == []
+        # Active forks from 7c, 7d, 7e still exist untouched!
+        assert custom_orig_dest.is_dir() and (custom_orig_dest / "bindings.json").is_file()
+        wt_count_after = len(
+            [l for l in git_run(r_repo, "worktree", "list", "--porcelain").splitlines() if l.startswith("worktree ")]
+        )
+        # Exactly +1 new worktree from proc_rrec (zero orphaned worktree from proc_rkill)!
+        assert wt_count_after == wt_count_before + 1, f"worktrees: before={wt_count_before} after={wt_count_after}"
+        assert (r_repo / "src" / "app.txt").read_text(encoding="utf-8") == "v3-e2e-live-human-edit\n"
+        checks += 1
+
         assert sentinel.read_text(encoding="utf-8") == "unchanged\n"
 
-    print(f"OK: {checks} end-to-end CLI subprocess checks passed (including multi-domain save and Git GC pin)")
+    print(
+        f"OK: {checks} end-to-end CLI subprocess checks passed "
+        "(including multi-domain save/restore, Git GC pin, refs/replace, sparse-checkout, and mid-op SIGKILL recovery)"
+    )
     return 0
 
 

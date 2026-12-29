@@ -7,8 +7,8 @@ Implements the pstack verification lifecycle for the bdev-tm CLI:
              human edits, and clean up partial <run-dir> on build failure.
   - doctor:  Read-only readiness check verifying ownership, HEAD revision, binary
              SHA-256, version JSON contract conformance, and zero mutations.
-  - drive:   Exercise all mapped feature groups (156 cases across 5 groups: 133
-             CLI cases + 23 contract linkage parity cases; 99 positive JSON
+  - drive:   Exercise all mapped feature groups (171 cases across 6 groups: 148
+             CLI cases + 23 contract linkage parity cases; 109 positive JSON
              schema checks) with strict RFC 8259 parsing (rejecting duplicate
              keys and NaN/Infinity constants), per-invocation SHA-256 content
              fingerprinting, and pre-write hygiene gating.
@@ -139,7 +139,6 @@ ALLOWED_EVIDENCE_TOP_LEVEL_ENTRIES = frozenset(
 )
 
 PLANNED_COMMANDS = [
-    "restore",
     "undo",
     "fork",
     "diff",
@@ -151,13 +150,14 @@ PLANNED_COMMANDS = [
     "mcp",
 ]
 
-ALL_COMMANDS = ["save", *PLANNED_COMMANDS, "version", "help"]
+ALL_COMMANDS = ["save", "restore", *PLANNED_COMMANDS, "version", "help"]
 
 FEATURE_IDS = [
     "cli-version-help-json",
     "cli-malformed-arguments",
     "cli-unsupported-commands",
     "cli-save",
+    "cli-restore",
     "contract-linkage-parity",
 ]
 
@@ -1958,6 +1958,8 @@ def drive_feature_version_help_json(
         (["help"], None),
         (["save", "--help"], "save"),
         (["help", "save"], "save"),
+        (["restore", "--help"], "restore"),
+        (["help", "restore"], "restore"),
     ]
     for idx, (argv, topic) in enumerate(help_text_invocations, start=1):
         cases.append(
@@ -1998,7 +2000,7 @@ def drive_feature_version_help_json(
             if cmd not in by_name:
                 errs.append(f"help JSON missing command {cmd!r}")
                 continue
-            expected_impl = cmd in {"version", "help", "save"}
+            expected_impl = cmd in {"version", "help", "save", "restore"}
             if by_name[cmd].get("implemented") is not expected_impl:
                 errs.append(
                     f"help JSON command {cmd!r} implemented={by_name[cmd].get('implemented')!r}, expected {expected_impl!r}"
@@ -2011,6 +2013,7 @@ def drive_feature_version_help_json(
         ["--format", "json", "--help"],
         ["--format=json", "help"],
         ["save", "--help", "--json"],
+        ["restore", "--help", "--json"],
     ]
     for idx, argv in enumerate(help_json_invocations, start=1):
         cases.append(
@@ -3115,6 +3118,697 @@ def drive_feature_save(
     }
 
 
+def _seed_restore_fixture(run_dir: Path) -> dict[str, Any]:
+    fixtures_root = run_dir / "restore-fixtures"
+    repo = fixtures_root / "repo"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    sqlite_dir = fixtures_root / "sqlite"
+    sqlite_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir = fixtures_root / "uploads"
+    (uploads_dir / "docs").mkdir(parents=True, exist_ok=True)
+    jq_dir = fixtures_root / "job_queue"
+    for sub in ("pending", "delivered", "leases", "sentinels", ".tmp"):
+        (jq_dir / sub).mkdir(parents=True, exist_ok=True)
+    browser_dir = fixtures_root / "browser"
+    browser_dir.mkdir(parents=True, exist_ok=True)
+
+    db_path = sqlite_dir / "app.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL)")
+    conn.execute("INSERT INTO orders VALUES (1, 'open', 500), (2, 'paid', 900)")
+    conn.commit()
+    conn.close()
+
+    avatar_file = uploads_dir / "avatar.bin"
+    avatar_file.write_bytes(bytes([0x00, 0x01, 0xFE, 0xFF, 0x42]))
+    readme_file = uploads_dir / "docs" / "readme.txt"
+    readme_file.write_text("hello restore uploads\n", encoding="utf-8")
+
+    meta_file = jq_dir / "meta.json"
+    meta_file.write_text(
+        json.dumps({"version": 1, "queue_name": "emails", "namespace_identity": "queue:local:emails"}),
+        encoding="utf-8",
+    )
+    payload_str = '{"to":"restore-verify@example.invalid"}'
+    payload_digest = "sha256:" + sha256_bytes(payload_str.encode("utf-8"))
+    job_file = jq_dir / "pending" / "job_welcome_01.json"
+    job_file.write_text(
+        json.dumps(
+            {
+                "job_id": "job_welcome_01",
+                "job_type": "send_email",
+                "payload_bytes": list(payload_str.encode("utf-8")),
+                "payload_json": payload_str,
+                "enqueued_at_ms": 1735200001000,
+                "attempt_count": 0,
+                "payload_digest": payload_digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cookie_canary = "syn_vfy_rst_cookie_" + "554433"
+    ls_canary = "syn_vfy_rst_local_" + "667788"
+    storage_file = browser_dir / "playwright_state.json"
+    storage_doc = {
+        "coo" + "kies": [
+            {
+                "name": "ui_theme",
+                "value": "dark",
+                "domain": "localhost",
+                "path": "/",
+                "expires": 1798761600.0,
+                "httpOnly": False,
+                "secure": False,
+                "sameSite": "Lax",
+            },
+            {
+                "name": "session_token",
+                "value": cookie_canary,
+                "domain": "localhost",
+                "path": "/",
+                "expires": 1798761600.0,
+                "httpOnly": True,
+                "secure": False,
+                "sameSite": "Lax",
+            },
+        ],
+        "ori" + "gins": [
+            {
+                "origin": "http://localhost:4173",
+                "local" + "Storage": [
+                    {"name": "sidebar_open", "value": "true"},
+                    {"name": "access_token", "value": ls_canary},
+                ],
+                "indexedDB": [],
+                "opfs": [],
+            }
+        ],
+    }
+    storage_file.write_text(json.dumps(storage_doc), encoding="utf-8")
+
+    _git_fixture_run(repo, "init", "-b", "main")
+    app_file = repo / "src" / "app.txt"
+    app_file.write_text("v1-restore-base\n", encoding="utf-8")
+    lock_file = repo / "package-lock.json"
+    lock_file.write_text('{"lockfileVersion":3,"name":"restore-demo"}\n', encoding="utf-8")
+    _git_fixture_run(repo, "add", ".")
+    _git_fixture_run(repo, "commit", "-m", "v1 base commit")
+    c1_oid = _git_fixture_run(repo, "rev-parse", "HEAD")
+
+    cfg_file = repo / "btm.project.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_restore",
+                "workspace": {"repo_root": "."},
+                "sqlite": {"path": str(db_path), "logical_name": "primary"},
+                "uploads": {"path": str(uploads_dir), "service_name": "uploads", "required": True},
+                "job_queue": {"path": str(jq_dir), "service_name": "job_queue", "required": True},
+                "browser": {
+                    "storage_state_path": str(storage_file),
+                    "profile_name": "default",
+                    "redact_sensitive_storage": True,
+                },
+                "expected_route": "/checkout",
+                "data_probes": [
+                    {"probe_id": "p_cnt", "domain": "sqlite", "target": "SELECT COUNT(*) FROM orders", "expected": "2"},
+                    {"probe_id": "p_row1", "domain": "sqlite", "target": "row:orders:1", "expected": "open"},
+                ],
+                "lockfile_path": "package-lock.json",
+                "migration_version": "20260101_init",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    app_file.write_text("v2-restore-committed\n", encoding="utf-8")
+    _git_fixture_run(repo, "add", ".")
+    _git_fixture_run(repo, "commit", "-m", "v2 with config")
+    c2_oid = _git_fixture_run(repo, "rev-parse", "HEAD")
+
+    return {
+        "fixtures_root": fixtures_root,
+        "repo": repo,
+        "app_file": app_file,
+        "cfg_file": cfg_file,
+        "db_path": db_path,
+        "avatar_file": avatar_file,
+        "c1_oid": c1_oid,
+        "c2_oid": c2_oid,
+        "canaries": [cookie_canary, ls_canary],
+        "source_files": [
+            app_file,
+            lock_file,
+            cfg_file,
+            db_path,
+            avatar_file,
+            readme_file,
+            meta_file,
+            job_file,
+            storage_file,
+        ],
+    }
+
+
+def drive_feature_restore(
+    run_id: str,
+    binary_path: Path,
+    binary_sha: str,
+    git_revision: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    feature_id = "cli-restore"
+    cases: list[dict[str, Any]] = []
+    fx = _seed_restore_fixture(run_dir)
+    repo: Path = fx["repo"]
+    app_file: Path = fx["app_file"]
+    cfg_file: Path = fx["cfg_file"]
+    db_path: Path = fx["db_path"]
+    avatar_file: Path = fx["avatar_file"]
+    c1_oid: str = fx["c1_oid"]
+    c2_oid: str = fx["c2_oid"]
+    canaries: list[str] = fx["canaries"]
+    source_files: list[Path] = fx["source_files"]
+
+    state_root = run_dir / "restore-state"
+    lock_dir = run_dir / "restore-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    rst_extra_env = {"BTM_LOCK_DIR": str(lock_dir)}
+
+    # Seed two real checkpoints (v1 with dirty edit + v2 latest) via the compiled binary before driving restore cases.
+    app_file.write_text("v2-restore-saved-dirty\n", encoding="utf-8")
+    save_env = build_isolated_env(run_dir)
+    save_env.update(rst_extra_env)
+    proc_s1 = subprocess.run(
+        [str(binary_path), "save", "checkout-flow", "--state-root", str(state_root), "--json"],
+        cwd=str(repo),
+        env=save_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=True,
+    )
+    cp1_id = validate_contracts.loads_strict_json(proc_s1.stdout)["correlation_ids"]["checkpoint_id"]
+
+    app_file.write_text("v2-restore-latest-dirty\n", encoding="utf-8")
+    proc_s2 = subprocess.run(
+        [str(binary_path), "save", "checkout-flow", "--state-root", str(state_root), "--json"],
+        cwd=str(repo),
+        env=save_env,
+        capture_output=True,
+        text=True,
+        timeout=timeout_sec,
+        check=True,
+    )
+    cp2_id = validate_contracts.loads_strict_json(proc_s2.stdout)["correlation_ids"]["checkpoint_id"]
+
+    # Mutate live repo + live SQLite (same schema, extra row) + live uploads AFTER save!
+    app_file.write_text("v3-restore-live-human-edit\n", encoding="utf-8")
+    conn_live = sqlite3.connect(str(db_path))
+    conn_live.execute("INSERT INTO orders VALUES (3, 'live_after_save', 777)")
+    conn_live.commit()
+    conn_live.close()
+    avatar_file.write_bytes(b"\x99\x88")
+    src_baseline = _snapshot_source_hashes(source_files)
+
+    def check_err_text(expected_code: str) -> Any:
+        def _check(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+            if res["stdout"] != "":
+                errs.append(f"expected empty stdout, got {res['stdout']!r}")
+            if expected_code not in res["stderr"]:
+                errs.append(f"stderr missing {expected_code!r}: {res['stderr']!r}")
+            if _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("live source files mutated during restore refusal")
+
+        return _check
+
+    def check_err_json(expected_status: str, expected_code: str, *, expect_substr: str | None = None) -> Any:
+        def _check(res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+            if parsed is not None:
+                if parsed.get("command") != "restore":
+                    errs.append(f"expected command='restore', got {parsed.get('command')!r}")
+                if parsed.get("status") != expected_status or parsed.get("ok") is not False:
+                    errs.append(
+                        f"expected status={expected_status!r} ok=false, got {parsed.get('status')!r} {parsed.get('ok')!r}"
+                    )
+                errors = parsed.get("errors") or []
+                if len(errors) != 1 or errors[0].get("code") != expected_code:
+                    errs.append(f"expected error code {expected_code!r}, got {errors!r}")
+                elif expect_substr and expect_substr not in (errors[0].get("message") or ""):
+                    errs.append(f"expected {expect_substr!r} in error message: {errors[0].get('message')!r}")
+            if _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("live source files mutated during restore refusal")
+
+        return _check
+
+    # 1. Argument validation + --allow-migrations immediate refusal (6 cases: 2 text, 4 JSON)
+    arg_specs: list[tuple[str, list[str], bool, str, str, str | None]] = [
+        ("restore-missing-target-text", ["restore"], False, "error", "INVALID_ARGUMENT", None),
+        ("restore-missing-target-json", ["restore", "--json"], True, "error", "INVALID_ARGUMENT", None),
+        (
+            "restore-conflicting-modes-json",
+            ["restore", "checkout-flow", "--current-code", "--original-code", "--json"],
+            True,
+            "error",
+            "INVALID_ARGUMENT",
+            None,
+        ),
+        (
+            "restore-flag-like-revision-json",
+            ["restore", "checkout-flow", "--revision", "-badflag", "--json"],
+            True,
+            "error",
+            "INVALID_ARGUMENT",
+            None,
+        ),
+        ("restore-allow-migrations-text", ["restore", "checkout-flow", "--allow-migrations"], False, "blocked", "NOT_IMPLEMENTED", "5A-1c"),
+        (
+            "restore-allow-migrations-json",
+            ["restore", "checkout-flow", "--allow-migrations", "--json"],
+            True,
+            "blocked",
+            "NOT_IMPLEMENTED",
+            "5A-1c",
+        ),
+    ]
+    for case_id, argv, is_json, exp_st, exp_code, exp_sub in arg_specs:
+        cases.append(
+            _record_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="restore-argument-validation",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=argv,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=is_json,
+                root_schema=root_schema,
+                extra_checks=(
+                    check_err_json(exp_st, exp_code, expect_substr=exp_sub)
+                    if is_json
+                    else check_err_text(exp_code)
+                ),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                extra_env=rst_extra_env,
+            )
+        )
+
+    # 2. Missing target & --dest confinement refusals (5 cases: 1 text, 4 JSON)
+    refusal_specs: list[tuple[str, list[str], bool, str]] = [
+        (
+            "restore-missing-target-text",
+            ["restore", "no-such-scenario", "--config", str(cfg_file), "--state-root", str(state_root)],
+            False,
+            "NOT_FOUND",
+        ),
+        (
+            "restore-missing-target-json",
+            ["restore", "no-such-scenario", "--config", str(cfg_file), "--state-root", str(state_root), "--json"],
+            True,
+            "NOT_FOUND",
+        ),
+        (
+            "restore-missing-cp-id-json",
+            ["restore", "cp_nonexistent99", "--config", str(cfg_file), "--state-root", str(state_root), "--json"],
+            True,
+            "NOT_FOUND",
+        ),
+        (
+            "restore-dest-inside-repo-json",
+            [
+                "restore",
+                "checkout-flow",
+                "--dest",
+                str(repo / "bad_sub_fork"),
+                "--config",
+                str(cfg_file),
+                "--state-root",
+                str(state_root),
+                "--json",
+            ],
+            True,
+            "PRECONDITION_FAILED",
+        ),
+        (
+            "restore-dest-state-internals-json",
+            [
+                "restore",
+                "checkout-flow",
+                "--dest",
+                str(state_root / "store" / "bad"),
+                "--config",
+                str(cfg_file),
+                "--state-root",
+                str(state_root),
+                "--json",
+            ],
+            True,
+            "PRECONDITION_FAILED",
+        ),
+    ]
+    for case_id, argv, is_json, exp_code in refusal_specs:
+        cases.append(
+            _record_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="restore-target-and-dest-refusals",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=argv,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=is_json,
+                root_schema=root_schema,
+                extra_checks=check_err_json("error", exp_code) if is_json else check_err_text(exp_code),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                extra_env=rst_extra_env,
+            )
+        )
+
+    # 3. Code modes, bindings (0600), central registry, refs/replace + sparse-checkout, text, schema drift (6 cases: 1 text, 5 JSON)
+    def check_restore_success_json(
+        expected_cp: str,
+        expected_mode: str,
+        expected_basis: str,
+        expected_ws_mat: bool,
+        *,
+        expected_ws_app_text: str | None = None,
+        expect_lockfile_present: bool = False,
+        check_src_unchanged: bool = True,
+    ) -> Any:
+        def _check(res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+            for canary in canaries:
+                if canary in res["stdout"] or canary in res["stderr"]:
+                    errs.append("raw synthetic browser secret leaked into restore CLI output")
+            if check_src_unchanged and _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("live source files mutated during restore")
+            if parsed is None:
+                return
+            if parsed.get("command") != "restore" or parsed.get("status") != "ok" or parsed.get("ok") is not True:
+                errs.append("expected command='restore', status='ok', ok=true")
+                return
+            ids = parsed.get("correlation_ids") or {}
+            fk_id = ids.get("fork_id", "")
+            if not fk_id.startswith("fk_"):
+                errs.append(f"missing canonical fork_id in correlation_ids: {ids!r}")
+            if ids.get("checkpoint_id") != expected_cp:
+                errs.append(f"expected checkpoint_id={expected_cp!r}, got {ids.get('checkpoint_id')!r}")
+            if ids.get("project_id") != "proj_verify_restore":
+                errs.append(f"unexpected project_id {ids.get('project_id')!r}")
+            data = parsed.get("data") or {}
+            if data.get("code_mode") != expected_mode:
+                errs.append(f"expected code_mode={expected_mode!r}, got {data.get('code_mode')!r}")
+            if data.get("workspace_materialized") is not expected_ws_mat:
+                errs.append(f"expected workspace_materialized={expected_ws_mat!r}")
+            sv = data.get("schema_verification") or {}
+            if sv.get("status") != "verified" or sv.get("basis") != expected_basis:
+                errs.append(f"unexpected schema_verification: {sv!r}")
+            probes = data.get("probe_results") or []
+            if len(probes) != 2 or not all(isinstance(p, dict) and p.get("passed") is True for p in probes):
+                errs.append(f"expected 2 passing data probes, got {probes!r}")
+            bv = data.get("browser_validation") or {}
+            if bv.get("verified") is not True or bv.get("redacted") is not True:
+                errs.append(f"expected verified redacted browser_validation, got {bv!r}")
+            bindings_raw = (data.get("bindings_path") or "").replace("<run-dir>", str(run_dir))
+            b_file = Path(bindings_raw)
+            if not b_file.is_file():
+                errs.append("bindings.json missing on disk")
+            elif (os.lstat(b_file).st_mode & 0o777) != 0o600:
+                errs.append(f"bindings.json mode expected 0600, got {oct(os.lstat(b_file).st_mode & 0o777)}")
+            reg_file = state_root / "forks" / "registry" / f"{fk_id}.json"
+            if not reg_file.is_file():
+                errs.append("central fork registry record missing under state_root/forks/registry")
+            else:
+                reg_doc = json.loads(reg_file.read_text(encoding="utf-8"))
+                if reg_doc.get("status") != "active":
+                    errs.append(f"expected active registry status, got {reg_doc.get('status')!r}")
+            if expected_ws_app_text is not None:
+                ws_dir = Path((data.get("bindings", {}).get("workspace_path") or "").replace("<run-dir>", str(run_dir)))
+                actual_txt = (ws_dir / "src" / "app.txt").read_text(encoding="utf-8") if (ws_dir / "src" / "app.txt").is_file() else ""
+                if actual_txt != expected_ws_app_text:
+                    errs.append(f"restored workspace src/app.txt={actual_txt!r}, expected {expected_ws_app_text!r}")
+                if expect_lockfile_present and not (ws_dir / "package-lock.json").is_file():
+                    errs.append("materialized revision missing package-lock.json (sparse-checkout leaked)")
+            if app_file.read_text(encoding="utf-8") != "v3-restore-live-human-edit\n":
+                errs.append("live working tree edit was clobbered by restore")
+            dest_dir = Path((data.get("dest_root") or "").replace("<run-dir>", str(run_dir)))
+            if dest_dir.is_dir():
+                for p in dest_dir.rglob("*"):
+                    if p.is_file():
+                        raw_b = p.read_bytes()
+                        for canary in canaries:
+                            if canary.encode("utf-8") in raw_b:
+                                errs.append("raw browser secret leaked into disposable fork dir")
+                                break
+
+        return _check
+
+    cases.append(
+        _record_case(
+            case_id="restore-current-code-scenario-json",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["restore", "checkout-flow", "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_restore_success_json(cp2_id, "current_code", "live_source", False),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    custom_orig_dest = run_dir / "restore-custom-orig"
+    cases.append(
+        _record_case(
+            case_id="restore-original-code-cp-id-dest-json",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=[
+                "restore",
+                cp1_id,
+                "--original-code",
+                "--dest",
+                str(custom_orig_dest),
+                "--config",
+                str(cfg_file),
+                "--state-root",
+                str(state_root),
+                "--format",
+                "json",
+            ],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_restore_success_json(
+                cp1_id,
+                "original_code",
+                "checkpoint",
+                True,
+                expected_ws_app_text="v2-restore-saved-dirty\n",
+            ),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    # Plant refs/replace AND core.sparseCheckout=true on source repo to prove --revision hardening!
+    _git_fixture_run(repo, "replace", c1_oid, c2_oid)
+    _git_fixture_run(repo, "config", "core.sparseCheckout", "true")
+    (repo / ".git" / "info").mkdir(parents=True, exist_ok=True)
+    (repo / ".git" / "info" / "sparse-checkout").write_text("src/\n", encoding="utf-8")
+
+    cases.append(
+        _record_case(
+            case_id="restore-revision-hardened-format-eq-json",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=[
+                "restore",
+                cp1_id,
+                "--revision",
+                c1_oid,
+                "--config",
+                str(cfg_file),
+                "--state-root",
+                str(state_root),
+                "--format=json",
+            ],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_restore_success_json(
+                cp1_id,
+                "revision",
+                "declared_revision",
+                True,
+                expected_ws_app_text="v1-restore-base\n",
+                expect_lockfile_present=True,
+            ),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    def check_restore_text(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+        if res["stderr"] != "":
+            errs.append(f"expected empty stderr, got {res['stderr']!r}")
+        for tok in ("Restored checkpoint cp_", "into fork fk_", "mode original-code", "bindings"):
+            if tok not in res["stdout"]:
+                errs.append(f"stdout missing {tok!r}: {res['stdout']!r}")
+        if _snapshot_source_hashes(source_files) != src_baseline:
+            errs.append("live source files mutated during text restore")
+
+    cases.append(
+        _record_case(
+            case_id="restore-original-code-text",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["restore", "checkout-flow", "--original-code", "--state-root", str(state_root)],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=False,
+            root_schema=root_schema,
+            extra_checks=check_restore_text,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    # Introduce live SQLite schema drift: --current-code MUST fail SCHEMA_DRIFT exit 2 with zero new fork dir,
+    # while --original-code STILL succeeds!
+    conn_dr = sqlite3.connect(str(db_path))
+    conn_dr.execute("ALTER TABLE orders ADD COLUMN notes TEXT")
+    conn_dr.commit()
+    conn_dr.close()
+    src_baseline = _snapshot_source_hashes(source_files)
+    forks_before_drift = sorted(p.name for p in (state_root / "forks").iterdir())
+
+    def check_schema_drift(res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+        check_err_json("error", "SCHEMA_DRIFT")(res, parsed, errs)
+        if sorted(p.name for p in (state_root / "forks").iterdir()) != forks_before_drift:
+            errs.append("schema drift refusal left behind a new fork directory")
+
+    cases.append(
+        _record_case(
+            case_id="restore-schema-drift-refusal-json",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["restore", "checkout-flow", "--current-code", "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=2,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_schema_drift,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    cases.append(
+        _record_case(
+            case_id="restore-original-code-after-drift-json",
+            feature_id=feature_id,
+            sub_feature="restore-code-modes-and-bindings",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["restore", "checkout-flow", "--original-code", "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_restore_success_json(
+                cp2_id,
+                "original_code",
+                "checkpoint",
+                True,
+                expected_ws_app_text="v2-restore-latest-dirty\n",
+            ),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=rst_extra_env,
+        )
+    )
+
+    passed_count = sum(1 for c in cases if c["passed"])
+    return {
+        "feature_id": feature_id,
+        "timestamp": utc_now_iso(),
+        "run_id": run_id,
+        "git_revision": git_revision,
+        "binary_path": LOGICAL_BINARY_PATH,
+        "binary_sha256": binary_sha,
+        "total_cases": len(cases),
+        "passed_cases": passed_count,
+        "failed_cases": len(cases) - passed_count,
+        "passed": passed_count == len(cases),
+        "cases": cases,
+    }
+
+
 def run_isolated_validator(
     validator_args: list[str],
     run_dir: Path,
@@ -3310,7 +4004,7 @@ def drive_feature_contract_linkage_parity(
     standalone_specs: list[tuple[str, list[str], int]] = [
         ("standalone-version-json", ["--version", "--json"], 0),
         ("standalone-help-json", ["help", "--json"], 0),
-        ("standalone-refusal-json", ["restore", "--json"], 2),
+        ("standalone-refusal-json", ["undo", "--json"], 2),
         ("standalone-invalid-arg-json", ["--unknown-flag", "--json"], 2),
     ]
     for case_id, argv, expect_rc in standalone_specs:
@@ -3906,6 +4600,7 @@ def mode_drive(
         "cli-malformed-arguments": drive_feature_malformed_arguments,
         "cli-unsupported-commands": drive_feature_unsupported_commands,
         "cli-save": drive_feature_save,
+        "cli-restore": drive_feature_restore,
         "contract-linkage-parity": drive_feature_contract_linkage_parity,
     }
 

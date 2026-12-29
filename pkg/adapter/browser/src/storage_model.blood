@@ -3841,8 +3841,10 @@ priv fn col_rest_is_virtual_generated(rest: str) -> bool {
 }
 
 /// Checks a column constraint suffix for exact `INTEGER` declared type, exact `INTEGER PRIMARY KEY`,
-/// column-level `PRIMARY KEY`, and column-level `UNIQUE`.
-priv fn col_rest_pk_and_unique(rest: str) -> (bool, bool, bool, bool) {
+/// column-level `PRIMARY KEY`, column-level `UNIQUE`, and SQLite non-text type affinity
+/// (`INTEGER`/`INT`/`BIGINT`/`SMALLINT`/`REAL`/`FLOAT`/`DOUBLE`/`NUMERIC`/`DECIMAL`/`BOOL`/`BOOLEAN`)
+/// so numeric/integer foreign keys (e.g. `folder_id INTEGER`) are never treated as string KV keys.
+priv fn col_rest_type_and_constraints(rest: str) -> (bool, bool, bool, bool, bool) {
     let (toks, _) = sql_top_level_tokens(rest)
     let first_is_integer = !toks.is_empty() && toks[0] == "integer"
     let has_pk = for i in 0..toks.len() {
@@ -3859,7 +3861,41 @@ priv fn col_rest_pk_and_unique(rest: str) -> (bool, bool, bool, bool) {
     } else {
         false
     }
-    (first_is_integer, first_is_integer && has_pk, has_pk, has_unique)
+    let has_int = false
+    let has_text = false
+    let has_real = false
+    let has_num_bool = false
+    for t in toks {
+        if t == "primary"
+            || t == "not"
+            || t == "null"
+            || t == "unique"
+            || t == "check"
+            || t == "default"
+            || t == "collate"
+            || t == "references"
+            || t == "generated"
+            || t == "as"
+            || t == "constraint"
+            || t == "autoincrement"
+        {
+            break
+        }
+        if t.contains("int") {
+            has_int = true
+        }
+        if t.contains("char") || t.contains("clob") || t.contains("text") {
+            has_text = true
+        }
+        if t.contains("real") || t.contains("floa") || t.contains("doub") {
+            has_real = true
+        }
+        if t == "numeric" || t == "decimal" || t == "boolean" || t == "bool" {
+            has_num_bool = true
+        }
+    }
+    let is_non_text_affinity = has_int || (!has_text && (has_real || has_num_bool))
+    (first_is_integer, first_is_integer && has_pk, has_pk, has_unique, is_non_text_affinity)
 }
 
 /// Parses a `sqlite_autoindex_<tbl>_<N>` index name into its 1-based ordinal `<N>`.
@@ -3962,6 +3998,7 @@ priv fn parse_create_table_ddl(tbl_name: str, rootpage: u64, sql: str) -> Sqlite
     let col_names_orig: Vec<str> = []
     let col_names: Vec<str> = []
     let col_is_int_type: Vec<bool> = []
+    let col_non_text_affinity: Vec<bool> = []
     let col_int_pk: Vec<bool> = []
     let col_is_pk: Vec<bool> = []
     let autoindex_col_sets: Vec<Vec<str>> = []
@@ -4006,11 +4043,13 @@ priv fn parse_create_table_ddl(tbl_name: str, rootpage: u64, sql: str) -> Sqlite
         if col_rest_is_virtual_generated(rest) {
             continue
         }
-        let (is_int_type, is_ipk_raw, is_pk, is_uniq) = col_rest_pk_and_unique(rest)
+        let (is_int_type, is_ipk_raw, is_pk, is_uniq, is_non_text) =
+            col_rest_type_and_constraints(rest)
         let is_ipk = is_ipk_raw && !is_without_rowid
         col_names_orig.push(raw_tok0)
         col_names.push(tok0.clone())
         col_is_int_type.push(is_int_type)
+        col_non_text_affinity.push(is_non_text)
         col_int_pk.push(is_ipk)
         col_is_pk.push(is_pk)
         if is_pk && !is_ipk {
@@ -4057,7 +4096,9 @@ priv fn parse_create_table_ddl(tbl_name: str, rootpage: u64, sql: str) -> Sqlite
     for ci in 0..col_names.len() {
         let orig = col_names_orig[ci]
         let is_non_int_pk = col_is_pk[ci] && !col_int_pk[ci]
-        let is_k = if col_int_pk[ci] {
+        let is_k = if col_int_pk[ci] || col_non_text_affinity[ci] {
+            // Integer/numeric/real/boolean-typed columns (e.g. `folder_id INTEGER`) cannot be
+            // string KV key columns.
             false
         } else if is_explicit_key_sqlite_col(orig) {
             true
@@ -4068,7 +4109,7 @@ priv fn parse_create_table_ddl(tbl_name: str, rootpage: u64, sql: str) -> Sqlite
             // First non-integer column of a 2-column KV-shaped table (any name length).
             true
         } else if is_contextual_key_sqlite_col(orig) && has_value_sibling {
-            // Contextual key columns (`path`, `label`) when paired with a value-like sibling.
+            // Contextual key columns (`path`, `label`, `slot`) when paired with a value-like sibling.
             true
         } else {
             false
@@ -4544,22 +4585,26 @@ priv fn extract_page_one_schema_sig(
 }
 
 /// Context for inspecting SQLite B-tree pages across main DBs, `opfs-sahpool` offset DBs, WAL
-/// frames, and rollback journals (supporting overlay lookup of WAL/journal frames atop a sibling DB).
+/// frames, and rollback journals (overlay lookup of `primary_map` atop `(base_bytes, db_base_offset)`
+/// is passed directly by borrow to avoid per-commit map cloning).
 priv struct SqlitePageScanCtx {
     page_size: u64
     usable: u64
     encoding: u64
     db_base_offset: Option<u64>
     num_pages: u64
-    page_offsets_by_pgno: Map<u64, u64>
     path: str
     depth: u64
 }
 
 /// Reconstructs a single cell payload (following overflow chains up to `cap_len` bytes) from a
-/// SQLite B-tree page at `page_base`.
+/// SQLite B-tree page at `page_base` AND verifies that EVERY overflowing cell has a valid,
+/// non-cyclic overflow chain whose final overflow page's trailing slack `[4 + last_chunk_len ..
+/// usable)` is 100% zero bytes (closing P2-A reused overflow-page slack leaks with 0% false
+/// positives on pure-INSERT databases!).
+/// Returns `(payload_opt, fail_closed_hit_opt)`.
 priv fn read_sqlite_cell_payload(
-    bytes: Vec<u8>,
+    page_buf: Vec<u8>,
     page_base: u64,
     page_end: u64,
     cell_rel: u64,
@@ -4568,18 +4613,21 @@ priv fn read_sqlite_cell_payload(
     max_local_x: u64,
     min_local_m: u64,
     ctx: SqlitePageScanCtx,
-) -> Option<Vec<u8>> {
+    primary_bytes: Vec<u8>,
+    primary_map: Map<u64, u64>,
+    base_bytes: Vec<u8>,
+) -> (Option<Vec<u8>>, Option<str>) {
     let pos = page_base + cell_rel
     if is_index_int {
-        if pos + 4 > page_end { return .None }
+        if pos + 4 > page_end { return (.None, .None) }
         pos += 4
     }
-    let .Some((payload_len, after_plen)) = read_sqlite_varint(bytes, pos, page_end) else {
-        return .None
+    let .Some((payload_len, after_plen)) = read_sqlite_varint(page_buf, pos, page_end) else {
+        return (.None, .None)
     }
     let rec_pos = if is_table_leaf {
-        let .Some((_, after_rowid)) = read_sqlite_varint(bytes, after_plen, page_end) else {
-            return .None
+        let .Some((_, after_rowid)) = read_sqlite_varint(page_buf, after_plen, page_end) else {
+            return (.None, .None)
         }
         after_rowid
     } else {
@@ -4592,44 +4640,77 @@ priv fn read_sqlite_cell_payload(
         if k <= max_local_x { k } else { min_local_m }
     }
     if rec_pos >= page_end {
-        return .None
+        return (.None, .None)
     }
     let local_avail = std.num.min<u64>(local_len, page_end - rec_pos)
     let cap_len = std.num.min<u64>(payload_len, 65536)
     let payload_buf: Vec<u8> = Vec.with_capacity(cap_len)
     let first_copy = std.num.min<u64>(local_avail, cap_len)
     for k in rec_pos..(rec_pos + first_copy) {
-        payload_buf.push(bytes[k])
+        payload_buf.push(page_buf[k])
     }
-    if local_len < payload_len && rec_pos + local_len + 4 <= page_end {
+    if local_len < payload_len {
+        if rec_pos + local_len + 4 > page_end {
+            return (.None, .Some("${ctx.path}: truncated SQLite overflow page pointer; failing closed"))
+        }
+        let cur_ov = read_be_u32(page_buf, rec_pos + local_len) ?? 0
+        if cur_ov == 0 {
+            return (.None, .Some("${ctx.path}: zero SQLite overflow page pointer on overflowing cell; failing closed"))
+        }
+        if ctx.usable <= 4 {
+            return (.None, .Some("${ctx.path}: invalid SQLite usable page size (${ctx.usable}); failing closed"))
+        }
+        let per_page = ctx.usable - 4
+        let rem = payload_len - local_len
         let visited: Set<u64> = Set.new()
-        let cur_ov = read_be_u32(bytes, rec_pos + local_len) ?? 0
         let hops: u64 = 0
-        while cur_ov >= 1
-            && payload_buf.len() < cap_len
-            && hops < 32
-            && visited.insert(cur_ov)
-        {
-            let ov_base_opt: Option<u64> = match ctx.db_base_offset {
-                .Some(db_off) if cur_ov <= ctx.num_pages => .Some(db_off + (cur_ov - 1) * ctx.page_size)
-                _ => ctx.page_offsets_by_pgno.lookup(cur_ov)
+        while rem > 0 {
+            if cur_ov == 0 || hops >= 4096 || !visited.insert(cur_ov) {
+                return (.None, .Some("${ctx.path}: corrupt/cyclic/capped SQLite overflow chain at pgno=$cur_ov; failing closed"))
             }
-            let .Some(ov_base) = ov_base_opt else { break }
-            hops += 1
+            let (use_primary, ov_base): (bool, u64) = match primary_map.lookup(cur_ov) {
+                .Some(off) => (true, off)
+                .None => match ctx.db_base_offset {
+                    .Some(db_off) if cur_ov >= 1 && cur_ov <= ctx.num_pages => {
+                        (false, db_off + (cur_ov - 1) * ctx.page_size)
+                    }
+                    _ => {
+                        return (.None, .Some("${ctx.path}: missing/out-of-bounds SQLite overflow page pgno=$cur_ov; failing closed"))
+                    }
+                }
+            }
+            let ov_buf = if use_primary { primary_bytes } else { base_bytes }
             let ov_end = ov_base + ctx.usable
-            if ov_base + 4 > ov_end || ov_end > bytes.len() {
-                break
+            if ov_base + 4 > ov_end || ov_end > ov_buf.len() {
+                return (.None, .Some("${ctx.path}: truncated SQLite overflow page pgno=$cur_ov; failing closed"))
             }
-            let next_ov = read_be_u32(bytes, ov_base) ?? 0
-            let need = cap_len - payload_buf.len()
-            let chunk = std.num.min<u64>(need, ctx.usable - 4)
-            for k in (ov_base + 4)..(ov_base + 4 + chunk) {
-                payload_buf.push(bytes[k])
+            let next_ov = read_be_u32(ov_buf, ov_base) ?? 0
+            let chunk = std.num.min<u64>(rem, per_page)
+            if payload_buf.len() < cap_len {
+                let copy_len = std.num.min<u64>(chunk, cap_len - payload_buf.len())
+                for k in (ov_base + 4)..(ov_base + 4 + copy_len) {
+                    payload_buf.push(ov_buf[k])
+                }
             }
-            cur_ov = next_ov
+            if rem <= per_page {
+                if next_ov != 0 {
+                    return (.None, .Some("${ctx.path}: non-zero next pointer ($next_ov) on final SQLite overflow page pgno=$cur_ov; failing closed"))
+                }
+                if !all_bytes_zero(ov_buf, ov_base + 4 + rem, ov_end) {
+                    return (.None, .Some("${ctx.path}: SQLite final overflow page pgno=$cur_ov contains unzeroed slack bytes (reused deleted/dropped residue); failing closed"))
+                }
+                rem = 0
+            } else {
+                if next_ov == 0 {
+                    return (.None, .Some("${ctx.path}: premature end of SQLite overflow chain at pgno=$cur_ov; failing closed"))
+                }
+                rem -= per_page
+                cur_ov = next_ov
+            }
+            hops += 1
         }
     }
-    .Some(payload_buf)
+    (.Some(payload_buf), .None)
 }
 
 /// Walks a SQLite B-tree starting at `rootpage` across an overlay `(primary_bytes, primary_map)`
@@ -4955,21 +5036,205 @@ priv fn scan_sqlite_freelist_pages(
     .Ok(seen)
 }
 
+/// Collects direct child B-tree page numbers and overflow page numbers referenced by a SINGLE
+/// SQLite B-tree page at `(page_buf, page_base, pgno)` across an overlay `(primary_bytes,
+/// primary_map)` atop `(base_bytes, base_offset, base_num_pages)`. Used by the incremental O(N)
+/// WAL commit tracker so commits never re-walk unchanged pages of the database!
+priv fn collect_single_page_children_and_overflow(
+    page_buf: Vec<u8>,
+    page_base: u64,
+    pgno: u64,
+    primary_bytes: Vec<u8>,
+    primary_map: Map<u64, u64>,
+    base_bytes: Vec<u8>,
+    base_offset: Option<u64>,
+    base_num_pages: u64,
+    page_size: u64,
+    usable: u64,
+) -> (Vec<u64>, Vec<u64>, bool) {
+    let children: Vec<u64> = []
+    let overflow_pages: Vec<u64> = []
+    let seen_ov: Set<u64> = Set.new()
+    let page_end = page_base + usable
+    if page_end > page_buf.len() {
+        return (children, overflow_pages, false)
+    }
+    let hdr_off = if pgno == 1 { page_base + 100 } else { page_base }
+    if hdr_off + 12 > page_end {
+        return (children, overflow_pages, false)
+    }
+    let ptype = page_buf[hdr_off]
+    let is_table_leaf = ptype == 0x0Du8
+    let is_index_leaf = ptype == 0x0Au8
+    let is_index_int = ptype == 0x02u8
+    let is_table_int = ptype == 0x05u8
+    if !is_table_leaf && !is_index_leaf && !is_index_int && !is_table_int {
+        return (children, overflow_pages, false)
+    }
+    let .Some(cell_count_raw) = read_be_u16(page_buf, hdr_off + 3) else {
+        return (children, overflow_pages, false)
+    }
+    if cell_count_raw > 4096 {
+        return (children, overflow_pages, true)
+    }
+    let ptr_base = hdr_off + (if is_table_int || is_index_int { 12u64 } else { 8u64 })
+    if ptr_base + cell_count_raw * 2 > page_end {
+        return (children, overflow_pages, false)
+    }
+    if is_table_int || is_index_int {
+        if read_be_u32(page_buf, hdr_off + 8) is .Some(rm_child) && rm_child >= 1 {
+            children.push(rm_child)
+        }
+    }
+    let max_local_x: u64 = if is_table_leaf {
+        usable - 35
+    } else {
+        ((usable - 12) * 64 / 255) - 23
+    }
+    let min_local_m: u64 = ((usable - 12) * 32 / 255) - 23
+    for ci in 0..cell_count_raw {
+        let .Some(cell_rel) = read_be_u16(page_buf, ptr_base + ci * 2) else { break }
+        let pos = page_base + cell_rel
+        if is_table_int || is_index_int {
+            if pos + 4 > page_end { continue }
+            if read_be_u32(page_buf, pos) is .Some(left_child) && left_child >= 1 {
+                children.push(left_child)
+            }
+            if is_table_int {
+                continue
+            }
+            pos += 4
+        }
+        let .Some((payload_len, after_plen)) = read_sqlite_varint(page_buf, pos, page_end) else {
+            continue
+        }
+        let rec_pos = if is_table_leaf {
+            let .Some((_, after_rowid)) = read_sqlite_varint(page_buf, after_plen, page_end) else {
+                continue
+            }
+            after_rowid
+        } else {
+            after_plen
+        }
+        let local_len: u64 = if payload_len <= max_local_x {
+            payload_len
+        } else {
+            let k = min_local_m + ((payload_len - min_local_m) % (usable - 4))
+            if k <= max_local_x { k } else { min_local_m }
+        }
+        if local_len < payload_len && rec_pos + local_len + 4 <= page_end {
+            let cur_ov = read_be_u32(page_buf, rec_pos + local_len) ?? 0
+            let hops: u64 = 0
+            while cur_ov >= 1 && hops < 4096 && seen_ov.insert(cur_ov) {
+                overflow_pages.push(cur_ov)
+                let (ov_p, ov_base): (bool, u64) = match primary_map.lookup(cur_ov) {
+                    .Some(off) => (true, off)
+                    .None => match base_offset {
+                        .Some(bo) if cur_ov >= 1 && cur_ov <= base_num_pages => {
+                            (false, bo + (cur_ov - 1) * page_size)
+                        }
+                        _ => break
+                    }
+                }
+                let ov_buf = if ov_p { primary_bytes } else { base_bytes }
+                if ov_base + 4 > ov_buf.len() {
+                    break
+                }
+                cur_ov = read_be_u32(ov_buf, ov_base) ?? 0
+                hops += 1
+            }
+            if hops >= 4096 {
+                return (children, overflow_pages, true)
+            }
+        }
+    }
+    (children, overflow_pages, false)
+}
+
+/// Follows any `next_pgno` overflow links starting from an already-known overflow frame at
+/// `page_base` to discover newly appended tail overflow pages in O(new tail length) time.
+priv fn walk_sqlite_overflow_tail_from_frame(
+    primary_bytes: Vec<u8>,
+    page_base: u64,
+    primary_map: Map<u64, u64>,
+    base_bytes: Vec<u8>,
+    base_offset: Option<u64>,
+    base_num_pages: u64,
+    page_size: u64,
+) -> (Vec<u64>, bool) {
+    let tail: Vec<u64> = []
+    if page_base + 4 > primary_bytes.len() {
+        return (tail, false)
+    }
+    let seen: Set<u64> = Set.new()
+    let cur_ov = read_be_u32(primary_bytes, page_base) ?? 0
+    let hops: u64 = 0
+    while cur_ov >= 1 && hops < 4096 && seen.insert(cur_ov) {
+        tail.push(cur_ov)
+        let (ov_p, ov_base): (bool, u64) = match primary_map.lookup(cur_ov) {
+            .Some(off) => (true, off)
+            .None => match base_offset {
+                .Some(bo) if cur_ov >= 1 && cur_ov <= base_num_pages => {
+                    (false, bo + (cur_ov - 1) * page_size)
+                }
+                _ => break
+            }
+        }
+        let ov_buf = if ov_p { primary_bytes } else { base_bytes }
+        if ov_base + 4 > ov_buf.len() {
+            break
+        }
+        cur_ov = read_be_u32(ov_buf, ov_base) ?? 0
+        hops += 1
+    }
+    (tail, hops >= 4096)
+}
+
+/// Collects all root page numbers (`>= 2`) across parsed tables and indexes.
+priv fn collect_sqlite_root_pages(
+    tables: Vec<SqliteParsedTable>,
+    indexes: Vec<SqliteParsedIndex>,
+) -> Set<u64> {
+    let roots: Set<u64> = Set.new()
+    for tbl in tables {
+        if tbl.rootpage >= 2 {
+            let _ = roots.insert(tbl.rootpage)
+        }
+    }
+    for idx in indexes {
+        if idx.rootpage >= 2 {
+            let _ = roots.insert(idx.rootpage)
+        }
+    }
+    roots
+}
+
 /// Checks dead bytes (freeblocks, fragmented free bytes, and unallocated gap `[ptr_end ..
-/// content_off)`) on a SQLite `sqlite_master` (`is_schema_page == true`) or KV/sensitive B-tree
-/// page (`is_schema_page == false`).
-/// - On `sqlite_master`: fails closed on `frag > 0`, any non-zero byte in the unallocated gap, or
-///   any freeblock with non-zero payload bytes (preserving SQLite's benign 8-byte all-zero
-///   placeholder freeblock created by `CREATE TABLE ... TEXT PRIMARY KEY` and `VACUUM`, while
-///   catching every `DROP TABLE` / `ALTER` residue!).
-/// - On KV/sensitive B-tree pages & their indexes: fails closed on `first_freeblock != 0`,
-///   `frag > 0`, OR any non-zero byte in `[ptr_end .. content_off)`.
+/// content_off)`) on a SQLite B-tree page with page-type-aware precision:
+/// - `sqlite_master` (`is_schema_page == true`): fails closed on `frag > 0`, any non-zero gap
+///   byte, or any freeblock with non-zero payload / malformed chain (preserving SQLite's benign
+///   8-byte all-zero placeholder freeblock created by `CREATE TABLE ... TEXT PRIMARY KEY` and
+///   `VACUUM`, while catching every `DROP TABLE` / `ALTER` residue).
+/// - `.AllColsConservative` (`is_conservative == true`): fails closed on any freeblock, fragmented
+///   byte, or non-zero gap byte.
+/// - Table leaf pages (`0x0d`, ALL tables KV & non-KV!): pure sequential `INSERT`s via SQLite's
+///   `balance_quick` leave 100% zero gaps and zero freeblocks on every `0x0d` page, while `DELETE`
+///   or freelist page reuse (including P2-A reused `notes` leaves!) leaves non-zero gap/freeblock
+///   bytes -> fail closed on `first_fb != 0 || frag > 0 || !all_bytes_zero(gap)`.
+/// - Interior pages (`0x05`, `0x02`) and index/`WITHOUT ROWID` leaf pages (`0x0a`): SQLite's
+///   `balance_deeper` and non-monotonic `balance_nonroot` splits leave benign old cells in gaps
+///   (and freeblocks on non-root `0x0a` pages) on pure `INSERT`s! Fail closed on corrupt bounds,
+///   emptied pages (`cell_count == 0` with non-zero gap), and unsplit root `0x0a` leaves
+///   (`is_root_page && ptype == 0x0a`), while preserving benign `balance_deeper`/`balance_nonroot`
+///   splits (actual secret tokens in dead bytes are still scanned by `find_secret_in_decoded_bytes`).
 priv fn check_sqlite_page_dead_bytes(
     bytes: Vec<u8>,
     page_base: u64,
     usable: u64,
     is_page_one: bool,
+    is_root_page: bool,
     is_schema_page: bool,
+    is_conservative: bool,
     path: str,
 ) -> Option<str> {
     let page_end = page_base + usable
@@ -5007,6 +5272,18 @@ priv fn check_sqlite_page_dead_bytes(
     if ptr_end_rel > usable || content_off > usable || content_off < ptr_end_rel {
         return .Some("$path: corrupt SQLite B-tree gap bounds (ptr_end=$ptr_end_rel, content_off=$content_off, usable=$usable); failing closed")
     }
+    let strict_leaf = is_schema_page
+        || is_conservative
+        || ptype == 0x0Du8
+        || (ptype == 0x0Au8 && is_root_page)
+    if !strict_leaf {
+        // On non-root 0x0a and interior 0x05/0x02 pages, only fail closed if the page was emptied
+        // (`cell_count == 0` with unzeroed residue) — pure INSERT splits leave non-empty pages!
+        if cell_count == 0 && !all_bytes_zero(bytes, page_base + ptr_end_rel, page_base + content_off) {
+            return .Some("$path: emptied SQLite B-tree page ($ptype) contains unzeroed deleted residue; failing closed")
+        }
+        return .None
+    }
     if frag_bytes > 0u8 {
         return .Some("$path: SQLite B-tree page has fragmented free bytes ($frag_bytes) from deleted records; failing closed")
     }
@@ -5015,7 +5292,7 @@ priv fn check_sqlite_page_dead_bytes(
     }
     if first_fb != 0 {
         if !is_schema_page {
-            return .Some("$path: SQLite KV/sensitive B-tree page has non-zero freeblock ($first_fb) from deleted rows; failing closed")
+            return .Some("$path: SQLite B-tree leaf page has non-zero freeblock ($first_fb) from deleted rows; failing closed")
         }
         // On sqlite_master, walk freeblocks strictly and fail closed on any non-zero payload byte
         // or malformed/cyclic chain (allowing SQLite's benign 8-byte all-zero placeholder block
@@ -5098,6 +5375,9 @@ priv fn build_sqlite_page_policies(
         }
         let owner_tag = "tbl:${tbl.name_lower}"
         let ov_tag = "ov:tbl:${tbl.name_lower}"
+        // Always register the table's declared rootpage even before its page frame appears.
+        page_policies.insert(tbl.rootpage, pol.clone())
+        page_owners.insert(tbl.rootpage, owner_tag.clone())
         for pg in bt_pages {
             page_policies.insert(pg, pol.clone())
             page_owners.insert(pg, owner_tag.clone())
@@ -5164,6 +5444,9 @@ priv fn build_sqlite_page_policies(
         }
         let owner_tag = "idx:${idx.name_lower}"
         let ov_tag = "ov:idx:${idx.name_lower}"
+        // Always register the index's declared rootpage even before its page frame appears.
+        page_policies.insert(idx.rootpage, pol.clone())
+        page_owners.insert(idx.rootpage, owner_tag.clone())
         for pg in bt_pages {
             page_policies.insert(pg, pol.clone())
             page_owners.insert(pg, owner_tag.clone())
@@ -5248,15 +5531,14 @@ priv fn build_sqlite_schema_from_page_one(
             page_size
             usable
             encoding
-            db_base_offset: if use_primary { .None } else { base_offset }
-            num_pages: if use_primary { 0 } else { base_num_pages }
-            page_offsets_by_pgno: if use_primary { primary_map.clone() } else { Map.new() }
+            db_base_offset: base_offset
+            num_pages: base_num_pages
             path: path.clone()
             depth
         }
         for ci in 0..cell_count {
             let .Some(cell_rel) = read_be_u16(buf, ptr_base + ci * 2) else { break }
-            let .Some(rec_payload) = read_sqlite_cell_payload(
+            let (rec_opt, slack_hit) = read_sqlite_cell_payload(
                 buf,
                 page_base,
                 page_end,
@@ -5266,7 +5548,22 @@ priv fn build_sqlite_schema_from_page_one(
                 max_local_x,
                 min_local_m,
                 ctx,
-            ) else {
+                primary_bytes,
+                primary_map,
+                base_bytes,
+            )
+            if slack_hit is .Some(r) {
+                return SqliteSchemaMap {
+                    tables: []
+                    indexes: []
+                    page_policies: Map.new()
+                    page_owners: Map.new()
+                    overflow_pages: Set.new()
+                    overflow_owners: Map.new()
+                    hit: .Some(r)
+                }
+            }
+            let .Some(rec_payload) = rec_opt else {
                 continue
             }
             // Always run FULL schema-page sensitivity check on every sqlite_master row!
@@ -5339,16 +5636,18 @@ priv fn build_sqlite_schema_from_page_one(
 }
 
 /// Inspects a single SQLite 3 B-tree page located at `page_base` using `col_policy`. Returns
-/// `(parsed_valid_page, secret_hit)`. Fails closed if `cell_count > 4096` or if dead bytes
-/// (freeblocks / fragmented free bytes / unallocated gap) appear on `sqlite_master` or any
-/// KV/sensitive B-tree page (while allowing pure-`INSERT` page-split residue on strictly benign
-/// non-KV tables!).
+/// `(parsed_valid_page, secret_hit)`. Fails closed if `cell_count > 4096`, if dead bytes violate
+/// page-type rules (`check_sqlite_page_dead_bytes`), or if any overflowing cell has unzeroed
+/// final-overflow-page slack or a broken/cyclic overflow chain.
 priv fn scan_single_sqlite_btree_page(
     bytes: Vec<u8>,
     page_base: u64,
     is_page_one: bool,
+    is_root_page: bool,
     col_policy: SqlitePageColPolicy,
     ctx: SqlitePageScanCtx,
+    primary_map: Map<u64, u64>,
+    base_bytes: Vec<u8>,
 ) -> (bool, Option<str>) {
     let page_end = page_base + ctx.usable
     if page_end > bytes.len() {
@@ -5366,25 +5665,28 @@ priv fn scan_single_sqlite_btree_page(
     if !is_table_leaf && !is_index_leaf && !is_index_int && !is_table_int {
         return (false, .None)
     }
-    // Check dead bytes (P1-2) on sqlite_master (Rule 2) and KV/sensitive/conservative B-tree pages
-    // (Rule 3) BEFORE returning early on interior 0x05 pages, while exempting strictly benign
-    // non-KV tables (Rule 4 benign page-split guard)!
-    let (check_dead, is_schema_pol): (bool, bool) = match col_policy {
-        .SchemaPage => (true, true)
-        .AllColsConservative => (true, false)
-        .ParsedColumns { key_col_indices } => (!key_col_indices.is_empty(), false)
+    // Check dead bytes using page-type-aware precision BEFORE returning early on interior 0x05:
+    // - 0x0d leaf pages (all tables, KV & non-KV) and unsplit root 0x0a leaves fail closed on any
+    //   freeblock/frag/gap residue (closing P2-A reused `notes` leaf gaps & P1-2 deletes!).
+    // - 0x05/0x02 interior pages and non-root split 0x0a leaves preserve benign `balance_deeper`/
+    //   `balance_nonroot` split residue (closing P1-A pure-INSERT false wipes!) while still
+    //   failing closed on corrupt bounds or emptied pages.
+    let (is_schema_pol, is_conservative_pol): (bool, bool) = match col_policy {
+        .SchemaPage => (true, false)
+        .AllColsConservative => (false, true)
+        .ParsedColumns { .. } => (false, false)
     }
-    if check_dead {
-        if check_sqlite_page_dead_bytes(
-            bytes,
-            page_base,
-            ctx.usable,
-            is_page_one,
-            is_schema_pol,
-            ctx.path,
-        ) is .Some(r) {
-            return (true, .Some(r))
-        }
+    if check_sqlite_page_dead_bytes(
+        bytes,
+        page_base,
+        ctx.usable,
+        is_page_one,
+        is_root_page,
+        is_schema_pol,
+        is_conservative_pol,
+        ctx.path,
+    ) is .Some(r) {
+        return (true, .Some(r))
     }
     if is_table_int {
         return (true, .None)
@@ -5408,7 +5710,7 @@ priv fn scan_single_sqlite_btree_page(
 
     for ci in 0..cell_count_raw {
         let .Some(cell_rel) = read_be_u16(bytes, ptr_base + ci * 2) else { break }
-        let .Some(payload_buf) = read_sqlite_cell_payload(
+        let (payload_opt, slack_hit) = read_sqlite_cell_payload(
             bytes,
             page_base,
             page_end,
@@ -5418,7 +5720,14 @@ priv fn scan_single_sqlite_btree_page(
             max_local_x,
             min_local_m,
             ctx,
-        ) else {
+            bytes,
+            primary_map,
+            base_bytes,
+        )
+        if slack_hit is .Some(r) {
+            return (true, .Some(r))
+        }
+        let .Some(payload_buf) = payload_opt else {
             continue
         }
         if scan_sqlite_record_payload(
@@ -5538,13 +5847,14 @@ priv fn scan_sqlite3_btree_pages(
     if schema.hit is .Some(r) {
         return SqliteDbScanOutcome { hit: .Some(r), ..empty_out }
     }
+    let root_pages = collect_sqlite_root_pages(schema.tables, schema.indexes)
+    let empty_map: Map<u64, u64> = Map.new()
     let ctx = SqlitePageScanCtx {
         page_size
         usable
         encoding
         db_base_offset: .Some(base_offset)
         num_pages: total_pages
-        page_offsets_by_pgno: Map.new()
         path: path.clone()
         depth
     }
@@ -5564,7 +5874,16 @@ priv fn scan_sqlite3_btree_pages(
             }
         }
         let page_base = base_offset + p * page_size
-        let (ok, hit) = scan_single_sqlite_btree_page(bytes, page_base, pgno == 1, col_policy, ctx)
+        let (ok, hit) = scan_single_sqlite_btree_page(
+            bytes,
+            page_base,
+            pgno == 1,
+            root_pages.contains(pgno),
+            col_policy,
+            ctx,
+            empty_map,
+            bytes,
+        )
         if ok {
             parsed_any = true
             if pgno == 1 {
@@ -5602,37 +5921,19 @@ priv fn scan_sqlite3_btree_pages(
     }
 }
 
-priv fn make_wal_page_scan_ctx(
-    page_size: u64,
-    usable: u64,
-    encoding: u64,
-    page_map: Map<u64, u64>,
-    path: str,
-    depth: u64,
-) -> SqlitePageScanCtx {
-    SqlitePageScanCtx {
-        page_size
-        usable
-        encoding
-        db_base_offset: .None
-        num_pages: 0
-        page_offsets_by_pgno: page_map.clone()
-        path: path.clone()
-        depth
-    }
-}
-
 /// Parses a SQLite `-wal` file starting at `wal_offset`, stepping chronologically through WAL
-/// commit boundaries (`commit_db_size != 0`) so EVERY frame is classified against the schema and
-/// page tree at its OWN commit boundary:
+/// commit boundaries (`commit_db_size != 0`) in linear O(total_frames + base_pages) time so EVERY
+/// frame is classified against the schema and page tree at its OWN commit boundary without
+/// re-walking unchanged pages on overflow-bearing databases:
 /// - Fails closed if frame count exceeds `4096` or salts mismatch across WAL cycles.
 /// - Preserves pure header-only page-1 growth updates (`db_size`/`change_counter` with identical
 ///   `schema_cookie` AND `sqlite_master` B-tree) while failing closed on actual schema mutations.
-/// - Tracks per-page `(owner_tag, btree_ptype)` across the base DB and every WAL commit boundary,
-///   failing closed whenever a page changes table/index owner, flips B-tree type (other than pure
-///   root-split growth `0x0D -> 0x05` / `0x0A -> 0x02`), or is reused between B-tree and
-///   overflow/freelist!
-/// - Checks freelist pages and dead bytes (P1-2) at each commit boundary!
+/// - Tracks per-page `(owner_tag, btree_ptype)` incrementally across the base DB and every WAL
+///   commit boundary, failing closed whenever a page changes table/index owner, flips B-tree type
+///   (other than pure root-split growth `0x0D -> 0x05` / `0x0A -> 0x02`), or is reused between
+///   B-tree and overflow/freelist!
+/// - Checks freelist pages (only when `freelist_count > 0`), dead bytes, and final-overflow-page
+///   slack at each commit boundary!
 priv fn scan_sqlite_wal_frames(
     bytes: Vec<u8>,
     wal_offset: u64,
@@ -5794,12 +6095,18 @@ priv fn scan_sqlite_wal_frames(
     let cur_owners: Map<u64, str> = Map.new()
     let cur_ov_pages: Set<u64> = Set.new()
     let cur_ov_owners: Map<u64, str> = Map.new()
+    let cur_root_pages: Set<u64> = Set.new()
+    let cur_zero_freelist: Set<u64> = Set.new()
     let has_valid_schema = false
+    let cur_schema_sig_ready = false
+    let cur_schema_cookie: u64 = 0
+    let cur_p1_digest = ""
+    let has_any_kv_table = false
     let cur_tables = sib_tables
     let cur_indexes = sib_indexes
 
-    // Pre-seed page ownership and B-tree page types from the verified-clean sibling DB so even a
-    // single-commit WAL that deletes a table's pages and reuses them for another table fails closed!
+    // Pre-seed page ownership, root pages, freelist, and B-tree page types ONCE from the
+    // verified-clean sibling DB so subsequent WAL commits update incrementally in O(commit_len)!
     if has_sib {
         let empty_b: Vec<u8> = []
         let (pp, po, ov, ovo, init_hit) = build_sqlite_page_policies(
@@ -5826,8 +6133,43 @@ priv fn scan_sqlite_wal_frames(
         cur_owners = po
         cur_ov_pages = ov
         cur_ov_owners = ovo
+        cur_root_pages = collect_sqlite_root_pages(cur_tables, cur_indexes)
+        has_any_kv_table = for tbl in cur_tables {
+            if !tbl.parse_ok || !tbl.key_col_indices.is_empty() {
+                break true
+            }
+        } else {
+            false
+        }
         has_valid_schema = true
         if base_off is .Some(bo) {
+            if extract_page_one_schema_sig(base_bytes, bo, page_size) is .Some((sc, dig)) {
+                cur_schema_sig_ready = true
+                cur_schema_cookie = sc
+                cur_p1_digest = dig
+            }
+            if (read_be_u32(base_bytes, bo + 36) ?? 0) > 0 {
+                match scan_sqlite_freelist_pages(
+                    empty_b,
+                    Map.new(),
+                    base_bytes,
+                    base_off,
+                    base_np,
+                    page_size,
+                    usable,
+                    "${path}(wal-init)",
+                ) {
+                    .Ok(fl) => cur_zero_freelist = fl
+                    .Err(r) => {
+                        return SqliteWalJournalScan {
+                            parsed_any: true
+                            has_page_one: false
+                            has_frames: true
+                            hit: .Some(r)
+                        }
+                    }
+                }
+            }
             for p in 1..base_np {
                 let pgno = p + 1
                 let p_off = bo + p * page_size
@@ -5844,52 +6186,58 @@ priv fn scan_sqlite_wal_frames(
         }
     }
 
+    let wal_ctx = SqlitePageScanCtx {
+        page_size
+        usable
+        encoding
+        db_base_offset: base_off
+        num_pages: base_np
+        path: "${path}(wal)"
+        depth
+    }
+
     let parsed_any = false
     let saw_valid_page_one_leaf = false
     let all_page_one_valid = true
     let saw_p1_in_wal = false
-    let last_commit_db_size: u64 = base_np
 
     for (cs, ce) in commit_bounds {
-        let commit_len = ce - cs
-        let commit_touches_p1 = false
+        let commit_p1_base: Option<u64> = .None
+        let commit_touches_extra_schema = false
         let last_idx_in_commit: Map<u64, u64> = Map.new()
         for fi in cs..ce {
             let (pgno, _, page_base) = frames[fi]
             running_map.insert(pgno, page_base)
             last_idx_in_commit.insert(pgno, fi)
             if pgno == 1 {
-                commit_touches_p1 = true
+                commit_p1_base = .Some(page_base)
                 saw_p1_in_wal = true
+            } else if cur_owners.lookup(pgno) == .Some("schema") {
+                commit_touches_extra_schema = true
             }
-        }
-        let (_, end_db_size, _) = frames[ce - 1]
-        // Single-frame leaf overwrites on an already-mapped leaf page with unchanged B-tree ptype
-        // and unchanged db_size cannot alter SQLite's B-tree page graph or freelist.
-        let need_rebuild = if !has_valid_schema
-            || commit_touches_p1
-            || commit_len != 1
-            || !cur_ov_pages.is_empty()
-            || (end_db_size != 0 && end_db_size != last_commit_db_size)
-        {
-            true
-        } else {
-            let (only_pg, _, only_base) = frames[cs]
-            if only_pg < 2 {
-                true
-            } else if cur_owners.lookup(only_pg).is_none() {
-                true
-            } else {
-                let pt = bytes[only_base]
-                let prev_pt = seen_page_ptypes.lookup(only_pg) ?? 0u8
-                !(pt == prev_pt && (pt == 0x0Du8 || pt == 0x0Au8))
-            }
-        }
-        if end_db_size != 0 {
-            last_commit_db_size = end_db_size
         }
 
-        if need_rebuild {
+        // Only perform a full `sqlite_master` + B-tree rebuild when initializing without a sibling
+        // DB or when `sqlite_master` itself changed — NEVER on header-only page-1 growth or
+        // ordinary data/overflow commits!
+        let p1_schema_changed = match commit_p1_base {
+            .Some(p1b) => {
+                if !cur_schema_sig_ready {
+                    true
+                } else {
+                    match extract_page_one_schema_sig(bytes, p1b, page_size) {
+                        .Some((cc, cdig)) => cc != cur_schema_cookie || cdig != cur_p1_digest
+                        .None => true
+                    }
+                }
+            }
+            .None => false
+        }
+        let need_full_schema_rebuild = !has_valid_schema
+            || p1_schema_changed
+            || commit_touches_extra_schema
+
+        if need_full_schema_rebuild {
             if saw_p1_in_wal {
                 let smap = build_sqlite_schema_from_page_one(
                     bytes,
@@ -5917,32 +6265,23 @@ priv fn scan_sqlite_wal_frames(
                 cur_owners = smap.page_owners
                 cur_ov_pages = smap.overflow_pages
                 cur_ov_owners = smap.overflow_owners
-                has_valid_schema = true
-            } else if has_sib {
-                let (pp, po, ov, ovo, walk_hit) = build_sqlite_page_policies(
-                    bytes,
-                    running_map,
-                    base_bytes,
-                    base_off,
-                    base_np,
-                    page_size,
-                    usable,
-                    cur_tables,
-                    cur_indexes,
-                    "${path}(wal)",
-                )
-                if walk_hit is .Some(r) {
-                    return SqliteWalJournalScan {
-                        parsed_any: true
-                        has_page_one: false
-                        has_frames: true
-                        hit: .Some(r)
+                cur_root_pages = collect_sqlite_root_pages(cur_tables, cur_indexes)
+                has_any_kv_table = for tbl in cur_tables {
+                    if !tbl.parse_ok || !tbl.key_col_indices.is_empty() {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if running_map.lookup(1) is .Some(p1b) {
+                    if extract_page_one_schema_sig(bytes, p1b, page_size) is .Some((cc, cdig)) {
+                        cur_schema_sig_ready = true
+                        cur_schema_cookie = cc
+                        cur_p1_digest = cdig
+                    } else {
+                        cur_schema_sig_ready = false
                     }
                 }
-                cur_policies = pp
-                cur_owners = po
-                cur_ov_pages = ov
-                cur_ov_owners = ovo
                 has_valid_schema = true
             } else {
                 return SqliteWalJournalScan {
@@ -5952,49 +6291,271 @@ priv fn scan_sqlite_wal_frames(
                     hit: .Some("$path: SQLite WAL lacks page-1 schema frame and has no verified-clean sibling database; failing closed")
                 }
             }
-        }
-
-        // Check freelist at this commit boundary whenever page 1 or tree structure changed.
-        let cur_zero_freelist: Set<u64> = if need_rebuild {
-            match scan_sqlite_freelist_pages(
-                bytes,
-                running_map,
-                base_bytes,
-                base_off,
-                base_np,
-                page_size,
-                usable,
-                "${path}(wal)",
-            ) {
-                .Ok(fl) => fl
-                .Err(r) => {
-                    return SqliteWalJournalScan {
-                        parsed_any: true
-                        has_page_one: false
-                        has_frames: true
-                        hit: .Some(r)
+        } else {
+            // Incremental O(commit_len) propagation: inspect ONLY the frames touched in THIS
+            // commit to register newly allocated child B-tree subtrees and overflow pages while
+            // rejecting any cross-tree or B-tree <-> overflow reuse immediately!
+            for fi in cs..ce {
+                let (pgno, _, page_base) = frames[fi]
+                if pgno < 2 {
+                    continue
+                }
+                if last_idx_in_commit.lookup(pgno) is .Some(last_fi) && fi < last_fi {
+                    continue
+                }
+                if cur_owners.lookup(pgno) is .Some(owner_tag) {
+                    let pol = cur_policies.lookup(pgno) ?? .AllColsConservative
+                    let (direct_children, page_ovs, cap_hit) =
+                        collect_single_page_children_and_overflow(
+                            bytes,
+                            page_base,
+                            pgno,
+                            bytes,
+                            running_map,
+                            base_bytes,
+                            base_off,
+                            base_np,
+                            page_size,
+                            usable,
+                        )
+                    if cap_hit {
+                        return SqliteWalJournalScan {
+                            parsed_any: true
+                            has_page_one: false
+                            has_frames: true
+                            hit: .Some("$path: SQLite WAL incremental page scan exceeded cap; failing closed")
+                        }
+                    }
+                    let ov_tag = "ov:$owner_tag"
+                    for ch in direct_children {
+                        if seen_page_owners.lookup(ch) is .Some(prev_o) && prev_o != owner_tag {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL page pgno=$ch reused across trees ($prev_o -> $owner_tag); failing closed")
+                            }
+                        }
+                        if cur_owners.lookup(ch) is .Some(cur_o) && cur_o != owner_tag {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL page pgno=$ch reused across trees ($cur_o -> $owner_tag); failing closed")
+                            }
+                        }
+                        if cur_ov_owners.lookup(ch) is .Some(prev_ovo) {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL overflow page pgno=$ch reused as B-tree page ($prev_ovo -> $owner_tag); failing closed")
+                            }
+                        }
+                        if cur_owners.lookup(ch).is_none() {
+                            cur_owners.insert(ch, owner_tag.clone())
+                            cur_policies.insert(ch, pol.clone())
+                            let (sub_bt, sub_ov, sub_cap) = walk_sqlite_btree_overlay(
+                                bytes,
+                                running_map,
+                                base_bytes,
+                                base_off,
+                                base_np,
+                                page_size,
+                                usable,
+                                ch,
+                            )
+                            if sub_cap {
+                                return SqliteWalJournalScan {
+                                    parsed_any: true
+                                    has_page_one: false
+                                    has_frames: true
+                                    hit: .Some("$path: SQLite WAL new subtree traversal exceeded scan cap; failing closed")
+                                }
+                            }
+                            for sp in sub_bt {
+                                if seen_page_owners.lookup(sp) is .Some(prev_o) && prev_o != owner_tag {
+                                    return SqliteWalJournalScan {
+                                        parsed_any: true
+                                        has_page_one: false
+                                        has_frames: true
+                                        hit: .Some("$path: SQLite WAL page pgno=$sp reused across trees ($prev_o -> $owner_tag); failing closed")
+                                    }
+                                }
+                                if cur_owners.lookup(sp) is .Some(cur_o) && cur_o != owner_tag {
+                                    return SqliteWalJournalScan {
+                                        parsed_any: true
+                                        has_page_one: false
+                                        has_frames: true
+                                        hit: .Some("$path: SQLite WAL page pgno=$sp reused across trees ($cur_o -> $owner_tag); failing closed")
+                                    }
+                                }
+                                if cur_ov_owners.lookup(sp) is .Some(prev_ovo) {
+                                    return SqliteWalJournalScan {
+                                        parsed_any: true
+                                        has_page_one: false
+                                        has_frames: true
+                                        hit: .Some("$path: SQLite WAL overflow page pgno=$sp reused as B-tree page ($prev_ovo -> $owner_tag); failing closed")
+                                    }
+                                }
+                                cur_owners.insert(sp, owner_tag.clone())
+                                cur_policies.insert(sp, pol.clone())
+                            }
+                            for sov in sub_ov {
+                                if seen_page_owners.lookup(sov) is .Some(prev_o) {
+                                    let prev_pt = seen_page_ptypes.lookup(sov) ?? 0u8
+                                    if prev_pt != 0xFFu8 || prev_o != ov_tag {
+                                        return SqliteWalJournalScan {
+                                            parsed_any: true
+                                            has_page_one: false
+                                            has_frames: true
+                                            hit: .Some("$path: SQLite WAL page pgno=$sov reused as overflow page ($prev_o -> $ov_tag); failing closed")
+                                        }
+                                    }
+                                }
+                                if cur_owners.lookup(sov) is .Some(cur_o) {
+                                    return SqliteWalJournalScan {
+                                        parsed_any: true
+                                        has_page_one: false
+                                        has_frames: true
+                                        hit: .Some("$path: SQLite WAL B-tree page pgno=$sov reused as overflow page ($cur_o -> $ov_tag); failing closed")
+                                    }
+                                }
+                                if cur_ov_owners.lookup(sov) is .Some(cur_ovo) && cur_ovo != ov_tag {
+                                    return SqliteWalJournalScan {
+                                        parsed_any: true
+                                        has_page_one: false
+                                        has_frames: true
+                                        hit: .Some("$path: SQLite WAL overflow page pgno=$sov reused across trees ($cur_ovo -> $ov_tag); failing closed")
+                                    }
+                                }
+                                let _ = cur_ov_pages.insert(sov)
+                                cur_ov_owners.insert(sov, ov_tag.clone())
+                            }
+                        }
+                    }
+                    for ov in page_ovs {
+                        if seen_page_owners.lookup(ov) is .Some(prev_o) {
+                            let prev_pt = seen_page_ptypes.lookup(ov) ?? 0u8
+                            if prev_pt != 0xFFu8 || prev_o != ov_tag {
+                                return SqliteWalJournalScan {
+                                    parsed_any: true
+                                    has_page_one: false
+                                    has_frames: true
+                                    hit: .Some("$path: SQLite WAL page pgno=$ov reused as overflow page ($prev_o -> $ov_tag); failing closed")
+                                }
+                            }
+                        }
+                        if cur_owners.lookup(ov) is .Some(cur_o) {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL B-tree page pgno=$ov reused as overflow page ($cur_o -> $ov_tag); failing closed")
+                            }
+                        }
+                        if cur_ov_owners.lookup(ov) is .Some(cur_ovo) && cur_ovo != ov_tag {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL overflow page pgno=$ov reused across trees ($cur_ovo -> $ov_tag); failing closed")
+                            }
+                        }
+                        let _ = cur_ov_pages.insert(ov)
+                        cur_ov_owners.insert(ov, ov_tag.clone())
+                    }
+                } else if cur_ov_owners.lookup(pgno) is .Some(ov_owner) {
+                    let (tail_ovs, tail_cap) = walk_sqlite_overflow_tail_from_frame(
+                        bytes,
+                        page_base,
+                        running_map,
+                        base_bytes,
+                        base_off,
+                        base_np,
+                        page_size,
+                    )
+                    if tail_cap {
+                        return SqliteWalJournalScan {
+                            parsed_any: true
+                            has_page_one: false
+                            has_frames: true
+                            hit: .Some("$path: SQLite WAL overflow tail traversal exceeded cap; failing closed")
+                        }
+                    }
+                    for tov in tail_ovs {
+                        if seen_page_owners.lookup(tov) is .Some(prev_o) {
+                            let prev_pt = seen_page_ptypes.lookup(tov) ?? 0u8
+                            if prev_pt != 0xFFu8 || prev_o != ov_owner {
+                                return SqliteWalJournalScan {
+                                    parsed_any: true
+                                    has_page_one: false
+                                    has_frames: true
+                                    hit: .Some("$path: SQLite WAL page pgno=$tov reused as overflow page ($prev_o -> $ov_owner); failing closed")
+                                }
+                            }
+                        }
+                        if cur_owners.lookup(tov) is .Some(cur_o) {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL B-tree page pgno=$tov reused as overflow page ($cur_o -> $ov_owner); failing closed")
+                            }
+                        }
+                        if cur_ov_owners.lookup(tov) is .Some(cur_ovo) && cur_ovo != ov_owner {
+                            return SqliteWalJournalScan {
+                                parsed_any: true
+                                has_page_one: false
+                                has_frames: true
+                                hit: .Some("$path: SQLite WAL overflow page pgno=$tov reused across trees ($cur_ovo -> $ov_owner); failing closed")
+                            }
+                        }
+                        let _ = cur_ov_pages.insert(tov)
+                        cur_ov_owners.insert(tov, ov_owner.clone())
                     }
                 }
             }
-        } else {
-            Set.new()
         }
 
-        let has_any_kv_table = for tbl in cur_tables {
-            if !tbl.parse_ok || !tbl.key_col_indices.is_empty() {
-                break true
+        // Refresh freelist only when page 1 was touched or schema rebuilt — O(1) when freelist_count == 0!
+        if need_full_schema_rebuild || commit_p1_base.is_some() {
+            let fl_count: u64 = match commit_p1_base {
+                .Some(p1b) => read_be_u32(bytes, p1b + 36) ?? 0
+                .None => match running_map.lookup(1) {
+                    .Some(p1b) => read_be_u32(bytes, p1b + 36) ?? 0
+                    .None => match base_off {
+                        .Some(bo) => read_be_u32(base_bytes, bo + 36) ?? 0
+                        .None => 0
+                    }
+                }
             }
-        } else {
-            false
+            if fl_count == 0 {
+                cur_zero_freelist = Set.new()
+            } else {
+                match scan_sqlite_freelist_pages(
+                    bytes,
+                    running_map,
+                    base_bytes,
+                    base_off,
+                    base_np,
+                    page_size,
+                    usable,
+                    "${path}(wal)",
+                ) {
+                    .Ok(fl) => cur_zero_freelist = fl
+                    .Err(r) => {
+                        return SqliteWalJournalScan {
+                            parsed_any: true
+                            has_page_one: false
+                            has_frames: true
+                            hit: .Some(r)
+                        }
+                    }
+                }
+            }
         }
-        let ctx = make_wal_page_scan_ctx(
-            page_size,
-            usable,
-            encoding,
-            running_map,
-            "${path}(wal)",
-            depth,
-        )
+
         for fi in cs..ce {
             let (pgno, _, page_base) = frames[fi]
             if pgno >= 2 {
@@ -6010,7 +6571,16 @@ priv fn scan_sqlite_wal_frames(
                 }
             }
             if pgno == 1 {
-                let (ok, hit) = scan_single_sqlite_btree_page(bytes, page_base, true, .SchemaPage, ctx)
+                let (ok, hit) = scan_single_sqlite_btree_page(
+                    bytes,
+                    page_base,
+                    true,
+                    false,
+                    .SchemaPage,
+                    wal_ctx,
+                    running_map,
+                    base_bytes,
+                )
                 if ok {
                     parsed_any = true
                 }
@@ -6074,7 +6644,16 @@ priv fn scan_sqlite_wal_frames(
                 seen_page_owners.insert(pgno, owner_tag)
                 seen_page_ptypes.insert(pgno, cur_ptype)
                 let col_policy: SqlitePageColPolicy = cur_policies.lookup(pgno) ?? .AllColsConservative
-                let (ok, hit) = scan_single_sqlite_btree_page(bytes, page_base, false, col_policy, ctx)
+                let (ok, hit) = scan_single_sqlite_btree_page(
+                    bytes,
+                    page_base,
+                    false,
+                    cur_root_pages.contains(pgno),
+                    col_policy,
+                    wal_ctx,
+                    running_map,
+                    base_bytes,
+                )
                 if ok {
                     parsed_any = true
                 }
@@ -6256,23 +6835,24 @@ priv fn scan_sqlite_rollback_journal(
         .Some(sib) if sib.page_size == page_size => sib.usable
         _ => page_size
     }
-    let (page_policies, overflow_pages, has_valid_schema): (
+    let (j_base_bytes, j_base_off, j_base_np): (Vec<u8>, Option<u64>, u64) = match sibling_opt {
+        .Some(sib) if sib.page_size == page_size => {
+            (sib.bytes, .Some(sib.db_offset), sib.num_pages)
+        }
+        _ => ([], .None, 0)
+    }
+    let (page_policies, overflow_pages, root_pages, has_valid_schema): (
         Map<u64, SqlitePageColPolicy>,
+        Set<u64>,
         Set<u64>,
         bool,
     ) = if saw_page_one {
-        let (base_bytes, base_off, base_np): (Vec<u8>, Option<u64>, u64) = match sibling_opt {
-            .Some(sib) if sib.page_size == page_size => {
-                (sib.bytes, .Some(sib.db_offset), sib.num_pages)
-            }
-            _ => ([], .None, 0)
-        }
         let smap = build_sqlite_schema_from_page_one(
             bytes,
             page_map,
-            base_bytes,
-            base_off,
-            base_np,
+            j_base_bytes,
+            j_base_off,
+            j_base_np,
             page_size,
             usable,
             encoding,
@@ -6287,14 +6867,15 @@ priv fn scan_sqlite_rollback_journal(
                 hit: .Some(r)
             }
         }
-        (smap.page_policies, smap.overflow_pages, true)
+        let rps = collect_sqlite_root_pages(smap.tables, smap.indexes)
+        (smap.page_policies, smap.overflow_pages, rps, true)
     } else if sibling_opt is .Some(sib) && sib.page_size == page_size {
         let (pp, _, ov, _, walk_hit) = build_sqlite_page_policies(
             bytes,
             page_map,
-            sib.bytes,
-            .Some(sib.db_offset),
-            sib.num_pages,
+            j_base_bytes,
+            j_base_off,
+            j_base_np,
             page_size,
             usable,
             sib.tables,
@@ -6309,9 +6890,10 @@ priv fn scan_sqlite_rollback_journal(
                 hit: .Some(r)
             }
         }
-        (pp, ov, true)
+        let rps = collect_sqlite_root_pages(sib.tables, sib.indexes)
+        (pp, ov, rps, true)
     } else {
-        (Map.new(), Set.new(), false)
+        (Map.new(), Set.new(), Set.new(), false)
     }
 
     if !has_valid_schema {
@@ -6327,9 +6909,8 @@ priv fn scan_sqlite_rollback_journal(
         page_size
         usable
         encoding
-        db_base_offset: .None
-        num_pages: 0
-        page_offsets_by_pgno: page_map
+        db_base_offset: j_base_off
+        num_pages: j_base_np
         path: "${path}(journal)"
         depth
     }
@@ -6356,7 +6937,16 @@ priv fn scan_sqlite_rollback_journal(
                 }
             }
         }
-        let (ok, hit) = scan_single_sqlite_btree_page(bytes, page_base, pgno == 1, col_policy, ctx)
+        let (ok, hit) = scan_single_sqlite_btree_page(
+            bytes,
+            page_base,
+            pgno == 1,
+            root_pages.contains(pgno),
+            col_policy,
+            ctx,
+            page_map,
+            j_base_bytes,
+        )
         if ok {
             parsed_any = true
         }

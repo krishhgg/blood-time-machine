@@ -1257,8 +1257,11 @@ test "sqlite adapter: sentinel tamper, source tamper, symlink escape, staging co
             }
             let after_fork_tamper = btm.core.DbAdapter.verify_isolation_sentinel(sent, f2)?
             assert !after_fork_tamper.verified && after_fork_tamper.source_untouched
+            assert after_fork_tamper.source_changed_since_restore == .No
 
-            // Restore fork sentinel, then mutate source DB directly -> verify_isolation_sentinel MUST detect source_untouched == false!
+            // Restore fork sentinel, then apply a normal later application edit on the SAME source inode:
+            // under the unified contract, verified and source_untouched stay true while
+            // source_changed_since_restore flips to .Yes!
             {
                 let fc = btm.adapter.sqlite_ffi.SqliteEngine.open(fork_path, .ReadWrite, 50i32)?
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move fc)
@@ -1270,10 +1273,28 @@ test "sqlite adapter: sentinel tamper, source tamper, symlink escape, staging co
             {
                 let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 50i32)?
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
-                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sc, "INSERT INTO orders VALUES (555, 'mutated_source', 1);")?
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sc, "INSERT INTO orders VALUES (555, 'later_app_edit', 1);")?
             }
-            let after_src_tamper = btm.core.DbAdapter.verify_isolation_sentinel(sent, f2)?
-            assert !after_src_tamper.verified && !after_src_tamper.source_untouched
+            let after_src_edit = btm.core.DbAdapter.verify_isolation_sentinel(sent, f2)?
+            assert after_src_edit.verified && after_src_edit.source_untouched
+            assert after_src_edit.source_changed_since_restore == .Yes
+
+            // Leaking the isolation sentinel key directly into source MUST fail closed!
+            {
+                let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 50i32)?
+                defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
+                btm.adapter.sqlite_ffi.SqliteEngine.write_sentinel(
+                    sc,
+                    btm.adapter.sqlite_ffi.SentinelWrite {
+                        sentinel_key: sent.sentinel_key.clone()
+                        expected_value: "leaked_in_source"
+                        source_identity: source_id.clone()
+                        fork_identity: sent.fork_identity.clone()
+                    },
+                )?
+            }
+            let after_src_leak = btm.core.DbAdapter.verify_isolation_sentinel(sent, f2)?
+            assert !after_src_leak.verified && !after_src_leak.source_untouched
         }
     }
 }
@@ -7670,7 +7691,7 @@ test "sqlite acceptance: preexisting source sentinel key refuses higher-generati
     }
 }
 
-test "sqlite acceptance: verify_isolation_sentinel across adapter restart validates persisted source baseline (untouched passes, mutated fails closed)" {
+test "sqlite acceptance: verify_isolation_sentinel across adapter restart tracks source drift on same inode and fails closed on source replacement or sentinel leak" {
     provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
         let tmp = std.r#test.TempDir.with_prefix("btm-sq-acc-restart-base-")?
         defer close_test_temp_dir(move tmp)
@@ -7728,7 +7749,7 @@ test "sqlite acceptance: verify_isolation_sentinel across adapter restart valida
         }
 
         // Reconstructed adapter after restart (empty in-memory fork_source_baselines):
-        // (b) Live source untouched -> verified=true, source_untouched=true via persisted baseline.
+        // (1) Live source untouched -> verified=true, source_untouched=true, source_changed_since_restore=No.
         let st2_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
             source_identity: source_id.clone()
             source_db_path: src_path.clone()
@@ -7741,18 +7762,52 @@ test "sqlite acceptance: verify_isolation_sentinel across adapter restart valida
         provide { DbAdapter.Sqlite(move st2_l) } {
             let untouched_chk = btm.core.DbAdapter.verify_isolation_sentinel(sentinel, f2)?
             assert untouched_chk.verified && untouched_chk.source_untouched
+            assert untouched_chk.source_changed_since_restore == .No
 
-            // (a) Mutate live source DB after restart -> MUST fail closed (verified=false, source_untouched=false)!
+            // (2) Normal later write on the SAME SQLite inode -> verified=true, source_untouched=true,
+            //     source_changed_since_restore=Yes (never failing verified!).
+            let orig_src_fid = stat_bound_file_id(src_path)?
             {
                 let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 50i32)?
                 defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
-                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sc, "INSERT INTO orders VALUES (901, 'post_restart_mut', 901);")?
+                btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sc, "INSERT INTO orders VALUES (901, 'post_restart_edit', 901);")?
             }
-            let mutated_chk = btm.core.DbAdapter.verify_isolation_sentinel(sentinel, f2)?
-            assert !mutated_chk.verified && !mutated_chk.source_untouched
+            assert stat_bound_file_id(src_path)? == orig_src_fid
+            let edited_chk = btm.core.DbAdapter.verify_isolation_sentinel(sentinel, f2)?
+            assert edited_chk.verified && edited_chk.source_untouched
+            assert edited_chk.source_changed_since_restore == .Yes
         }
 
-        // Also prove WAL-mode live source mutation sitting strictly in -wal is caught after restart!
+        // (3) Third fresh restarted adapter after normal edit MUST agree verbatim!
+        {
+            let st3_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+                source_identity: source_id.clone()
+                source_db_path: src_path.clone()
+                staging_root_dir: staging_dir.clone()
+                forks_root_dir: forks_dir.clone()
+                current_generation: 2
+            })?)
+            defer std.sync.Shared.release_mutex(move st3_h)
+            provide { DbAdapter.Sqlite(std.sync.Shared.share(st3_h)) } {
+                let re_edited = btm.core.DbAdapter.verify_isolation_sentinel(sentinel, f2)?
+                assert re_edited.verified && re_edited.source_untouched
+                assert re_edited.source_changed_since_restore == .Yes
+
+                // (4) Replacing source file with a different inode MUST fail closed!
+                let repl_src = tmp.join("source_replaced.sqlite")?
+                std.sys.Fs.write(repl_src, std.sys.Fs.read(src_path)?)?
+                let prev_fid = stat_bound_file_id(src_path)?
+                std.sys.Fs.rename(repl_src, src_path)?
+                assert stat_bound_file_id(src_path)? != prev_fid
+
+                let replaced_chk = btm.core.DbAdapter.verify_isolation_sentinel(sentinel, f2)?
+                assert !replaced_chk.verified && !replaced_chk.source_untouched
+                assert replaced_chk.source_changed_since_restore == .Unknown
+            }
+        }
+
+        // Also prove WAL-mode live source edits sitting strictly in -wal report drift=.Yes while
+        // keeping verified=true, and sentinel leak into WAL source fails closed after restart!
         let wal_src = tmp.join("wal_source.sqlite")?
         let wal_stage = tmp.join("wal_staging")?
         let wal_forks = tmp.join("wal_forks")?
@@ -7815,9 +7870,24 @@ test "sqlite acceptance: verify_isolation_sentinel across adapter restart valida
         provide { DbAdapter.Sqlite(std.sync.Shared.share(ws2_h)) } {
             let wal_ok = btm.core.DbAdapter.verify_isolation_sentinel(wal_sent, wal_f2)?
             assert wal_ok.verified && wal_ok.source_untouched
+            assert wal_ok.source_changed_since_restore == .No
+
             btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(wal_app, "INSERT INTO orders VALUES (2, 'wal_drift');")?
-            let wal_mut = btm.core.DbAdapter.verify_isolation_sentinel(wal_sent, wal_f2)?
-            assert !wal_mut.verified && !wal_mut.source_untouched
+            let wal_edit = btm.core.DbAdapter.verify_isolation_sentinel(wal_sent, wal_f2)?
+            assert wal_edit.verified && wal_edit.source_untouched
+            assert wal_edit.source_changed_since_restore == .Yes
+
+            btm.adapter.sqlite_ffi.SqliteEngine.write_sentinel(
+                wal_app,
+                btm.adapter.sqlite_ffi.SentinelWrite {
+                    sentinel_key: wal_sent.sentinel_key.clone()
+                    expected_value: "leaked_in_wal_source"
+                    source_identity: wal_source_id.clone()
+                    fork_identity: wal_fork_id.clone()
+                },
+            )?
+            let wal_leak = btm.core.DbAdapter.verify_isolation_sentinel(wal_sent, wal_f2)?
+            assert !wal_leak.verified && !wal_leak.source_untouched
         }
     }
 }
@@ -7918,27 +7988,40 @@ test "sqlite acceptance: verify_isolation_sentinel rejects replacement clone wit
             let chk_d = btm.core.DbAdapter.verify_isolation_sentinel(sent_d, f2)?
             assert !chk_d.verified && !chk_d.source_untouched
 
-            // (e) Missing baseline evidence: strip ONLY source_baseline_fingerprint from sidecar
-            //     (preserving source_identity, file_id, and active ownership) and assert fail-closed!
+            // (e) Missing baseline/identity evidence: verify stripping source_file_id,
+            //     source_canonical_path, OR source_baseline_fingerprint each fails closed!
             let path_e = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, fork_e) }
             let marker_e = ownership_sidecar_path(path_e)
             let sc_e = read_ownership_sidecar(marker_e)?
             assert sc_e.source_baseline_fingerprint.is_some()
+            assert sc_e.source_file_id.is_some()
+            assert sc_e.source_canonical_path.is_some()
             assert sc_e.source_identity == .Some(source_id.clone())
+
+            write_ownership_sidecar_atomic(marker_e, OwnershipSidecar {
+                source_file_id: .None
+                ..sc_e.clone()
+            })?
+            let chk_e_nofid = btm.core.DbAdapter.verify_isolation_sentinel(sent_e, f2)?
+            assert !chk_e_nofid.verified && !chk_e_nofid.source_untouched
+            assert chk_e_nofid.source_changed_since_restore == .Unknown
+
+            write_ownership_sidecar_atomic(marker_e, OwnershipSidecar {
+                source_canonical_path: .None
+                ..sc_e.clone()
+            })?
+            let chk_e_nopath = btm.core.DbAdapter.verify_isolation_sentinel(sent_e, f2)?
+            assert !chk_e_nopath.verified && !chk_e_nopath.source_untouched
+            assert chk_e_nopath.source_changed_since_restore == .Unknown
+
             let stripped_e = OwnershipSidecar {
-                version: sc_e.version
-                ownership: sc_e.ownership.clone()
-                ownership_lost: false
-                cleanup_attempts: sc_e.cleanup_attempts
-                pending_commit: false
-                file_id: sc_e.file_id
-                source_identity: sc_e.source_identity.clone()
                 source_baseline_fingerprint: .None
-                owned_staging_files: sc_e.owned_staging_files.clone()
+                ..sc_e
             }
             write_ownership_sidecar_atomic(marker_e, stripped_e)?
             let chk_e_same = btm.core.DbAdapter.verify_isolation_sentinel(sent_e, f2)?
             assert !chk_e_same.verified && !chk_e_same.source_untouched
+            assert chk_e_same.source_changed_since_restore == .Unknown
         }
 
         // Reconstructed adapter after restart must ALSO reject cases (c), (d), and (e)!
@@ -9497,6 +9580,237 @@ test "sqlite quiescence p1: same-generation instances with different recovery fi
                 return
             }
             assert btm.core.QuiescenceParticipant.resume(tok_b2, f4)? == .Resumed { token: tok_b2 }
+        }
+    }
+}
+
+priv struct SqliteSentinelConformanceDriver {
+    st_h: std.sync.Shared<std.sync.Mutex<AdapterState>>
+    config: AdapterConfig
+    tmp_dir_path: str
+    cp_id: bdev.contract.CheckpointId
+    mat: btm.core.MaterializedArtifact
+    schema_fp: str
+    fork_dest: btm.core.DisposableDestination
+    fencing: btm.core.FencingToken
+    edit_seq: std.sync.Shared<std.sync.Mutex<u64>>
+}
+
+priv fn release_sqlite_sconf_driver(move drv: SqliteSentinelConformanceDriver) {
+    std.sync.Shared.release_mutex(move drv.st_h)
+    std.sync.Shared.release_mutex(move drv.edit_seq)
+}
+
+priv layer SentinelConformanceFixture.Sqlite(
+    move drv: SqliteSentinelConformanceDriver,
+): btm.core.SentinelConformanceFixture needs {
+    std.sys.Fs,
+    btm.adapter.sqlite_ffi.SqliteEngine,
+} {
+    defer release_sqlite_sconf_driver(move drv)
+
+    fn verify_live(
+        sentinel: btm.core.IsolationSentinel,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.SentinelVerification fails { btm.core.AdapterError } {
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(drv.st_h)) } {
+            btm.core.DbAdapter.verify_isolation_sentinel(sentinel, fencing)?
+        }
+    }
+
+    fn verify_after_restart(
+        sentinel: btm.core.IsolationSentinel,
+        fencing: btm.core.FencingToken,
+    ) -> btm.core.SentinelVerification fails { btm.core.AdapterError } {
+        let fresh_h = std.sync.Shared.new_mutex(AdapterState.new(drv.config)?)
+        defer std.sync.Shared.release_mutex(move fresh_h)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(fresh_h)) } {
+            btm.core.DbAdapter.verify_isolation_sentinel(sentinel, fencing)?
+        }
+    }
+
+    fn apply_normal_source_edit() fails { btm.core.AdapterError } {
+        let seq = std.sync.Shared.with_mutex(drv.edit_seq) { mut n =>
+            n += 1
+            n
+        }
+        let open_res = try {
+            let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(drv.config.source_db_path, .ReadWrite, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+                sc,
+                "INSERT INTO orders VALUES (${1000 + seq}, 'conformance_edit_${seq}', ${seq});",
+            )?
+        }
+        if open_res is .Err(err) {
+            fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "normal edit failed: $err" }
+        }
+    }
+
+    fn leak_sentinel_into_source(sentinel: btm.core.IsolationSentinel) fails { btm.core.AdapterError } {
+        let leak_res = try {
+            let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(drv.config.source_db_path, .ReadWrite, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
+            btm.adapter.sqlite_ffi.SqliteEngine.write_sentinel(
+                sc,
+                btm.adapter.sqlite_ffi.SentinelWrite {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    expected_value: "leaked_in_source"
+                    source_identity: sentinel.source_identity.clone()
+                    fork_identity: sentinel.fork_identity.clone()
+                },
+            )?
+        }
+        if leak_res is .Err(err) {
+            fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "leak sentinel failed: $err" }
+        }
+    }
+
+    fn replace_physical_source() fails { btm.core.AdapterError } {
+        let seq = std.sync.Shared.with_mutex(drv.edit_seq) { mut n =>
+            n += 1
+            n
+        }
+        let repl_path = std.path.join(drv.tmp_dir_path, "replaced_src_${seq}.sqlite")
+        let bytes = try {
+            std.sys.Fs.read(drv.config.source_db_path)?
+        } catch {
+            err => fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "read source failed: $err" }
+        }
+        try {
+            std.sys.Fs.write(repl_path, bytes)?
+            std.sys.Fs.rename(repl_path, drv.config.source_db_path)?
+        } catch {
+            err => fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "replace source failed: $err" }
+        }
+    }
+
+    fn strip_saved_source_baseline() fails { btm.core.AdapterError } {
+        let fork_path = std.sync.Shared.with_mutex(drv.st_h) { st =>
+            resolve_fork_file_path(st, drv.fork_dest.destination_identity)
+        }
+        let marker_path = ownership_sidecar_path(fork_path)
+        let sc = read_ownership_sidecar(marker_path)?
+        write_ownership_sidecar_atomic(marker_path, OwnershipSidecar {
+            source_file_id: .None
+            ..sc
+        })?
+    }
+
+    fn reset_clean_scenario(sentinel: btm.core.IsolationSentinel) fails { btm.core.AdapterError } {
+        // Remove any leaked sentinel table from live source DB (same inode) and recreate clean fork.
+        let clean_src = try {
+            let sc = btm.adapter.sqlite_ffi.SqliteEngine.open(drv.config.source_db_path, .ReadWrite, 50i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move sc)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(sc, "DROP TABLE IF EXISTS \"_btm_sentinels\";")?
+        }
+        if clean_src is .Err(err) {
+            fail btm.core.AdapterError.Unavailable { provider: "sqlite", reason: "clean source failed: $err" }
+        }
+        let fork_path = std.sync.Shared.with_mutex(drv.st_h) { st =>
+            resolve_fork_file_path(st, drv.fork_dest.destination_identity)
+        }
+        let marker_path = ownership_sidecar_path(fork_path)
+        for p in [fork_path, "${fork_path}-wal", "${fork_path}-shm", "${fork_path}-journal", marker_path] {
+            let _ = try remove_file_if_exists(p)
+        }
+        std.sync.Shared.with_mutex(drv.st_h) { mut st =>
+            let _ = st.fork_paths.remove(drv.fork_dest.destination_identity)
+            let _ = st.fork_source_baselines.remove(drv.fork_dest.destination_identity)
+            let _ = st.cleaned_history.remove(drv.fork_dest.destination_identity)
+        }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(drv.st_h)) } {
+            let out = btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: drv.cp_id.clone()
+                materialized: drv.mat.clone()
+                destination: drv.fork_dest.clone()
+                fencing: drv.fencing.clone()
+                expected_source_identity: drv.config.source_identity.clone()
+                expected_schema_fingerprint: .Some(drv.schema_fp.clone())
+                sentinel: .Some(sentinel.clone())
+            })?
+            if !(out is .Restored { sentinel_verified: true, .. }) {
+                fail btm.core.AdapterError.PreconditionFailed { reason: "sqlite reset_clean_scenario expected Restored" }
+            }
+        }
+    }
+}
+
+test "sqlite conformance: shared SentinelVerification harness passes all 5 unified contract cases" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-sconf-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let staging_dir = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let source_id = "sqlite:local:sconf_live.db"
+        let fork_id = "sqlite:fork:sconf_live_01"
+        let owner = mk_owner("owner_sq_sconf", "run_sq_sconf", .Some("fk_sq_sconf_01"))
+        let f2 = mk_fence(source_id, 2, "holder_sq_sconf")
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_sconf_01")?
+        seed_sample_sqlite_db(src_path, false)?
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path
+            staging_root_dir: staging_dir
+            forks_root_dir: forks_dir
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let fork_dest = mk_dest(.SqliteClone, fork_id, source_id, owner, 2)
+        let sentinel = btm.core.IsolationSentinel {
+            sentinel_key: "sq_sconf_key"
+            expected_value: "sq_sconf_val"
+            source_identity: source_id.clone()
+            fork_identity: fork_id.clone()
+        }
+
+        let (mat, schema_fp) = provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:sq:sconf", source_id, owner, 2)
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured")
+                return
+            }
+            let mat = materialize_staged_file(st_h, cp_id, artifact, "lease_sq_sconf", 2)?
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: fork_dest.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                sentinel: .Some(sentinel.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            (mat, schema_fingerprint)
+        }
+
+        let edit_seq = std.sync.Shared.new_mutex(0u64)
+        defer std.sync.Shared.release_mutex(move edit_seq)
+        let drv = SqliteSentinelConformanceDriver {
+            st_h: std.sync.Shared.share(st_h)
+            config: cfg
+            tmp_dir_path: tmp.path().clone()
+            cp_id
+            mat
+            schema_fp
+            fork_dest
+            fencing: f2.clone()
+            edit_seq: std.sync.Shared.share(edit_seq)
+        }
+        provide { SentinelConformanceFixture.Sqlite(move drv) } {
+            btm.core.run_sentinel_verification_conformance(btm.core.SentinelConformanceConfig {
+                sentinel
+                fencing: f2
+                tracks_content_drift: true
+            })?
         }
     }
 }

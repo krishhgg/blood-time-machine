@@ -1395,10 +1395,21 @@ test "conformance: genuine SHA-256 byte verification, real PK-ordered DB diff, s
         }
         assert !DbAdapter.verify_isolation_sentinel(sentinel, db_fence)?.verified
 
-        // Restore fork sentinel, then Negative control 2: leak a write into source -> MUST FAIL!
+        // Restore fork sentinel, then test unified contract:
+        // (a) normal later application edit to source keeps verified=true, source_untouched=true,
+        //     and reports source_changed_since_restore=Yes;
+        // (b) leaking the sentinel key into source MUST fail closed (verified=false, source_untouched=false)!
         std.sync.Shared.with_mutex(db_h) { mut st =>
             st.mutate_clone_row("sqlite:fork:fk_iso_0001", "_btm_sentinels", "iso_marker", "fork_only_secret_42")
-            st.mutate_source_row("orders", "ord_leaked", "leaked=true")
+            st.mutate_source_row("orders", "ord_later_app_edit", "normal=true")
+        }
+        let drift_chk = DbAdapter.verify_isolation_sentinel(sentinel, db_fence)?
+        assert drift_chk.verified
+        assert drift_chk.source_untouched
+        assert drift_chk.source_changed_since_restore == .Yes
+
+        std.sync.Shared.with_mutex(db_h) { mut st =>
+            st.mutate_source_row("_btm_sentinels", "iso_marker", "leaked_into_source")
         }
         let leaked_chk = DbAdapter.verify_isolation_sentinel(sentinel, db_fence)?
         assert !leaked_chk.verified && !leaked_chk.source_untouched
@@ -1851,8 +1862,24 @@ test "conformance: live adapter refusals, transient cleanup retries, ownership p
         let bad_src_sent = IsolationSentinel { source_identity: "redis:other:unrelated", ..sent.clone() }
         assert !ServiceAdapter.verify_isolation(bad_src_sent, fence)?.verified
 
-        // Source write leak MUST fail verify_isolation!
+        // Normal later write on same physical source reports source_changed_since_restore=Yes without failing verified!
         std.sync.Shared.with_mutex(svc_h) { mut st => st.source_write_count += 1 }
+        let drift_iso = ServiceAdapter.verify_isolation(sent, fence)?
+        assert drift_iso.verified
+        assert drift_iso.source_untouched
+        assert drift_iso.source_changed_since_restore == .Yes
+
+        // Leaked sentinel key in source namespace MUST fail closed (verified=false, source_untouched=false)!
+        std.sync.Shared.with_mutex(svc_h) { mut st =>
+            let sk_bytes = std.bytes.of_str(sent.sentinel_key)
+            let key_tag = sha256_hex_digest(sk_bytes)
+            st.source_keys.insert(key_tag, MemRedisStoredEntry {
+                key_bytes: sk_bytes
+                value_kind: .String
+                payload_digest: sha256_str_digest("leaked_sentinel_val")
+                remaining_ttl_ms: .None
+            })
+        }
         let leak_iso = ServiceAdapter.verify_isolation(sent, fence)?
         assert !leak_iso.verified && !leak_iso.source_untouched
     }
@@ -2018,5 +2045,332 @@ test "conformance: live adapter refusals, transient cleanup retries, ownership p
             artifact_transfers: tr4
             parent_checkpoint_id: .Some(m1.checkpoint_id)
         })) is .Err(.PreconditionFailed { .. })
+    }
+}
+
+priv struct MemDbSentinelDriver {
+    db_h: std.sync.Shared<std.sync.Mutex<MemDbState>>
+    blobs: std.sync.Shared<std.sync.Mutex<MemBlobStore>>
+    cp_id: bdev.contract.CheckpointId
+    mat: MaterializedArtifact
+    fork_dest: DisposableDestination
+    fencing: FencingToken
+    schema_fp: str
+}
+
+priv fn release_mem_db_driver(move drv: MemDbSentinelDriver) {
+    std.sync.Shared.release_mutex(move drv.db_h)
+    std.sync.Shared.release_mutex(move drv.blobs)
+}
+
+priv layer SentinelConformanceFixture.MemDb(
+    move drv: MemDbSentinelDriver,
+): SentinelConformanceFixture {
+    defer release_mem_db_driver(move drv)
+
+    fn verify_live(
+        sentinel: IsolationSentinel,
+        fencing: FencingToken,
+    ) -> SentinelVerification fails { AdapterError } {
+        let dl = std.sync.Shared.share(drv.db_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { DbAdapter.InMemory(move dl, move bl) } {
+            DbAdapter.verify_isolation_sentinel(sentinel, fencing)?
+        }
+    }
+
+    fn verify_after_restart(
+        sentinel: IsolationSentinel,
+        fencing: FencingToken,
+    ) -> SentinelVerification fails { AdapterError } {
+        let fresh_state = std.sync.Shared.with_mutex(drv.db_h) { st =>
+            MemDbState.reconstruct_after_restart(st)
+        }
+        let fresh_h = std.sync.Shared.new_mutex(fresh_state)
+        defer std.sync.Shared.release_mutex(move fresh_h)
+        let dl = std.sync.Shared.share(fresh_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { DbAdapter.InMemory(move dl, move bl) } {
+            DbAdapter.verify_isolation_sentinel(sentinel, fencing)?
+        }
+    }
+
+    fn apply_normal_source_edit() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.db_h) { mut st =>
+            st.mutate_source_row("orders", "ord_post_restore", "status=updated")
+        }
+    }
+
+    fn leak_sentinel_into_source(sentinel: IsolationSentinel) fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.db_h) { mut st =>
+            st.mutate_source_row("_btm_sentinels", sentinel.sentinel_key, "leaked_source_val")
+        }
+    }
+
+    fn replace_physical_source() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.db_h) { mut st =>
+            st.source_physical_id += 1
+        }
+    }
+
+    fn strip_saved_source_baseline() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.db_h) { mut st =>
+            let _ = st.clone_baselines.remove(drv.fork_dest.destination_identity)
+        }
+    }
+
+    fn reset_clean_scenario(sentinel: IsolationSentinel) fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.db_h) { mut st =>
+            let _ = st.source_db.tables.remove("_btm_sentinels")
+            let _ = st.clones.remove(drv.fork_dest.destination_identity)
+            let _ = st.clone_baselines.remove(drv.fork_dest.destination_identity)
+            let _ = st.resources.remove(drv.fork_dest.destination_identity)
+        }
+        let dl = std.sync.Shared.share(drv.db_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { DbAdapter.InMemory(move dl, move bl) } {
+            let out = DbAdapter.restore_to_disposable(RestoreRequest {
+                checkpoint_id: drv.cp_id.clone()
+                materialized: drv.mat.clone()
+                destination: drv.fork_dest.clone()
+                fencing: drv.fencing.clone()
+                expected_source_identity: drv.fork_dest.source_identity.clone()
+                expected_schema_fingerprint: .Some(drv.schema_fp.clone())
+                sentinel: .Some(sentinel.clone())
+            })?
+            if !(out is .Restored { sentinel_verified: true, .. }) {
+                fail AdapterError.PreconditionFailed { reason: "reset_clean_scenario expected Restored for MemDb" }
+            }
+        }
+    }
+}
+
+priv struct MemSvcSentinelDriver {
+    svc_h: std.sync.Shared<std.sync.Mutex<MemServiceState>>
+    blobs: std.sync.Shared<std.sync.Mutex<MemBlobStore>>
+    cp_id: bdev.contract.CheckpointId
+    mat: MaterializedArtifact
+    fork_dest: DisposableDestination
+    fencing: FencingToken
+}
+
+priv fn release_mem_svc_driver(move drv: MemSvcSentinelDriver) {
+    std.sync.Shared.release_mutex(move drv.svc_h)
+    std.sync.Shared.release_mutex(move drv.blobs)
+}
+
+priv layer SentinelConformanceFixture.MemSvc(
+    move drv: MemSvcSentinelDriver,
+): SentinelConformanceFixture {
+    defer release_mem_svc_driver(move drv)
+
+    fn verify_live(
+        sentinel: IsolationSentinel,
+        fencing: FencingToken,
+    ) -> SentinelVerification fails { AdapterError } {
+        let sl = std.sync.Shared.share(drv.svc_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { ServiceAdapter.InMemory(move sl, move bl) } {
+            ServiceAdapter.verify_isolation(sentinel, fencing)?
+        }
+    }
+
+    fn verify_after_restart(
+        sentinel: IsolationSentinel,
+        fencing: FencingToken,
+    ) -> SentinelVerification fails { AdapterError } {
+        let fresh_state = std.sync.Shared.with_mutex(drv.svc_h) { st =>
+            MemServiceState.reconstruct_after_restart(st)
+        }
+        let fresh_h = std.sync.Shared.new_mutex(fresh_state)
+        defer std.sync.Shared.release_mutex(move fresh_h)
+        let sl = std.sync.Shared.share(fresh_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { ServiceAdapter.InMemory(move sl, move bl) } {
+            ServiceAdapter.verify_isolation(sentinel, fencing)?
+        }
+    }
+
+    fn apply_normal_source_edit() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.svc_h) { mut st =>
+            st.source_write_count += 1
+        }
+    }
+
+    fn leak_sentinel_into_source(sentinel: IsolationSentinel) fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.svc_h) { mut st =>
+            let sk = std.bytes.of_str(sentinel.sentinel_key)
+            let tag = sha256_hex_digest(sk)
+            st.source_keys.insert(tag, MemRedisStoredEntry {
+                key_bytes: sk
+                value_kind: .String
+                payload_digest: sha256_str_digest("leaked_svc_val")
+                remaining_ttl_ms: .None
+            })
+        }
+    }
+
+    fn replace_physical_source() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.svc_h) { mut st =>
+            st.source_physical_id += 1
+        }
+    }
+
+    fn strip_saved_source_baseline() fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.svc_h) { mut st =>
+            let _ = st.fork_baselines.remove(drv.fork_dest.destination_identity)
+        }
+    }
+
+    fn reset_clean_scenario(sentinel: IsolationSentinel) fails { AdapterError } {
+        std.sync.Shared.with_mutex(drv.svc_h) { mut st =>
+            let tag = sha256_hex_digest(std.bytes.of_str(sentinel.sentinel_key))
+            let _ = st.source_keys.remove(tag)
+            let _ = st.namespaces.remove(drv.fork_dest.destination_identity)
+            let _ = st.fork_baselines.remove(drv.fork_dest.destination_identity)
+            let _ = st.resources.remove(drv.fork_dest.destination_identity)
+        }
+        let sl = std.sync.Shared.share(drv.svc_h)
+        let bl = std.sync.Shared.share(drv.blobs)
+        provide { ServiceAdapter.InMemory(move sl, move bl) } {
+            let out = ServiceAdapter.restore_fixture(ServiceRestoreRequest {
+                checkpoint_id: drv.cp_id.clone()
+                service_name: "redis-sentinel-conf"
+                kind: .Redis
+                materialized: drv.mat.clone()
+                destination: drv.fork_dest.clone()
+                fencing: drv.fencing.clone()
+                expected_source_namespace: drv.fork_dest.source_identity.clone()
+                restore_at_ms: 1735200910000
+                sentinel: .Some(sentinel.clone())
+            })?
+            if !(out is .Restored { sentinel_verified: true, .. }) {
+                fail AdapterError.PreconditionFailed { reason: "reset_clean_scenario expected Restored for MemSvc" }
+            }
+        }
+    }
+}
+
+test "shared SentinelVerification conformance harness passes all 5 unified cases on DbAdapter and ServiceAdapter" {
+    let blobs = std.sync.Shared.new_mutex(MemBlobStore.new())
+    defer std.sync.Shared.release_mutex(move blobs)
+    let owner = r2_owner("owner_sconf", "run_sconf", .Some("fk_sconf_01"))
+    let cp_id = bdev.contract.CheckpointId.from_str("cp_sconf_0001")?
+
+    // 1. DbAdapter.InMemory through run_sentinel_verification_conformance.
+    let db_src = "sqlite:local:sconf.db"
+    let db_fk = "sqlite:fork:sconf_01"
+    let db_fence = r2_fence(db_src, 3, "h_sconf_db")
+    let db_h = std.sync.Shared.new_mutex(MemDbState.new(.Sqlite, db_src, 3))
+    defer std.sync.Shared.release_mutex(move db_h)
+    let db_fork_dest = r2_dest(.SqliteClone, db_fk, db_src, owner, 3)
+    let db_sentinel = IsolationSentinel {
+        sentinel_key: "btm_sconf_db_key"
+        expected_value: "db_isolated_v1"
+        source_identity: db_src.clone()
+        fork_identity: db_fk.clone()
+    }
+    let (db_mat, db_schema) = {
+        let dl = std.sync.Shared.share(db_h)
+        let bl = std.sync.Shared.share(blobs)
+        provide { DbAdapter.InMemory(move dl, move bl) } {
+            let .Captured { artifact, schema_fingerprint } = DbAdapter.capture(CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: db_src.clone()
+                staging_destination: r2_dest(.StagingDir, "stage:sconf:db", db_src, owner, 3)
+                fencing: db_fence.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured for MemDb sentinel conformance")
+                return
+            }
+            let mat = r2_materialize_blob(blobs, cp_id, artifact, "lease_sconf_db", 3)
+            assert DbAdapter.restore_to_disposable(RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: db_fork_dest.clone()
+                fencing: db_fence.clone()
+                expected_source_identity: db_src.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint.clone())
+                sentinel: .Some(db_sentinel.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            (mat, schema_fingerprint)
+        }
+    }
+    let db_drv = MemDbSentinelDriver {
+        db_h: std.sync.Shared.share(db_h)
+        blobs: std.sync.Shared.share(blobs)
+        cp_id: cp_id.clone()
+        mat: db_mat
+        fork_dest: db_fork_dest
+        fencing: db_fence.clone()
+        schema_fp: db_schema
+    }
+    provide { SentinelConformanceFixture.MemDb(move db_drv) } {
+        run_sentinel_verification_conformance(SentinelConformanceConfig {
+            sentinel: db_sentinel
+            fencing: db_fence
+            tracks_content_drift: true
+        })?
+    }
+
+    // 2. ServiceAdapter.InMemory through run_sentinel_verification_conformance.
+    let svc_src = "redis:local:sconf0"
+    let svc_fk = "redis:fork:sconf_1"
+    let svc_fence = r2_fence(svc_src, 3, "h_sconf_svc")
+    let svc_h = std.sync.Shared.new_mutex(MemServiceState.new("redis-sentinel-conf", svc_src, 3))
+    defer std.sync.Shared.release_mutex(move svc_h)
+    let svc_fork_dest = r2_dest(.RedisNamespace, svc_fk, svc_src, owner, 3)
+    let svc_sentinel = IsolationSentinel {
+        sentinel_key: "btm:sconf:svc_key"
+        expected_value: "svc_isolated_v1"
+        source_identity: svc_src.clone()
+        fork_identity: svc_fk.clone()
+    }
+    let svc_mat = {
+        let sl = std.sync.Shared.share(svc_h)
+        let bl = std.sync.Shared.share(blobs)
+        provide { ServiceAdapter.InMemory(move sl, move bl) } {
+            let .Captured { artifact, .. } = ServiceAdapter.capture_fixture(ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-sentinel-conf"
+                kind: .Redis
+                source_namespace: svc_src.clone()
+                staging_destination: r2_dest(.StagingDir, "stage:sconf:svc", svc_src, owner, 3)
+                fencing: svc_fence.clone()
+                captured_at_ms: 1735200900000
+            })? else {
+                std.test.fail_msg("expected Captured for MemSvc sentinel conformance")
+                return
+            }
+            let mat = r2_materialize_blob(blobs, cp_id, artifact, "lease_sconf_svc", 3)
+            assert ServiceAdapter.restore_fixture(ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-sentinel-conf"
+                kind: .Redis
+                materialized: mat.clone()
+                destination: svc_fork_dest.clone()
+                fencing: svc_fence.clone()
+                expected_source_namespace: svc_src.clone()
+                restore_at_ms: 1735200910000
+                sentinel: .Some(svc_sentinel.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+            mat
+        }
+    }
+    let svc_drv = MemSvcSentinelDriver {
+        svc_h: std.sync.Shared.share(svc_h)
+        blobs: std.sync.Shared.share(blobs)
+        cp_id
+        mat: svc_mat
+        fork_dest: svc_fork_dest
+        fencing: svc_fence.clone()
+    }
+    provide { SentinelConformanceFixture.MemSvc(move svc_drv) } {
+        run_sentinel_verification_conformance(SentinelConformanceConfig {
+            sentinel: svc_sentinel
+            fencing: svc_fence
+            tracks_content_drift: true
+        })?
     }
 }

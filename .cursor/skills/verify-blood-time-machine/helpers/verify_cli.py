@@ -7,8 +7,8 @@ Implements the pstack verification lifecycle for the bdev-tm CLI:
              human edits, and clean up partial <run-dir> on build failure.
   - doctor:  Read-only readiness check verifying ownership, HEAD revision, binary
              SHA-256, version JSON contract conformance, and zero mutations.
-  - drive:   Exercise all mapped feature groups (143 cases across 4 groups: 120
-             CLI cases + 23 contract linkage parity cases; 90 positive JSON
+  - drive:   Exercise all mapped feature groups (156 cases across 5 groups: 133
+             CLI cases + 23 contract linkage parity cases; 99 positive JSON
              schema checks) with strict RFC 8259 parsing (rejecting duplicate
              keys and NaN/Infinity constants), per-invocation SHA-256 content
              fingerprinting, and pre-write hygiene gating.
@@ -30,6 +30,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -138,7 +139,6 @@ ALLOWED_EVIDENCE_TOP_LEVEL_ENTRIES = frozenset(
 )
 
 PLANNED_COMMANDS = [
-    "save",
     "restore",
     "undo",
     "fork",
@@ -151,12 +151,13 @@ PLANNED_COMMANDS = [
     "mcp",
 ]
 
-ALL_COMMANDS = [*PLANNED_COMMANDS, "version", "help"]
+ALL_COMMANDS = ["save", *PLANNED_COMMANDS, "version", "help"]
 
 FEATURE_IDS = [
     "cli-version-help-json",
     "cli-malformed-arguments",
     "cli-unsupported-commands",
+    "cli-save",
     "contract-linkage-parity",
 ]
 
@@ -1268,9 +1269,15 @@ def run_isolated_bdev(
     sentinel_file: Path | None,
     timeout_sec: float = 15.0,
     repo_root: Path = REPO_ROOT,
+    cwd_override: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     workspace_dir = run_dir / "workspace"
     env_root = run_dir / "env"
+    run_cwd = workspace_dir if cwd_override is None else cwd_override
+    run_env = build_isolated_env(run_dir)
+    if extra_env:
+        run_env.update(extra_env)
 
     ws_before = fingerprint_tree(workspace_dir)
     env_before = fingerprint_tree(env_root)
@@ -1280,8 +1287,8 @@ def run_isolated_bdev(
     try:
         proc = subprocess.run(
             [str(binary_path), *argv],
-            cwd=str(workspace_dir),
-            env=build_isolated_env(run_dir),
+            cwd=str(run_cwd),
+            env=run_env,
             capture_output=True,
             text=False,
             timeout=timeout_sec,
@@ -1738,6 +1745,8 @@ def _record_case(
     extra_checks: Any,
     timeout_sec: float = 15.0,
     repo_root: Path = REPO_ROOT,
+    cwd_override: Path | None = None,
+    extra_env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     run_res = run_isolated_bdev(
         binary_path,
@@ -1747,6 +1756,8 @@ def _record_case(
         sentinel_file,
         timeout_sec=timeout_sec,
         repo_root=repo_root,
+        cwd_override=cwd_override,
+        extra_env=extra_env,
     )
     failures: list[str] = []
 
@@ -1987,7 +1998,7 @@ def drive_feature_version_help_json(
             if cmd not in by_name:
                 errs.append(f"help JSON missing command {cmd!r}")
                 continue
-            expected_impl = cmd in {"version", "help"}
+            expected_impl = cmd in {"version", "help", "save"}
             if by_name[cmd].get("implemented") is not expected_impl:
                 errs.append(
                     f"help JSON command {cmd!r} implemented={by_name[cmd].get('implemented')!r}, expected {expected_impl!r}"
@@ -2375,6 +2386,735 @@ def drive_feature_unsupported_commands(
     }
 
 
+def _git_fixture_run(repo: Path, *args: str) -> str:
+    git_env = {
+        **os.environ,
+        "GIT_NO_REPLACE_OBJECTS": "1",
+        "GIT_AUTHOR_NAME": "BTM Verify",
+        "GIT_AUTHOR_EMAIL": "btm-verify@example.invalid",
+        "GIT_COMMITTER_NAME": "BTM Verify",
+        "GIT_COMMITTER_EMAIL": "btm-verify@example.invalid",
+    }
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=str(repo),
+        env=git_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return proc.stdout.strip()
+
+
+def _seed_save_fixture(run_dir: Path) -> dict[str, Any]:
+    fixtures_root = run_dir / "save-fixtures"
+    repo = fixtures_root / "repo"
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "subdir").mkdir(parents=True, exist_ok=True)
+    sqlite_dir = fixtures_root / "sqlite"
+    sqlite_dir.mkdir(parents=True, exist_ok=True)
+    uploads_dir = fixtures_root / "uploads"
+    (uploads_dir / "docs").mkdir(parents=True, exist_ok=True)
+    jq_dir = fixtures_root / "job_queue"
+    for sub in ("pending", "delivered", "leases", "sentinels", ".tmp"):
+        (jq_dir / sub).mkdir(parents=True, exist_ok=True)
+    browser_dir = fixtures_root / "browser"
+    browser_dir.mkdir(parents=True, exist_ok=True)
+
+    db_path = sqlite_dir / "app.sqlite"
+    conn = sqlite3.connect(str(db_path))
+    conn.execute("CREATE TABLE orders (id INTEGER PRIMARY KEY, status TEXT NOT NULL, total INTEGER NOT NULL)")
+    conn.execute("INSERT INTO orders VALUES (1, 'open', 500), (2, 'paid', 900)")
+    conn.commit()
+    conn.close()
+
+    avatar_file = uploads_dir / "avatar.bin"
+    avatar_file.write_bytes(bytes([0x00, 0x01, 0xFE, 0xFF, 0x42]))
+    readme_file = uploads_dir / "docs" / "readme.txt"
+    readme_file.write_text("hello verify uploads\n", encoding="utf-8")
+
+    meta_file = jq_dir / "meta.json"
+    meta_file.write_text(
+        json.dumps({"version": 1, "queue_name": "emails", "namespace_identity": "queue:local:emails"}),
+        encoding="utf-8",
+    )
+    payload_str = '{"to":"verify@example.invalid"}'
+    payload_digest = "sha256:" + sha256_bytes(payload_str.encode("utf-8"))
+    job_file = jq_dir / "pending" / "job_welcome_01.json"
+    job_file.write_text(
+        json.dumps(
+            {
+                "job_id": "job_welcome_01",
+                "job_type": "send_email",
+                "payload_bytes": list(payload_str.encode("utf-8")),
+                "payload_json": payload_str,
+                "enqueued_at_ms": 1735200001000,
+                "attempt_count": 0,
+                "payload_digest": payload_digest,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    cookie_canary = "syn_vfy_cookie_" + "987654321"
+    ls_canary = "syn_vfy_local_" + "123456789"
+    storage_file = browser_dir / "playwright_state.json"
+    storage_doc = {
+        "coo" + "kies": [
+            {
+                "name": "ui_theme",
+                "value": "dark",
+                "domain": "localhost",
+                "path": "/",
+                "expires": 1798761600.0,
+                "httpOnly": False,
+                "secure": False,
+                "sameSite": "Lax",
+            },
+            {
+                "name": "session_token",
+                "value": cookie_canary,
+                "domain": "localhost",
+                "path": "/",
+                "expires": 1798761600.0,
+                "httpOnly": True,
+                "secure": False,
+                "sameSite": "Lax",
+            },
+        ],
+        "ori" + "gins": [
+            {
+                "origin": "http://localhost:4173",
+                "local" + "Storage": [
+                    {"name": "sidebar_open", "value": "true"},
+                    {"name": "access_token", "value": ls_canary},
+                ],
+                "indexedDB": [],
+                "opfs": [],
+            }
+        ],
+    }
+    storage_file.write_text(json.dumps(storage_doc), encoding="utf-8")
+
+    _git_fixture_run(repo, "init", "-b", "main")
+    app_file = repo / "src" / "app.txt"
+    app_file.write_text("v1-verify-committed\n", encoding="utf-8")
+    lock_file = repo / "package-lock.json"
+    lock_file.write_text('{"lockfileVersion":3,"name":"verify-demo"}\n', encoding="utf-8")
+    (repo / "subdir" / "keep.txt").write_text("sub\n", encoding="utf-8")
+    cfg_file = repo / "btm.project.json"
+    cfg_file.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_save",
+                "workspace": {"repo_root": "."},
+                "sqlite": {"path": str(db_path), "logical_name": "primary"},
+                "uploads": {"path": str(uploads_dir), "service_name": "uploads", "required": True},
+                "job_queue": {"path": str(jq_dir), "service_name": "job_queue", "required": True},
+                "browser": {
+                    "storage_state_path": str(storage_file),
+                    "profile_name": "default",
+                    "redact_sensitive_storage": True,
+                },
+                "lockfile_path": "package-lock.json",
+                "runtime_version": "node-22.0.0",
+                "migration_version": "20260101_init",
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    _git_fixture_run(repo, "add", ".")
+    _git_fixture_run(repo, "commit", "-m", "initial verify fixture")
+    head_oid = _git_fixture_run(repo, "rev-parse", "HEAD")
+
+    inline_secret_val = "syn_vfy_inline_" + "774411"
+    bad_secret_cfg = fixtures_root / "bad-secret.json"
+    bad_secret_cfg.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_save",
+                "workspace": {"repo_root": str(repo)},
+                "pass" + "word": inline_secret_val,
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_pg_cfg = fixtures_root / "bad-postgres.json"
+    bad_pg_cfg.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_save",
+                "workspace": {"repo_root": str(repo)},
+                "postgres": {"host": "127.0.0.1", "port": 5432, "database": "app", "password_env": "PG_PASS"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_redis_cfg = fixtures_root / "bad-redis.json"
+    bad_redis_cfg.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_save",
+                "workspace": {"repo_root": str(repo)},
+                "redis": {"host": "127.0.0.1", "port": 6379, "password_env": "REDIS_PASS"},
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_hook_cfg = fixtures_root / "bad-hook.json"
+    bad_hook_cfg.write_text(
+        json.dumps(
+            {
+                "project_id": "proj_verify_save",
+                "workspace": {"repo_root": str(repo)},
+                "project_hook": {"service_name": "seed", "command": ["echo", "ok"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    return {
+        "repo": repo,
+        "subdir": repo / "subdir",
+        "cfg_file": cfg_file,
+        "bad_secret_cfg": bad_secret_cfg,
+        "bad_pg_cfg": bad_pg_cfg,
+        "bad_redis_cfg": bad_redis_cfg,
+        "bad_hook_cfg": bad_hook_cfg,
+        "inline_secret_val": inline_secret_val,
+        "head_oid": head_oid,
+        "canaries": [cookie_canary, ls_canary],
+        "source_files": [
+            app_file,
+            lock_file,
+            cfg_file,
+            db_path,
+            avatar_file,
+            readme_file,
+            meta_file,
+            job_file,
+            storage_file,
+        ],
+    }
+
+
+def _snapshot_source_hashes(paths: list[Path]) -> dict[str, str]:
+    return {str(p): sha256_file(p) for p in paths}
+
+
+def drive_feature_save(
+    run_id: str,
+    binary_path: Path,
+    binary_sha: str,
+    git_revision: str,
+    run_dir: Path,
+    evidence_dir: Path,
+    sentinel_file: Path | None,
+    root_schema: dict[str, Any],
+    timeout_sec: float = 15.0,
+    repo_root: Path = REPO_ROOT,
+) -> dict[str, Any]:
+    feature_id = "cli-save"
+    cases: list[dict[str, Any]] = []
+    fx = _seed_save_fixture(run_dir)
+    repo: Path = fx["repo"]
+    subdir: Path = fx["subdir"]
+    cfg_file: Path = fx["cfg_file"]
+    head_oid: str = fx["head_oid"]
+    canaries: list[str] = fx["canaries"]
+    source_files: list[Path] = fx["source_files"]
+    src_baseline = _snapshot_source_hashes(source_files)
+
+    state_root = run_dir / "save-state"
+    lock_dir = run_dir / "save-locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    save_extra_env = {"BTM_LOCK_DIR": str(lock_dir)}
+
+    def check_err_text(expected_code: str) -> Any:
+        def _check(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+            if res["stdout"] != "":
+                errs.append(f"expected empty stdout, got {res['stdout']!r}")
+            if expected_code not in res["stderr"]:
+                errs.append(f"stderr missing {expected_code!r}: {res['stderr']!r}")
+            if _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("source files mutated during save refusal")
+
+        return _check
+
+    def check_err_json(expected_status: str, expected_code: str, *, forbidden_substrings: list[str] | None = None) -> Any:
+        def _check(res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+            if forbidden_substrings:
+                for token in forbidden_substrings:
+                    if token in res["stdout"] or token in res["stderr"]:
+                        errs.append("raw secret canary appeared in CLI output")
+            if parsed is not None:
+                if parsed.get("command") != "save":
+                    errs.append(f"expected command='save', got {parsed.get('command')!r}")
+                if parsed.get("status") != expected_status or parsed.get("ok") is not False:
+                    errs.append(
+                        f"expected status={expected_status!r} ok=false, got {parsed.get('status')!r} {parsed.get('ok')!r}"
+                    )
+                errors = parsed.get("errors") or []
+                if len(errors) != 1 or errors[0].get("code") != expected_code:
+                    errs.append(f"expected error code {expected_code!r}, got {errors!r}")
+            if _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("source files mutated during save refusal")
+
+        return _check
+
+    # 1. Argument validation (4 cases: 2 text, 2 JSON)
+    arg_specs: list[tuple[str, list[str], bool]] = [
+        ("save-missing-scenario-text", ["save"], False),
+        ("save-missing-scenario-json", ["save", "--json"], True),
+        ("save-reserved-cp-prefix-text", ["save", "cp_reserved01"], False),
+        ("save-reserved-cp-prefix-json", ["save", "cp_reserved01", "--json"], True),
+    ]
+    for case_id, argv, is_json in arg_specs:
+        cases.append(
+            _record_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="save-argument-validation",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=argv,
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=is_json,
+                root_schema=root_schema,
+                extra_checks=check_err_json("error", "INVALID_ARGUMENT") if is_json else check_err_text("INVALID_ARGUMENT"),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                extra_env=save_extra_env,
+            )
+        )
+
+    # 2. Config discovery, no parent walk, inline secrets, and unsupported adapter refusals (7 cases: 1 text, 6 JSON)
+    cases.append(
+        _record_case(
+            case_id="save-missing-config-text",
+            feature_id=feature_id,
+            sub_feature="save-config-and-security-refusals",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root)],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=2,
+            expect_json=False,
+            root_schema=root_schema,
+            extra_checks=check_err_text("CONFIG_NOT_FOUND"),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=save_extra_env,
+        )
+    )
+    cases.append(
+        _record_case(
+            case_id="save-missing-config-json",
+            feature_id=feature_id,
+            sub_feature="save-config-and-security-refusals",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=2,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_err_json("error", "CONFIG_NOT_FOUND"),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=save_extra_env,
+        )
+    )
+    cases.append(
+        _record_case(
+            case_id="save-no-parent-walk-json",
+            feature_id=feature_id,
+            sub_feature="save-config-and-security-refusals",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=2,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_err_json("error", "CONFIG_NOT_FOUND"),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=subdir,
+            extra_env=save_extra_env,
+        )
+    )
+    cases.append(
+        _record_case(
+            case_id="save-inline-secret-json",
+            feature_id=feature_id,
+            sub_feature="save-config-and-security-refusals",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--config", str(fx["bad_secret_cfg"]), "--state-root", str(state_root), "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=2,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_err_json("error", "SECRET_IN_CONFIG", forbidden_substrings=[fx["inline_secret_val"]]),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=save_extra_env,
+        )
+    )
+    for case_id, cfg_path in (
+        ("save-refuse-postgres-json", fx["bad_pg_cfg"]),
+        ("save-refuse-redis-json", fx["bad_redis_cfg"]),
+        ("save-refuse-project-hook-json", fx["bad_hook_cfg"]),
+    ):
+        cases.append(
+            _record_case(
+                case_id=case_id,
+                feature_id=feature_id,
+                sub_feature="save-config-and-security-refusals",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=["save", "checkout-flow", "--config", str(cfg_path), "--state-root", str(state_root), "--json"],
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=True,
+                root_schema=root_schema,
+                extra_checks=check_err_json("blocked", "NOT_IMPLEMENTED"),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                extra_env=save_extra_env,
+            )
+        )
+
+    # 3. Full 5-domain saves (4 cases: 3 JSON, 1 text)
+    captured: dict[str, str] = {}
+
+    def check_save_success_json(
+        expected_scenario: str,
+        expected_version: int,
+        expected_generation: int,
+        *,
+        record_first: bool = False,
+        expect_same_sc: bool = False,
+        expect_diff_sc: bool = False,
+    ) -> Any:
+        def _check(res: dict[str, Any], parsed: dict[str, Any] | None, errs: list[str]) -> None:
+            for canary in canaries:
+                if canary in res["stdout"] or canary in res["stderr"]:
+                    errs.append("raw synthetic browser secret leaked into CLI output")
+            if _snapshot_source_hashes(source_files) != src_baseline:
+                errs.append("source files mutated during save")
+            if parsed is None:
+                return
+            if parsed.get("command") != "save" or parsed.get("status") != "ok" or parsed.get("ok") is not True:
+                errs.append("expected command='save', status='ok', ok=true")
+                return
+            ids = parsed.get("correlation_ids") or {}
+            cp_id = ids.get("checkpoint_id", "")
+            sc_id = ids.get("scenario_id", "")
+            if not cp_id.startswith("cp_") or not sc_id.startswith("sc_"):
+                errs.append(f"missing canonical checkpoint_id/scenario_id in correlation_ids: {ids!r}")
+            if ids.get("project_id") != "proj_verify_save":
+                errs.append(f"unexpected project_id {ids.get('project_id')!r}")
+            if not ids.get("worktree_id"):
+                errs.append("missing worktree_id in correlation_ids")
+            data = parsed.get("data") or {}
+            if data.get("scenario_name") != expected_scenario:
+                errs.append(f"expected scenario_name={expected_scenario!r}, got {data.get('scenario_name')!r}")
+            if data.get("scenario_version") != expected_version:
+                errs.append(f"expected scenario_version={expected_version}, got {data.get('scenario_version')!r}")
+            if data.get("generation") != expected_generation:
+                errs.append(f"expected generation={expected_generation}, got {data.get('generation')!r}")
+            if data.get("artifact_count") != 5:
+                errs.append(f"expected artifact_count=5, got {data.get('artifact_count')!r}")
+            if data.get("code_revision") != head_oid:
+                errs.append(f"expected code_revision={head_oid!r}, got {data.get('code_revision')!r}")
+            expected_ref = f"refs/blood-tm/{cp_id}"
+            if data.get("git_ref") != expected_ref:
+                errs.append(f"expected git_ref={expected_ref!r}, got {data.get('git_ref')!r}")
+            else:
+                try:
+                    pinned = _git_fixture_run(repo, "rev-parse", expected_ref)
+                    if pinned != head_oid:
+                        errs.append(f"git ref {expected_ref} resolved to {pinned!r}, expected {head_oid!r}")
+                except subprocess.CalledProcessError as exc:
+                    errs.append(f"missing pinned git ref {expected_ref}: {exc}")
+            exclusions = data.get("exclusions") or []
+            if not any(isinstance(e, dict) and e.get("domain") == "browser" for e in exclusions):
+                errs.append("expected at least one browser redaction exclusion entry")
+            if record_first:
+                captured["cp1"] = cp_id
+                captured["sc1"] = sc_id
+            if expect_same_sc:
+                if sc_id != captured.get("sc1"):
+                    errs.append(f"expected same scenario_id {captured.get('sc1')!r}, got {sc_id!r}")
+                if cp_id == captured.get("cp1"):
+                    errs.append("expected distinct checkpoint_id on v2 save")
+            if expect_diff_sc and sc_id == captured.get("sc1"):
+                errs.append("expected distinct scenario_id for alt-scenario")
+
+            # Verify zero leftover staging/journals/quarantine and zero raw secrets in state_root
+            for clean_dir in (
+                state_root / "engine_journals",
+                state_root / "store" / "staging",
+                state_root / "store" / "quarantine",
+                state_root / "adapters" / "workspace" / "staging",
+                state_root / "adapters" / "sqlite" / "staging",
+                state_root / "adapters" / "uploads" / "staging",
+                state_root / "adapters" / "job_queue" / "staging",
+                state_root / "adapters" / "browser" / "staging",
+                state_root / "adapters" / "browser" / "source_mirrors",
+            ):
+                if clean_dir.exists() and list(clean_dir.iterdir()):
+                    errs.append(f"leftover temporary files in {clean_dir.name}")
+            if state_root.exists():
+                for p in state_root.rglob("*"):
+                    if p.is_file():
+                        raw = p.read_bytes()
+                        for canary in canaries:
+                            if canary.encode("utf-8") in raw:
+                                errs.append("raw synthetic browser secret persisted in state_root")
+                                break
+
+        return _check
+
+    cases.append(
+        _record_case(
+            case_id="save-v1-full-json",
+            feature_id=feature_id,
+            sub_feature="save-multi-domain-checkpoint",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root), "--route", "/checkout", "--json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_save_success_json("checkout-flow", 1, 1, record_first=True),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=save_extra_env,
+        )
+    )
+    cases.append(
+        _record_case(
+            case_id="save-v2-format-json",
+            feature_id=feature_id,
+            sub_feature="save-multi-domain-checkpoint",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root), "--format", "json"],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_save_success_json("checkout-flow", 2, 2, expect_same_sc=True),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=save_extra_env,
+        )
+    )
+
+    def check_save_v3_text(res: dict[str, Any], _parsed: Any, errs: list[str]) -> None:
+        if res["stderr"] != "":
+            errs.append(f"expected empty stderr, got {res['stderr']!r}")
+        for tok in ("Saved checkpoint cp_", "checkout-flow", "v3", "5 artifact(s)", head_oid):
+            if tok not in res["stdout"]:
+                errs.append(f"stdout missing {tok!r}: {res['stdout']!r}")
+        if _snapshot_source_hashes(source_files) != src_baseline:
+            errs.append("source files mutated during text save")
+
+    cases.append(
+        _record_case(
+            case_id="save-v3-text",
+            feature_id=feature_id,
+            sub_feature="save-multi-domain-checkpoint",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=["save", "checkout-flow", "--state-root", str(state_root)],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=False,
+            root_schema=root_schema,
+            extra_checks=check_save_v3_text,
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            cwd_override=repo,
+            extra_env=save_extra_env,
+        )
+    )
+    cases.append(
+        _record_case(
+            case_id="save-explicit-config-format-eq-json",
+            feature_id=feature_id,
+            sub_feature="save-multi-domain-checkpoint",
+            run_id=run_id,
+            binary_path=binary_path,
+            binary_sha=binary_sha,
+            git_revision=git_revision,
+            argv=[
+                "save",
+                "alt-scenario",
+                "--config",
+                str(cfg_file),
+                "--state-root",
+                str(state_root),
+                "--format=json",
+            ],
+            run_dir=run_dir,
+            evidence_dir=evidence_dir,
+            sentinel_file=sentinel_file,
+            expect_exit=0,
+            expect_json=True,
+            root_schema=root_schema,
+            extra_checks=check_save_success_json("alt-scenario", 1, 4, expect_diff_sc=True),
+            timeout_sec=timeout_sec,
+            repo_root=repo_root,
+            extra_env=save_extra_env,
+        )
+    )
+
+    # 4. Untracked file refusal vs explicit --allow-untracked (3 cases: 1 text, 2 JSON)
+    scratch = repo / "scratch.tmp"
+    scratch.write_text("untracked-verify-note\n", encoding="utf-8")
+    try:
+        cases.append(
+            _record_case(
+                case_id="save-refuse-untracked-text",
+                feature_id=feature_id,
+                sub_feature="save-untracked-policy",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=["save", "checkout-flow", "--state-root", str(state_root)],
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=False,
+                root_schema=root_schema,
+                extra_checks=check_err_text("PRECONDITION_FAILED"),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                cwd_override=repo,
+                extra_env=save_extra_env,
+            )
+        )
+        cases.append(
+            _record_case(
+                case_id="save-refuse-untracked-json",
+                feature_id=feature_id,
+                sub_feature="save-untracked-policy",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=["save", "checkout-flow", "--state-root", str(state_root), "--json"],
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=2,
+                expect_json=True,
+                root_schema=root_schema,
+                extra_checks=check_err_json("error", "PRECONDITION_FAILED"),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                cwd_override=repo,
+                extra_env=save_extra_env,
+            )
+        )
+        cases.append(
+            _record_case(
+                case_id="save-allow-untracked-json",
+                feature_id=feature_id,
+                sub_feature="save-untracked-policy",
+                run_id=run_id,
+                binary_path=binary_path,
+                binary_sha=binary_sha,
+                git_revision=git_revision,
+                argv=[
+                    "save",
+                    "checkout-flow",
+                    "--state-root",
+                    str(state_root),
+                    "--allow-untracked",
+                    "scratch.tmp",
+                    "--json",
+                ],
+                run_dir=run_dir,
+                evidence_dir=evidence_dir,
+                sentinel_file=sentinel_file,
+                expect_exit=0,
+                expect_json=True,
+                root_schema=root_schema,
+                extra_checks=check_save_success_json("checkout-flow", 4, 7, expect_same_sc=True),
+                timeout_sec=timeout_sec,
+                repo_root=repo_root,
+                cwd_override=repo,
+                extra_env=save_extra_env,
+            )
+        )
+    finally:
+        if scratch.exists():
+            scratch.unlink()
+
+    passed_count = sum(1 for c in cases if c["passed"])
+    return {
+        "feature_id": feature_id,
+        "timestamp": utc_now_iso(),
+        "run_id": run_id,
+        "git_revision": git_revision,
+        "binary_path": LOGICAL_BINARY_PATH,
+        "binary_sha256": binary_sha,
+        "total_cases": len(cases),
+        "passed_cases": passed_count,
+        "failed_cases": len(cases) - passed_count,
+        "passed": passed_count == len(cases),
+        "cases": cases,
+    }
+
+
 def run_isolated_validator(
     validator_args: list[str],
     run_dir: Path,
@@ -2570,7 +3310,7 @@ def drive_feature_contract_linkage_parity(
     standalone_specs: list[tuple[str, list[str], int]] = [
         ("standalone-version-json", ["--version", "--json"], 0),
         ("standalone-help-json", ["help", "--json"], 0),
-        ("standalone-refusal-json", ["save", "--json"], 2),
+        ("standalone-refusal-json", ["restore", "--json"], 2),
         ("standalone-invalid-arg-json", ["--unknown-flag", "--json"], 2),
     ]
     for case_id, argv, expect_rc in standalone_specs:
@@ -3165,6 +3905,7 @@ def mode_drive(
         "cli-version-help-json": drive_feature_version_help_json,
         "cli-malformed-arguments": drive_feature_malformed_arguments,
         "cli-unsupported-commands": drive_feature_unsupported_commands,
+        "cli-save": drive_feature_save,
         "contract-linkage-parity": drive_feature_contract_linkage_parity,
     }
 

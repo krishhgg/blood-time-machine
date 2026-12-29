@@ -4,7 +4,7 @@ Blood Time Machine JSON envelopes work standalone with empty `correlation_ids` w
 
 ## Sub-features
 
-- `standalone-zero-sibling-ids` verifies that real `bdev-tm` JSON responses (`--version --json`, `help --json`, `save --json`, `--unknown-flag --json`) emit empty `correlation_ids: {}` with zero sibling IDs and pass strict duplicate-rejecting schema validation.
+- `standalone-zero-sibling-ids` verifies that real `bdev-tm` JSON responses (`--version --json`, `help --json`, `restore --json`, `--unknown-flag --json`) emit empty `correlation_ids: {}` with zero sibling IDs and pass strict duplicate-rejecting schema validation.
 - `reciprocal-linkage-fixture` verifies the reciprocal valid fixture (`contracts/v1/fixtures/valid/reciprocal_cross_project_linkage.json`), optional `project_id`-only envelope (`valid/optional_project_id_only.json`), and opaque ID boundary fixture (`valid/opaque_id_boundaries.json`, lengths 1 and 128 plus case preservation).
 - `canonical-tm-prefix-authority` verifies rejection of sibling non-canonical prefixes (`ckpt_pre_submit_01`, upstream Localhost `chk_01j9x7m0a1b2c3d4e5f6`, `scen_checkout_01`, `fork_candidate_01`, `verif_replay_01`) when passed as authoritative Time Machine IDs without silent rewriting.
 - `w3c-trace-and-tr-retirement` verifies acceptance of 32-character lowercase hexadecimal W3C `trace_id` values and rejection of retired pre-alpha `tr_*` prefixes and all-zero `00000000000000000000000000000000`.
@@ -12,7 +12,7 @@ Blood Time Machine JSON envelopes work standalone with empty `correlation_ids` w
 
 ## How to get to it (user POV)
 
-- Run `bdev-tm --version --json`, `bdev-tm help --json`, `bdev-tm save --json`, or `bdev-tm --unknown-flag --json` standalone without sibling services or sibling IDs.
+- Run `bdev-tm --version --json`, `bdev-tm help --json`, `bdev-tm restore --json`, or `bdev-tm --unknown-flag --json` standalone without sibling services or sibling IDs.
 - Validate any JSON envelope on stdin with `python3 scripts/validate_contracts.py --validate-envelope-stdin < <fixture.json>`.
 - Run the full fixture and shared boundary corpus validator with `python3 scripts/validate_contracts.py`.
 
@@ -24,12 +24,12 @@ Preconditions:
 - Doctor passed for `$RUN_DIR` at the current Git revision (`--mode doctor` exited `0`).
 - Disposable workspace sentinels (`sentinel.txt` and `nested/keep.txt`) in `<run-dir>/workspace` are intact.
 
-- **Standalone zero-sibling envelopes.** Drive real `bdev-tm` JSON commands through `verify_cli.py --mode exec --feature contract-linkage-parity --case standalone-version --expect-exit 0 --expect-json --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR" -- --version --json` (and repeat for `help --json`, `save --json` with `--expect-exit 2`, and `--unknown-flag --json` with `--expect-exit 2`). Every response passes strict duplicate-rejecting schema validation with `correlation_ids: {}` and unchanged SHA-256 fingerprints.
+- **Standalone zero-sibling envelopes.** Drive real `bdev-tm` JSON commands through `verify_cli.py --mode exec --feature contract-linkage-parity --case standalone-version --expect-exit 0 --expect-json --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR" -- --version --json` (and repeat for `help --json`, `restore --json` with `--expect-exit 2`, and `--unknown-flag --json` with `--expect-exit 2`). Every response passes strict duplicate-rejecting schema validation with `correlation_ids: {}` and unchanged SHA-256 fingerprints.
 - **Reciprocal linkage and opaque ID boundaries.** Drive `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py --mode drive --feature contract-linkage-parity --run-dir "$RUN_DIR" --evidence-dir "$EVIDENCE_DIR"` and inspect the `reciprocal-linkage-fixture` cases in `<evidence-dir>/features/contract-linkage-parity.json`. `valid/reciprocal_cross_project_linkage.json`, `valid/optional_project_id_only.json`, and `valid/opaque_id_boundaries.json` exit `0` through `validate_contracts.py --validate-envelope-stdin` and pass strict schema validation with pinned provisional sibling refs (`blood-devtools` `1.0.0-rc1` and `blood-localhost` `blood-localhost/v1`).
 - **Canonical Time Machine prefix authority.** Inspect the `canonical-tm-prefix-authority` cases in `<evidence-dir>/features/contract-linkage-parity.json`. Every non-canonical sibling sample (`ckpt_pre_submit_01`, `chk_01j9x7m0a1b2c3d4e5f6`, `scen_checkout_01`, `fork_candidate_01`, `verif_replay_01`) exits `1` from `validate_contracts.py --validate-envelope-stdin` and fails strict schema validation.
 - **W3C trace adoption and `tr_` retirement.** Inspect the `w3c-trace-and-tr-retirement` cases in `<evidence-dir>/features/contract-linkage-parity.json`. Valid 32-char lowercase hex `trace_id` passes (`exit 0`), while `invalid/trace_id_retired_tr_prefix.json` and `invalid/trace_id_all_zero.json` exit `1`.
 - **Duplicate-key, non-finite constant, explicit-`null`, and full shared corpus parity.** Inspect the `duplicate-key-and-explicit-null-parity` cases in `<evidence-dir>/features/contract-linkage-parity.json`. Both duplicate-key orderings (`invalid` then `valid` and `valid` then `invalid`), `invalid/explicit_null_checkpoint_id.json`, `invalid/explicit_null_verdict.json`, and `invalid/non_standard_json_{nan,infinity,neg_infinity}.json` exit `1`, while `python3 scripts/validate_contracts.py` exits `0` across all 81 fixtures and 290 shared boundary cases (including DevTools `c41acd2` `EventLink`, `CheckInvariantPayload`, multibyte Unicode character limits, SHA-256 digests, and verdict mapping).
-- **Full feature proof.** After `--mode drive --feature contract-linkage-parity`, all 23 cases pass (8 positive envelopes schema-validated, 14 negative contract rejections confirmed, 1 full fixture + shared corpus parity run) with zero mutations and clean hygiene checks, and `<evidence-dir>/summary.md` reports `PASS` once all four feature groups and cleanup complete.
+- **Full feature proof.** After `--mode drive --feature contract-linkage-parity`, all 23 cases pass (8 positive envelopes schema-validated, 14 negative contract rejections confirmed, 1 full fixture + shared corpus parity run) with zero mutations and clean hygiene checks, and `<evidence-dir>/summary.md` reports `PASS` once all five feature groups and cleanup complete.
 
 ## Gotchas
 

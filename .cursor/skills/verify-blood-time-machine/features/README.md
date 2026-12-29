@@ -13,10 +13,10 @@ This directory is the maintained source for verifying user-facing behavior of th
 ## Driving conventions
 
 - Start every feature recipe from a healthy Doctor check in the owned `$RUN_DIR`.
-- Run all CLI invocations through `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py` (`--mode drive` for full feature groups across all 143 cases, or `--mode exec --case <id> --expect-exit <N>` for individual commands) so every invocation runs with isolated `cwd`, `HOME`, `TMPDIR`, and `XDG_*` paths.
+- Run all CLI invocations through `.cursor/skills/verify-blood-time-machine/helpers/verify_cli.py` (`--mode drive` for full feature groups across all 156 cases, or `--mode exec --case <id> --expect-exit <N>` for individual commands) so every invocation runs with isolated `cwd`, `HOME`, `TMPDIR`, and `XDG_*` paths.
 - Treat every argument list as literal, including flag ordering (`--json` before and after commands), `--format json` and `--format=json`, and control-character inputs.
 - Exercise both human text mode and JSON mode (`--json`, `--format json`, `--format=json`) for every feature.
-- Validate every JSON stdout payload independently against `contracts/v1/bdev-contract.schema.json` using strict RFC 8259 parsing (`loads_strict_json`, rejecting duplicate keys and `NaN`/`Infinity`/`-Infinity`) and explicit-`null` rejection (90 positive schema-validated envelopes across the four feature groups).
+- Validate every JSON stdout payload independently against `contracts/v1/bdev-contract.schema.json` using strict RFC 8259 parsing (`loads_strict_json`, rejecting duplicate keys and `NaN`/`Infinity`/`-Infinity`) and explicit-`null` rejection (99 positive schema-validated envelopes across the five feature groups).
 - Verify per-invocation SHA-256 content, permission, and symlink-target-hash fingerprints across `<run-dir>/workspace`, `<run-dir>/env`, and the repository working tree before and after each command.
 - Run `--mode cleanup` after verification (or after any failed run). Cleanup verifies ownership, removes `$RUN_DIR`, preserves `$EVIDENCE_DIR`, and finalizes `summary.json` and `summary.md`.
 
@@ -24,7 +24,7 @@ This directory is the maintained source for verifying user-facing behavior of th
 
 - Record `run_id`, `git_revision`, logical `binary_path` (`<run-dir>/bin/bdev-tm`), `binary_sha256`, exact `argv`, separate `stdout` and `stderr`, `exit_code`, `timed_out`, independent schema validation result, and before/after SHA-256 fingerprints for every driven command.
 - Sanitize and scan every artifact in memory with `scripts/check_hygiene.py` rules before writing to disk so raw secrets, private paths, and forbidden filenames never touch disk.
-- Bind every artifact to the same `(run_id, git_revision, binary_sha256)` tuple; `overall_passed` requires Launch, Doctor, all four feature groups, Cleanup, and hygiene to pass with zero stale or mismatched reports.
+- Bind every artifact to the same `(run_id, git_revision, binary_sha256)` tuple; `overall_passed` requires Launch, Doctor, all five feature groups, Cleanup, and hygiene to pass with zero stale or mismatched reports.
 - Record the `feature_id` and `sub_feature` with every proof entry.
 - Report any unreachable path with the attempted command and the unmet precondition, and record missing preconditions in that feature's `Gotchas`.
 - Never report a skipped command or flag variant as verified through a different entry point.
@@ -44,5 +44,6 @@ Keep internal implementation details out of this map. Name only user entry point
 
 - [CLI version, help, and JSON contracts](./cli-version-help-json.md) covers `--version`, `-V`, `version`, `--help`, `-h`, `help`, topic help, text and JSON modes, stream separation, and schema validation (20 cases).
 - [CLI malformed arguments and control-character diagnostics](./cli-malformed-arguments.md) covers unknown flags and commands, missing or conflicting values, control-character and ANSI escape sanitization, and JSON error envelopes (45 cases).
-- [CLI unsupported-command non-mutation refusals](./cli-unsupported-commands.md) covers explicit `NOT_IMPLEMENTED` refusals and per-invocation non-mutation checks for all 11 planned operational commands across text and all JSON flag forms (55 cases).
+- [CLI unsupported-command non-mutation refusals](./cli-unsupported-commands.md) covers explicit `NOT_IMPLEMENTED` refusals and per-invocation non-mutation checks for all 10 remaining planned operational commands across text and all JSON flag forms (50 cases).
+- [CLI save checkpoint workflow](./cli-save.md) covers argument validation, strict config discovery without parent-directory walking, inline-secret and unsupported-adapter refusals, real 5-domain checkpoint saves (Workspace, SQLite, Uploads, JobQueue, Browser) with Git commit pinning and browser secret redaction, and untracked-file policy enforcement (18 cases).
 - [Contract linkage and wire-grammar parity](./contract-linkage-parity.md) covers standalone zero-sibling envelopes, the reciprocal cross-project linkage fixture (`blood-devtools` `1.0.0-rc1` at `c41acd2` + `blood-localhost/v1`), canonical Time Machine prefix authority, W3C `trace_id` adoption and `tr_` retirement, and duplicate-key, non-standard JSON constant, and explicit-`null` parity across all golden fixtures and the shared boundary corpus (23 cases).

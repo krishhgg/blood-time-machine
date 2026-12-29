@@ -15,8 +15,14 @@ pub const DEFAULT_MAX_HANDOFF_JOURNAL_BYTES: u64 = 134_217_728u64
 pub enum HandoffJournalPhase {
     /// Complete prior-namespace backup has been durably persisted on disk; Redis is still untouched.
     BackupPersisted
-    /// Replacement installation is in flight (owner marker may be flipped to `pending_commit: true`
-    /// with matching `pending_operation_id`, and prior keys may be cleared or partially replaced).
+    /// Ownership marker is about to transition (or has just transitioned) to `pending_commit: true`
+    /// with matching `pending_operation_id`, while ZERO prior user keys have been unlinked yet.
+    /// On crash recovery, ONLY `<dest_ns>:__btm_owner__` is reverted back to committed
+    /// `prior_ownership` (preserving every live key in the namespace, including any late fork write!).
+    OwnershipTransitioned
+    /// Post-transition watermark verification passed and prior keys are being unlinked / replacement
+    /// keys installed under `pending_operation_id`. On crash recovery, partial keys are cleared and
+    /// the prior backup snapshot + prior ownership marker are restored.
     InstallingReplacement
     /// Replacement keys, sentinel verification, and committed live owner marker (`pending_commit: false`)
     /// all succeeded; journal is ready to be removed.
@@ -42,6 +48,7 @@ pub struct HandoffJournalRecord {
     @std.Json(omit_empty) pub prior_source_binding: Option<PersistedSourceBinding> = .None
     @std.Json(omit_empty) pub server_run_id: Option<str> = .None
     @std.Json(omit_empty) pub redis_db: Option<u32> = .None
+    @std.Json(omit_empty) pub target_endpoint: Option<str> = .None
 }
 
 /// Recoverable on-disk cleanup record persisted if post-commit `delete_cleaned_tombstone` fails
@@ -53,6 +60,7 @@ pub struct PendingTombstoneCleanupRecord {
     pub committed_ownership: btm.core.OwnershipMarker
     @std.Json(omit_empty) pub server_run_id: Option<str> = .None
     @std.Json(omit_empty) pub redis_db: Option<u32> = .None
+    @std.Json(omit_empty) pub target_endpoint: Option<str> = .None
 }
 
 /// Explicit durable crash-recovery phase for a fresh (non-handoff) Redis restore.
@@ -82,6 +90,7 @@ pub struct FreshRestoreJournalRecord {
     pub target_ownership: btm.core.OwnershipMarker
     @std.Json(omit_empty) pub server_run_id: Option<str> = .None
     @std.Json(omit_empty) pub redis_db: Option<u32> = .None
+    @std.Json(omit_empty) pub target_endpoint: Option<str> = .None
     pub owned_keys_b64: Vec<str> = []
 }
 
@@ -127,6 +136,12 @@ pub fn FreshRestoreJournalRecord.validate(
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_fresh_restore_journal"
             reason: "fresh restore journal has invalid server_run_id '$rid'"
+        }
+    }
+    if rec.target_endpoint is .Some(ep) && !is_valid_endpoint_token(ep) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal has invalid target_endpoint '$ep'"
         }
     }
     let seen_keys: Set<str> = Set.new()
@@ -178,6 +193,12 @@ pub fn PendingTombstoneCleanupRecord.validate(
             reason: "pending tombstone cleanup record has invalid server_run_id '$rid'"
         }
     }
+    if rec.target_endpoint is .Some(ep) && !is_valid_endpoint_token(ep) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_tombstone_cleanup"
+            reason: "pending tombstone cleanup record has invalid target_endpoint '$ep'"
+        }
+    }
 }
 
 /// Generates a globally unique, non-reusable cryptographic handoff `operation_id` (`hop_<32-hex>`).
@@ -192,7 +213,8 @@ pub fn generate_handoff_operation_id() -> str needs { std.sys.Random } fails { b
 }
 
 /// Constructs a validated `HandoffJournalRecord` from a captured prior-namespace `LogicalSnapshot`,
-/// optional prior `PersistedSourceBinding`, and explicit physical Redis `(server_run_id, redis_db)` binding.
+/// optional prior `PersistedSourceBinding`, and explicit physical Redis `(server_run_id, redis_db,
+/// target_endpoint)` binding.
 pub fn HandoffJournalRecord.from_backup_snapshot_with_binding(
     operation_id: str,
     destination_identity: str,
@@ -204,6 +226,7 @@ pub fn HandoffJournalRecord.from_backup_snapshot_with_binding(
     prior_source_binding: Option<PersistedSourceBinding>,
     server_run_id: Option<str>,
     redis_db: Option<u32>,
+    target_endpoint: Option<str>,
 ) -> HandoffJournalRecord fails { btm.core.AdapterError } {
     let raw_bytes = backup_snapshot.encode_bytes()?
     let digest = btm.core.sha256_hex_digest(raw_bytes.view_of())
@@ -221,6 +244,7 @@ pub fn HandoffJournalRecord.from_backup_snapshot_with_binding(
         prior_source_binding: prior_source_binding.clone()
         server_run_id: server_run_id.clone()
         redis_db
+        target_endpoint: target_endpoint.clone()
     }
     rec.validate()?
     rec
@@ -250,6 +274,7 @@ pub fn HandoffJournalRecord.from_backup_snapshot(
         .None,
         .Some(server_run_id.clone()),
         .Some(redis_db),
+        .None,
     )?
 }
 
@@ -321,6 +346,12 @@ pub fn HandoffJournalRecord.decode_and_validate_backup(
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_handoff_journal"
             reason: "handoff journal has invalid server_run_id '$rid'"
+        }
+    }
+    if rec.target_endpoint is .Some(ep) && !is_valid_endpoint_token(ep) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_handoff_journal"
+            reason: "handoff journal has invalid target_endpoint '$ep'"
         }
     }
     let backup_bytes = decode_b64(rec.backup_snapshot_b64)?
@@ -414,15 +445,20 @@ pub fn encode_and_verify_handoff_journal_bytes(
     encoded
 }
 
-/// Verifies BEFORE creating a journal file or touching Redis that ALL three handoff journal
-/// phases (`BackupPersisted`, `InstallingReplacement`, and `CommittedReadyToClearJournal`) fit
-/// within `max_journal_bytes` and round-trip cleanly through the strict recovery reader.
+/// Verifies BEFORE creating a journal file or touching Redis that ALL four handoff journal
+/// phases (`BackupPersisted`, `OwnershipTransitioned`, `InstallingReplacement`, and
+/// `CommittedReadyToClearJournal`) fit within `max_journal_bytes` and round-trip cleanly through
+/// the strict recovery reader.
 pub fn preflight_validate_handoff_journal_phases(
     backup_record: HandoffJournalRecord,
     max_journal_bytes: u64,
 ) fails { btm.core.AdapterError } {
     let _ = encode_and_verify_handoff_journal_bytes(
         HandoffJournalRecord { phase: .BackupPersisted, ..backup_record.clone() },
+        max_journal_bytes,
+    )?
+    let _ = encode_and_verify_handoff_journal_bytes(
+        HandoffJournalRecord { phase: .OwnershipTransitioned, ..backup_record.clone() },
         max_journal_bytes,
     )?
     let _ = encode_and_verify_handoff_journal_bytes(
@@ -916,11 +952,69 @@ pub fn read_fresh_restore_journal_file(
     read_fresh_restore_journal_file_bounded(fpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
 }
 
+/// Encodes `record`, enforces `encoded.len() <= max_journal_bytes`, and round-trip validates
+/// through `FreshRestoreJournalRecord.validate`.
+pub fn encode_and_verify_fresh_restore_journal_bytes(
+    record: FreshRestoreJournalRecord,
+    max_journal_bytes: u64,
+) -> Vec<u8> fails { btm.core.AdapterError } {
+    if max_journal_bytes == 0 || max_journal_bytes > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "max_handoff_journal_bytes"
+            reason: "max_handoff_journal_bytes must be in 1..=$DEFAULT_MAX_HANDOFF_JOURNAL_BYTES"
+        }
+    }
+    record.validate()?
+    let encoded = std.bytes.of_str(std.json.encode(record))
+    if encoded.len() > max_journal_bytes {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "encoded Redis fresh restore journal (${encoded.len()} bytes) exceeds recovery ceiling ($max_journal_bytes bytes); refusing fresh restore before modifying Redis"
+        }
+    }
+    let text = try { std.bytes.to_str(encoded.view_of())? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "encoded fresh restore journal is not valid UTF-8"
+        }
+    }
+    let reparsed = try { std.json.decode<FreshRestoreJournalRecord>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal strict recovery round-trip decode failed: $err"
+        }
+    }
+    reparsed.validate()?
+    if reparsed != record {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal strict recovery round-trip parse diverged from original record"
+        }
+    }
+    encoded
+}
+
+/// Verifies BEFORE creating a fresh-restore journal or claiming Redis that BOTH phases
+/// (`Claiming` and `WritingKeys`) fit within `max_journal_bytes`.
+pub fn preflight_validate_fresh_restore_journal_phases(
+    claiming_record: FreshRestoreJournalRecord,
+    max_journal_bytes: u64,
+) fails { btm.core.AdapterError } {
+    let _ = encode_and_verify_fresh_restore_journal_bytes(
+        FreshRestoreJournalRecord { phase: .Claiming, ..claiming_record.clone() },
+        max_journal_bytes,
+    )?
+    let _ = encode_and_verify_fresh_restore_journal_bytes(
+        FreshRestoreJournalRecord { phase: .WritingKeys, ..claiming_record.clone() },
+        max_journal_bytes,
+    )?
+}
+
 /// Exclusively creates `<staging_base_dir>/redis_handoff_journal/fresh_restore_<hash>.json`
-/// under caller-held `guard`.
+/// under caller-held `guard`, enforcing `max_journal_bytes` across BOTH phases before writing.
 pub fn create_fresh_restore_journal_with_lock(
     guard: DestinationJournalLock,
     record: FreshRestoreJournalRecord,
+    max_journal_bytes: u64,
 ) -> JournalCreateResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if record.destination_identity != guard.destination_identity {
         fail btm.core.AdapterError.InvalidInput {
@@ -928,13 +1022,8 @@ pub fn create_fresh_restore_journal_with_lock(
             reason: "record destination_identity does not match held DestinationJournalLock"
         }
     }
-    record.validate()?
-    let bytes = std.bytes.of_str(std.json.encode(record))
-    if bytes.len() > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
-        fail btm.core.AdapterError.PreconditionFailed {
-            reason: "encoded fresh restore journal (${bytes.len()} bytes) exceeds recovery ceiling ($DEFAULT_MAX_HANDOFF_JOURNAL_BYTES bytes)"
-        }
-    }
+    preflight_validate_fresh_restore_journal_phases(record, max_journal_bytes)?
+    let bytes = encode_and_verify_fresh_restore_journal_bytes(record, max_journal_bytes)?
     let already_exists = try { std.sys.Fs.exists(guard.fresh_jpath)? } catch {
         err => fail btm.core.AdapterError.TransientFailure {
             operation: "fresh_restore_journal_exists_locked"
@@ -942,14 +1031,14 @@ pub fn create_fresh_restore_journal_with_lock(
         }
     }
     if already_exists {
-        let existing_op = match try read_fresh_restore_journal_file(guard.fresh_jpath) {
+        let existing_op = match try read_fresh_restore_journal_file_bounded(guard.fresh_jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES) {
             .Ok(existing) => existing.operation_id
             .Err(_) => "unreadable_existing_fresh_journal"
         }
         return .AlreadyExists { existing_operation_id: existing_op }
     }
     write_journal_bytes_atomic_locked(guard.fresh_jpath, bytes.view_of())?
-    let read_back = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    let read_back = read_fresh_restore_journal_file_bounded(guard.fresh_jpath, max_journal_bytes)?
     if read_back != record {
         let _ = (try remove_journal_file_locked(guard.jdir, guard.fresh_jpath)).is_ok()
         fail btm.core.AdapterError.CorruptArtifact {
@@ -961,11 +1050,12 @@ pub fn create_fresh_restore_journal_with_lock(
 }
 
 /// Durably advances an existing fresh-restore journal under caller-held `guard` ONLY IF
-/// the on-disk `operation_id` strictly matches `expected_operation_id`.
+/// the on-disk `operation_id` strictly matches `expected_operation_id`, enforcing `max_journal_bytes`.
 pub fn advance_fresh_restore_journal_with_lock(
     guard: DestinationJournalLock,
     expected_operation_id: str,
     updated_record: FreshRestoreJournalRecord,
+    max_journal_bytes: u64,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if updated_record.destination_identity != guard.destination_identity {
         fail btm.core.AdapterError.InvalidInput {
@@ -979,21 +1069,15 @@ pub fn advance_fresh_restore_journal_with_lock(
             reason: "updated fresh restore journal operation_id does not match expected_operation_id"
         }
     }
-    updated_record.validate()?
-    let bytes = std.bytes.of_str(std.json.encode(updated_record))
-    if bytes.len() > DEFAULT_MAX_HANDOFF_JOURNAL_BYTES {
-        fail btm.core.AdapterError.PreconditionFailed {
-            reason: "encoded fresh restore journal (${bytes.len()} bytes) exceeds recovery ceiling ($DEFAULT_MAX_HANDOFF_JOURNAL_BYTES bytes)"
-        }
-    }
-    let existing = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    let bytes = encode_and_verify_fresh_restore_journal_bytes(updated_record, max_journal_bytes)?
+    let existing = read_fresh_restore_journal_file_bounded(guard.fresh_jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
     if existing.operation_id != expected_operation_id {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "refusing to overwrite fresh restore journal owned by competing operation '${existing.operation_id}'"
         }
     }
     write_journal_bytes_atomic_locked(guard.fresh_jpath, bytes.view_of())?
-    let read_back = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    let read_back = read_fresh_restore_journal_file_bounded(guard.fresh_jpath, max_journal_bytes)?
     if read_back != updated_record {
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_fresh_restore_journal"
@@ -1035,6 +1119,7 @@ pub fn write_pending_tombstone_cleanup_with_lock(
     committed_ownership: btm.core.OwnershipMarker,
     server_run_id: str,
     redis_db: u32,
+    target_endpoint: str,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let rec = PendingTombstoneCleanupRecord {
         format_version: HANDOFF_JOURNAL_FORMAT_VERSION
@@ -1042,6 +1127,7 @@ pub fn write_pending_tombstone_cleanup_with_lock(
         committed_ownership: committed_ownership.clone()
         server_run_id: .Some(server_run_id.clone())
         redis_db: .Some(redis_db)
+        target_endpoint: .Some(target_endpoint.clone())
     }
     rec.validate()?
     let bytes = std.bytes.of_str(std.json.encode(rec))
@@ -1056,10 +1142,11 @@ pub fn write_pending_tombstone_cleanup_durable(
     committed_ownership: btm.core.OwnershipMarker,
     server_run_id: str,
     redis_db: u32,
+    target_endpoint: str,
 ) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let guard = DestinationJournalLock.acquire(staging_base_dir, destination_identity)?
     defer DestinationJournalLock.release(move guard)
-    write_pending_tombstone_cleanup_with_lock(guard, committed_ownership, server_run_id, redis_db)?
+    write_pending_tombstone_cleanup_with_lock(guard, committed_ownership, server_run_id, redis_db, target_endpoint)?
 }
 
 /// Removes any stale `PendingTombstoneCleanupRecord` under caller-held `guard`.
@@ -1089,21 +1176,50 @@ pub enum CleanupRecoveryCheck {
     DeferCleanup { reason: str }
 }
 
+priv fn committed_cleanup_record_matches_target(
+    rec_run_id: Option<str>,
+    rec_db: Option<u32>,
+    rec_endpoint: Option<str>,
+    live_run_id: str,
+    live_db: u32,
+    live_endpoint: str,
+    live_binding_run_id: Option<str>,
+) -> bool {
+    let (.Some(r_run), .Some(r_db)) = (rec_run_id.clone(), rec_db) else {
+        return false
+    }
+    if r_db != live_db {
+        return false
+    }
+    if r_run == live_run_id {
+        return true
+    }
+    // Tier 3 (Redis restarted -> new volatile run_id, same live_db, live committed marker already
+    // verified matching committed_ownership): authorize cleanup reconciliation when either the
+    // canonical endpoint matches OR the persisted source_binding carries the pre-restart run_id.
+    let same_endpoint = rec_endpoint == .Some(live_endpoint.clone())
+    let binding_matches = live_binding_run_id == .Some(r_run)
+    same_endpoint || binding_matches
+}
+
 /// Checks and reconciles any outstanding on-disk recovery records (`handoff_<tag>.json` and/or
 /// `tombstone_cleanup_<tag>.json`) under caller-held `guard` BEFORE ordinary `cleanup_owned`
 /// deletes a committed owned namespace (`committed_ownership`).
 /// - Committed post-commit recovery records (`CommittedReadyToClearJournal` or `InstallingReplacement`
 ///   matching `committed_ownership`, and `PendingTombstoneCleanupRecord` matching `committed_ownership`)
-///   are reconciled and cleared cleanly under `guard`.
-/// - Uncommitted (`BackupPersisted`), mismatched, corrupt/unreadable, or failed-to-clear records
-///   return `CleanupRecoveryCheck.DeferCleanup` so committed ownership is NEVER deleted while a
-///   journal would be stranded.
+///   are reconciled and cleared cleanly under `guard` (including after a real Redis restart when
+///   `live_redis_db` matches and either `live_endpoint` or `live_binding_run_id` confirms target identity).
+/// - Uncommitted (`BackupPersisted`, `OwnershipTransitioned`), cross-DB, cross-server, mismatched,
+///   corrupt/unreadable, or failed-to-clear records return `CleanupRecoveryCheck.DeferCleanup` so
+///   committed ownership is NEVER deleted while a journal would be stranded.
 pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
     guard: DestinationJournalLock,
     mut client: redis.Client,
     committed_ownership: btm.core.OwnershipMarker,
     live_server_run_id: str,
     live_redis_db: u32,
+    live_endpoint: str,
+    live_binding_run_id: Option<str>,
     max_journal_bytes: u64,
     fail_recovery_clear: bool,
 ) -> CleanupRecoveryCheck
@@ -1127,11 +1243,17 @@ pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
                 reason: "handoff journal filename does not match destination_identity '${journal.destination_identity}'; deferring cleanup"
             }
         }
-        if journal.server_run_id != .Some(live_server_run_id.clone())
-            || journal.redis_db != .Some(live_redis_db)
-        {
+        if !committed_cleanup_record_matches_target(
+            journal.server_run_id,
+            journal.redis_db,
+            journal.target_endpoint,
+            live_server_run_id,
+            live_redis_db,
+            live_endpoint,
+            live_binding_run_id,
+        ) {
             return .DeferCleanup {
-                reason: "handoff journal target binding (server_run_id/redis_db) is missing or belongs to another Redis server/DB; preserving journal and deferring cleanup"
+                reason: "handoff journal target binding (server_run_id/redis_db/endpoint) is missing or belongs to another Redis server/DB; preserving journal and deferring cleanup"
             }
         }
         let is_committed_target_journal =
@@ -1182,12 +1304,19 @@ pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
             }
         }
         if fresh_restore_journal_path(guard.staging_base_dir, frec.destination_identity) != guard.fresh_jpath
-            || frec.server_run_id != .Some(live_server_run_id.clone())
-            || frec.redis_db != .Some(live_redis_db)
+            || !committed_cleanup_record_matches_target(
+                frec.server_run_id,
+                frec.redis_db,
+                frec.target_endpoint,
+                live_server_run_id,
+                live_redis_db,
+                live_endpoint,
+                live_binding_run_id,
+            )
             || !frec.target_ownership.matches(committed_ownership)
         {
             return .DeferCleanup {
-                reason: "non-matching or cross-DB fresh restore journal (operation_id=${frec.operation_id}) binds destination; deferring cleanup without deleting committed ownership"
+                reason: "non-matching or cross-DB/cross-server fresh restore journal (operation_id=${frec.operation_id}) binds destination; deferring cleanup without deleting committed ownership"
             }
         }
         if fail_recovery_clear {
@@ -1230,8 +1359,15 @@ pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
             }
         }
         if pending_tombstone_cleanup_path(guard.staging_base_dir, trec.destination_identity) != guard.tombstone_cleanup_path
-            || trec.server_run_id != .Some(live_server_run_id.clone())
-            || trec.redis_db != .Some(live_redis_db)
+            || !committed_cleanup_record_matches_target(
+                trec.server_run_id,
+                trec.redis_db,
+                trec.target_endpoint,
+                live_server_run_id,
+                live_redis_db,
+                live_endpoint,
+                live_binding_run_id,
+            )
             || !trec.committed_ownership.matches(committed_ownership)
         {
             return .DeferCleanup {
@@ -1368,6 +1504,47 @@ pub fn read_handoff_journal_file(
     read_handoff_journal_file_bounded(jpath, DEFAULT_MAX_HANDOFF_JOURNAL_BYTES)?
 }
 
+/// Atomically reverts ONLY `<dest_ns>:__btm_owner__` back from `expected_guard_bytes` (which
+/// MUST carry `pending_commit: true` and exact `pending_operation_id == .Some(journal.operation_id)`)
+/// to committed `journal.prior_ownership` (+ `prior_source_binding`), touching ZERO user keys!
+/// Used when crashing in `HandoffJournalPhase.OwnershipTransitioned` before any prior fork keys
+/// have been unlinked so any late fork writes remain 100% intact.
+pub fn revert_owner_marker_to_prior_checked(
+    mut client: redis.Client,
+    dest_prefix: [u8],
+    expected_guard_bytes: [u8],
+    journal: HandoffJournalRecord,
+) -> CheckedMutation<()>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { btm.core.AdapterError }
+{
+    let guard_text = try { std.bytes.to_str(expected_guard_bytes)? } catch {
+        _ => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "revert guard bytes are not valid UTF-8"
+        }
+    }
+    let guard_rec = try { std.json.decode<LiveOwnershipRecord>(guard_text)? } catch {
+        _ => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "revert guard bytes are not a valid LiveOwnershipRecord"
+        }
+    }
+    if !guard_rec.pending_commit || guard_rec.pending_operation_id != .Some(journal.operation_id.clone()) {
+        return .OwnershipMismatch
+    }
+    let prior_committed_bytes = encode_live_ownership_bytes_full(
+        journal.prior_ownership,
+        false,
+        .None,
+        journal.prior_source_binding,
+    )?
+    eval_transition_owner_marker(
+        mut client,
+        dest_prefix,
+        expected_guard_bytes,
+        prior_committed_bytes.view_of(),
+    )?
+}
+
 /// Atomically rolls back `dest_prefix` to the prior namespace captured in `journal` while
 /// verifying `expected_guard_bytes` carries `pending_commit: true` AND exact
 /// `pending_operation_id == .Some(journal.operation_id)`.
@@ -1468,6 +1645,17 @@ pub enum HandoffReconcileAction {
     CorruptOrUnreconcilableJournal { file_name: str, reason: str }
 }
 
+priv fn live_binding_matches_pre_restart(
+    rec: LiveOwnershipRecord,
+    old_run_id: str,
+    expected_db: u32,
+) -> bool {
+    match rec.source_binding {
+        .Some(sb) => sb.server_run_id == old_run_id && sb.redis_db == expected_db
+        .None => false
+    }
+}
+
 priv fn reconcile_single_handoff_journal(
     staging_base_dir: str,
     jdir: str,
@@ -1475,6 +1663,7 @@ priv fn reconcile_single_handoff_journal(
     mut client: redis.Client,
     live_run_id: str,
     live_db: u32,
+    live_endpoint: str,
     max_journal_bytes: u64,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
@@ -1503,14 +1692,48 @@ priv fn reconcile_single_handoff_journal(
             reason: "handoff journal '$fname' for '$dest_id' lacks required (server_run_id, redis_db) binding; refusing without modifying Redis or deleting journal"
         }
     }
-    if j_run_id != live_run_id || j_db != live_db {
+    // Tier 1: Different logical Redis DB ALWAYS defers untouched.
+    if j_db != live_db {
         return .Some(.DeferredDifferentTarget {
             destination_identity: dest_id.clone()
-            reason: "handoff journal bound to server_run_id='$j_run_id' db=$j_db does not match live server_run_id='$live_run_id' db=$live_db; preserving journal and Redis untouched"
+            reason: "handoff journal bound to db=$j_db does not match live db=$live_db; preserving journal and Redis untouched"
         })
     }
 
     let dest_prefix = namespace_key_prefix(dest_id)
+    let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
+
+    // Tier 3: When `server_run_id` changed (Redis restarted OR different Redis server connected),
+    // verify cryptographic proof from the live marker (128-bit random `pending_operation_id` OR
+    // matching committed marker + same endpoint / pre-restart `source_binding.server_run_id`)
+    // before touching Redis or deleting the journal!
+    if j_run_id != live_run_id {
+        let same_endpoint = journal.target_endpoint == .Some(live_endpoint.clone())
+        let restart_authorized = match live_opt {
+            .Some(.Ok(ls)) => {
+                let lm = ls.record.to_ownership_marker()
+                let op_matches = ls.record.pending_commit
+                    && ls.record.pending_operation_id == .Some(journal.operation_id.clone())
+                    && lm.matches(journal.target_ownership)
+                let binding_matches = live_binding_matches_pre_restart(ls.record, j_run_id, j_db)
+                let committed_target_ok = !ls.record.pending_commit
+                    && lm.matches(journal.target_ownership)
+                    && (same_endpoint || binding_matches)
+                let committed_prior_ok = !ls.record.pending_commit
+                    && lm.matches(journal.prior_ownership)
+                    && (same_endpoint || binding_matches)
+                op_matches || committed_target_ok || committed_prior_ok
+            }
+            _ => false
+        }
+        if !restart_authorized {
+            return .Some(.DeferredDifferentTarget {
+                destination_identity: dest_id.clone()
+                reason: "handoff journal bound to server_run_id='$j_run_id' db=$j_db does not match live server_run_id='$live_run_id' db=$live_db and live DB lacks matching operation/restart proof; preserving journal and Redis untouched"
+            })
+        }
+    }
+
     if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
         return .Some(.RefusedOwnershipConflict {
             destination_identity: dest_id.clone()
@@ -1518,7 +1741,6 @@ priv fn reconcile_single_handoff_journal(
         })
     }
 
-    let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
     let .Some(.Ok(live_snap)) = live_opt else {
         return .Some(.RefusedOwnershipConflict {
             destination_identity: dest_id.clone()
@@ -1589,6 +1811,51 @@ priv fn reconcile_single_handoff_journal(
                 })
             }
         }
+        .OwnershipTransitioned => {
+            // ZERO prior fork keys have been unlinked in `OwnershipTransitioned`: if the live marker
+            // is still `prior_ownership`, clear the unstarted journal; if it transitioned to pending
+            // `target_ownership` with exact `pending_operation_id`, revert ONLY `<dest_ns>:__btm_owner__`
+            // back to committed `prior_ownership` so every live key (including any late fork write!) is preserved!
+            if !live_snap.record.pending_commit && live_marker.matches(journal.prior_ownership) {
+                remove_journal_file_locked(jdir, jpath)?
+                .Some(.ClearedUnstartedBackup { destination_identity: dest_id.clone() })
+            } else if live_snap.record.pending_commit
+                && live_marker.matches(journal.target_ownership)
+                && pending_op_matches
+            {
+                match revert_owner_marker_to_prior_checked(
+                    mut client,
+                    dest_prefix.view_of(),
+                    live_snap.raw_bytes.view_of(),
+                    journal,
+                )? {
+                    .Ok { .. } => {
+                        remove_journal_file_locked(jdir, jpath)?
+                        .Some(.RolledBackToPrior {
+                            destination_identity: dest_id.clone()
+                            restored_generation: journal.prior_ownership.generation
+                        })
+                    }
+                    .OwnershipLost => .Some(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "ownership_lost detected atomically while reverting OwnershipTransitioned marker"
+                    })
+                    .OwnershipMismatch | .PendingCommitActive => .Some(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "concurrent ownership change detected while reverting OwnershipTransitioned marker"
+                    })
+                    .NestedNamespaceConflict { detail } => .Some(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "nested namespace conflict while reverting OwnershipTransitioned marker: $detail"
+                    })
+                }
+            } else {
+                .Some(.RefusedOwnershipConflict {
+                    destination_identity: dest_id.clone()
+                    reason: "live ownership marker is missing exact pending_operation_id '${journal.operation_id}' or diverged from OwnershipTransitioned journal"
+                })
+            }
+        }
         .InstallingReplacement => {
             if !live_snap.record.pending_commit && live_marker.matches(journal.target_ownership) {
                 delete_cleaned_tombstone(mut client, dest_id)?
@@ -1648,6 +1915,7 @@ priv fn reconcile_single_fresh_restore_journal(
     mut client: redis.Client,
     live_run_id: str,
     live_db: u32,
+    live_endpoint: str,
     max_journal_bytes: u64,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -1676,21 +1944,56 @@ priv fn reconcile_single_fresh_restore_journal(
             reason: "fresh restore journal '$fname' for '$dest_id' lacks required (server_run_id, redis_db) binding; refusing without modifying Redis or deleting journal"
         }
     }
-    if f_run_id != live_run_id || f_db != live_db {
+    // Tier 1: Different logical Redis DB ALWAYS defers untouched.
+    if f_db != live_db {
         return .Some(.DeferredDifferentTarget {
             destination_identity: dest_id.clone()
-            reason: "fresh restore journal bound to server_run_id='$f_run_id' db=$f_db does not match live server_run_id='$live_run_id' db=$live_db; preserving journal and Redis untouched"
+            reason: "fresh restore journal bound to db=$f_db does not match live db=$live_db; preserving journal and Redis untouched"
         })
     }
 
     let dest_prefix = namespace_key_prefix(dest_id)
+    let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
+
+    // Tier 3: When `server_run_id` changed (Redis restarted OR different server connected),
+    // authorize recovery ONLY IF:
+    //  - live marker carries exact 128-bit random `pending_operation_id` matching this journal, OR
+    //  - live marker is committed matching `target_ownership` AND (`target_endpoint` matches OR
+    //    `source_binding.server_run_id` matches pre-restart `f_run_id`), OR
+    //  - live marker is absent AND `target_endpoint` matches (pre-claim / ephemeral restart on same endpoint).
+    // Any other server on a different endpoint with no matching marker ALWAYS defers untouched!
+    if f_run_id != live_run_id {
+        let same_endpoint = frec.target_endpoint == .Some(live_endpoint.clone())
+        let restart_authorized = match live_opt {
+            .Some(.Ok(ls)) => {
+                let lm = ls.record.to_ownership_marker()
+                let op_matches = ls.record.pending_commit
+                    && ls.record.pending_operation_id == .Some(frec.operation_id.clone())
+                    && lm.matches(frec.target_ownership)
+                let binding_matches = live_binding_matches_pre_restart(ls.record, f_run_id, f_db)
+                let committed_target_ok = !ls.record.pending_commit
+                    && lm.matches(frec.target_ownership)
+                    && (same_endpoint || binding_matches)
+                op_matches || committed_target_ok
+            }
+            .None => same_endpoint
+            .Some(.Err(_)) => false
+        }
+        if !restart_authorized {
+            return .Some(.DeferredDifferentTarget {
+                destination_identity: dest_id.clone()
+                reason: "fresh restore journal bound to server_run_id='$f_run_id' db=$f_db does not match live server_run_id='$live_run_id' db=$live_db and live DB lacks matching operation/endpoint proof; preserving journal and Redis untouched"
+            })
+        }
+    }
+
     if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
         return .Some(.RefusedOwnershipConflict {
             destination_identity: dest_id.clone()
             reason: "destination namespace has persisted ownership_lost marker during fresh-restore reconciliation"
         })
     }
-    match read_live_ownership_snapshot(mut client, dest_prefix.view_of())? {
+    match live_opt {
         .None => {
             remove_journal_file_locked(jdir, fpath)?
             .Some(.ClearedUnstartedFreshRestore { destination_identity: dest_id.clone() })
@@ -1789,6 +2092,7 @@ priv fn reconcile_single_tombstone_cleanup(
     mut client: redis.Client,
     live_run_id: str,
     live_db: u32,
+    live_endpoint: str,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock }
     fails { btm.core.AdapterError }
@@ -1816,21 +2120,43 @@ priv fn reconcile_single_tombstone_cleanup(
             reason: "pending tombstone cleanup '$tname' for '$dest_id' lacks required (server_run_id, redis_db) binding; refusing without modifying Redis or deleting record"
         }
     }
-    if t_run_id != live_run_id || t_db != live_db {
+    // Tier 1: Different logical Redis DB ALWAYS defers untouched.
+    if t_db != live_db {
         return .Some(.DeferredDifferentTarget {
             destination_identity: dest_id.clone()
-            reason: "pending tombstone cleanup bound to server_run_id='$t_run_id' db=$t_db does not match live server_run_id='$live_run_id' db=$live_db; preserving record and Redis untouched"
+            reason: "pending tombstone cleanup bound to db=$t_db does not match live db=$live_db; preserving record and Redis untouched"
         })
     }
 
     let dest_prefix = namespace_key_prefix(dest_id)
+    let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
+
+    // Tier 3: On Redis restart (changed `run_id`), authorize only if live committed marker matches
+    // `committed_ownership` AND (`target_endpoint` matches OR `source_binding.server_run_id` matches).
+    if t_run_id != live_run_id {
+        let same_endpoint = trec.target_endpoint == .Some(live_endpoint.clone())
+        let restart_authorized = match live_opt {
+            .Some(.Ok(ls)) => {
+                !ls.record.pending_commit
+                    && ls.record.to_ownership_marker().matches(trec.committed_ownership)
+                    && (same_endpoint || live_binding_matches_pre_restart(ls.record, t_run_id, t_db))
+            }
+            _ => false
+        }
+        if !restart_authorized {
+            return .Some(.DeferredDifferentTarget {
+                destination_identity: dest_id.clone()
+                reason: "pending tombstone cleanup bound to server_run_id='$t_run_id' db=$t_db does not match live server_run_id='$live_run_id' db=$live_db and live DB lacks matching committed ownership proof; preserving record and Redis untouched"
+            })
+        }
+    }
+
     if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
         return .Some(.RefusedOwnershipConflict {
             destination_identity: dest_id.clone()
             reason: "destination has ownership_lost marker during pending tombstone cleanup"
         })
     }
-    let live_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
     let .Some(.Ok(live_snap)) = live_opt else {
         return .Some(.RefusedOwnershipConflict {
             destination_identity: dest_id.clone()
@@ -1927,6 +2253,7 @@ pub fn reconcile_handoff_on_startup_bounded(
     defer client.close()
     redis_ping(mut client)?
     let live_run_id = redis_server_run_id(mut client)?
+    let live_endpoint = connection.canonical_endpoint()
 
     let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len() + fresh_names.len() + tombstone_names.len())
 
@@ -1939,6 +2266,7 @@ pub fn reconcile_handoff_on_startup_bounded(
             mut client,
             live_run_id,
             connection.db,
+            live_endpoint,
             max_journal_bytes,
         ) {
             .Ok(.Some(act)) => actions.push(act)
@@ -1964,6 +2292,7 @@ pub fn reconcile_handoff_on_startup_bounded(
             mut client,
             live_run_id,
             connection.db,
+            live_endpoint,
             max_journal_bytes,
         ) {
             .Ok(.Some(act)) => actions.push(act)
@@ -1989,6 +2318,7 @@ pub fn reconcile_handoff_on_startup_bounded(
             mut client,
             live_run_id,
             connection.db,
+            live_endpoint,
         ) {
             .Ok(.Some(act)) => actions.push(act)
             .Ok(.None) => ()

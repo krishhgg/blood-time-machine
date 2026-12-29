@@ -2,6 +2,7 @@ namespace btm.engine
 
 pub const FORK_REGISTRY_SCHEMA_VERSION: u32 = 1
 pub const FORK_BINDINGS_SCHEMA_VERSION: u32 = 1
+pub const FORK_BINDINGS_FILENAME: str = "bindings.json"
 
 /// Code materialization mode selected when restoring a checkpoint into a disposable fork.
 @derive(Copy, Eq, Show, std.Json)
@@ -293,25 +294,338 @@ pub fn list_fork_registry_records(
     out
 }
 
-/// Validates and canonicalizes `--dest <path>` BEFORE creating any directory or writing state.
+/// Validates that `candidate_dest` is strictly confined away from `/`, symlinks, the source Git
+/// repository & common dir, all configured live sources (including case-insensitive SQLite
+/// `-wal`/`-shm`/`-journal` companions), `state_root` internals (allowing ONLY a path strictly
+/// beneath `<state_root>/forks/` and case-insensitively disjoint from `<state_root>/forks/registry`
+/// and reserved internal directories), and all OTHER `Active` forks (excluding `exclude_fork_id`).
 ///
-/// Refuses exit `2` (`InvalidArgument` / `PreconditionFailed`) if `--dest`:
-/// - is empty, contains NUL/control bytes, or traverses/targets any symbolic link,
-/// - aliases, overlaps, or contains `/`, the source Git repository, Git common dir, or any
-///   configured source path (`sqlite` + companions, `uploads`, `job_queue`, `browser`),
-/// - aliases, overlaps, or contains `state_root` internals (allowing ONLY a fresh directory
-///   strictly beneath `<state_root>/forks/` and disjoint from `<state_root>/forks/registry`),
-/// - overlaps any currently active registered fork's `dest_root`, OR
-/// - already exists as a non-directory or non-empty directory.
-///
-/// Returns `(canonical_dest_root, preexisted_empty_dir)`.
-pub fn validate_custom_dest_path(
+/// Shared by `--dest` preflight, startup reconciliation, failure rollback, and `discard_fork`.
+pub fn validate_fork_dest_confinement(
+    config: ResolvedProjectConfig,
+    canonical_git_common_dir: str,
+    candidate_dest: str,
+    existing_forks: Vec<ForkRegistryRecord>,
+    exclude_fork_id: Option<str>,
+) -> str needs { std.sys.Fs } fails { Error } {
+    if candidate_dest.trim().is_empty() || !candidate_dest.starts_with("/") {
+        fail Error.InvalidArgument {
+            field: "dest"
+            reason: "fork destination '$candidate_dest' must be a non-empty absolute path"
+        }
+    }
+    if btm.adapter.workspace.has_untrusted_symlink_component(candidate_dest)
+        || btm.adapter.workspace.is_symlink_path(candidate_dest)
+    {
+        fail Error.InvalidArgument {
+            field: "dest"
+            reason: "fork destination '$candidate_dest' traverses or targets a symbolic link"
+        }
+    }
+
+    let canon_dest = canonicalize_on_disk_path(candidate_dest)
+    if canon_dest == "/" {
+        fail Error.InvalidArgument {
+            field: "dest"
+            reason: "fork destination cannot be the filesystem root '/'"
+        }
+    }
+    if paths_overlap_fs(canon_dest, config.canonical_repo_root) {
+        fail Error.PreconditionFailed {
+            reason: "fork destination '$canon_dest' cannot alias, overlap, or contain the Git working tree '${config.canonical_repo_root}'"
+        }
+    }
+    if !canonical_git_common_dir.is_empty() && paths_overlap_fs(canon_dest, canonical_git_common_dir) {
+        fail Error.PreconditionFailed {
+            reason: "fork destination '$canon_dest' cannot alias, overlap, or contain Git common directory '$canonical_git_common_dir'"
+        }
+    }
+
+    // State-root confinement (case-insensitive for reserved dirs like `forks/registry`, `store`, etc.):
+    // allow ONLY a directory strictly beneath `<state_root>/forks/` and disjoint from `registry`.
+    if paths_overlap_fs(canon_dest, config.state_root) || paths_overlap_ci(canon_dest, config.state_root) {
+        let forks_base = canonicalize_on_disk_path(forks_root_dir(config.state_root))
+        let registry_base = canonicalize_on_disk_path(fork_registry_dir(config.state_root))
+        let low_dest = ascii_lower(canon_dest)
+        let low_forks = ascii_lower(forks_base)
+        let low_forks_prefix = "$low_forks/"
+        let strictly_under_forks = low_dest.starts_with(low_forks_prefix) && low_dest != low_forks
+        let overlaps_reserved = paths_overlap_ci(canon_dest, registry_base)
+            || paths_overlap_ci(canon_dest, store_root_dir(config.state_root))
+            || paths_overlap_ci(canon_dest, engine_journals_dir(config.state_root))
+            || paths_overlap_ci(canon_dest, quiescence_root_dir(config.state_root))
+            || paths_overlap_ci(canon_dest, std.path.normalize(std.path.join(config.state_root, "adapters")))
+            || paths_overlap_ci(canon_dest, engine_state_file_path(config.state_root))
+        if !strictly_under_forks || overlaps_reserved {
+            fail Error.PreconditionFailed {
+                reason: "fork destination '$canon_dest' overlaps state_root '${config.state_root}' internals or reserved registry path; choose a path outside state_root or a fresh directory directly under '$forks_base/'"
+            }
+        }
+    }
+
+    if config.sqlite is .Some(sq) {
+        if paths_overlap_fs(canon_dest, sq.canonical_path)
+            || paths_overlap_ci(canon_dest, "${sq.canonical_path}-wal")
+            || paths_overlap_ci(canon_dest, "${sq.canonical_path}-shm")
+            || paths_overlap_ci(canon_dest, "${sq.canonical_path}-journal")
+        {
+            fail Error.PreconditionFailed {
+                reason: "fork destination '$canon_dest' cannot overlap configured sqlite.path '${sq.canonical_path}' or its WAL/SHM/journal companions"
+            }
+        }
+    }
+    if config.uploads is .Some(up) && paths_overlap_fs(canon_dest, up.canonical_path) {
+        fail Error.PreconditionFailed {
+            reason: "fork destination '$canon_dest' cannot overlap configured uploads.path '${up.canonical_path}'"
+        }
+    }
+    if config.job_queue is .Some(jq) && paths_overlap_fs(canon_dest, jq.canonical_path) {
+        fail Error.PreconditionFailed {
+            reason: "fork destination '$canon_dest' cannot overlap configured job_queue.path '${jq.canonical_path}'"
+        }
+    }
+    if config.browser is .Some(br)
+        && (paths_overlap_fs(canon_dest, br.canonical_input_path)
+            || paths_overlap_fs(canon_dest, br.storage_state_file_path))
+    {
+        fail Error.PreconditionFailed {
+            reason: "fork destination '$canon_dest' cannot overlap configured browser.storage_state_path '${br.storage_state_file_path}'"
+        }
+    }
+    for existing in existing_forks {
+        let same_fork = exclude_fork_id == .Some(existing.fork_id.value.clone())
+        if !same_fork && (existing.status is .Active) && paths_overlap_fs(canon_dest, existing.dest_root) {
+            fail Error.PreconditionFailed {
+                reason: "fork destination '$canon_dest' overlaps active fork '${existing.fork_id.value}' at '${existing.dest_root}'"
+            }
+        }
+    }
+
+    canon_dest
+}
+
+priv fn is_safe_single_sqlite_filename(name: str) -> bool {
+    if name.len() <= 7 || !name.ends_with(".sqlite") || name.len() > 80 {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok {
+            return false
+        }
+    }
+    !name.contains("..") && !name.starts_with(".")
+}
+
+/// Named domain layout specification validated by `validate_expected_fork_domain_layout`.
+pub struct ForkDomainLayoutCheck {
+    pub fork_id: bdev.contract.ForkId
+    pub dest_root: str
+    pub domain: str
+    pub destination_identity: str
+    pub domain_path: str
+    pub ownership: btm.core.OwnershipMarker
+}
+
+/// Strictly validates that a recorded fork domain entry (`PlannedForkDomainEntry` or
+/// `OwnedForkDomainRecord`) matches the exact canonical engine layout beneath `dest_root`,
+/// binds to `fork_id` and `destination_identity`, has no symlinks, and never overlaps any
+/// live source, `state_root` internal, or other Active fork.
+pub fn validate_expected_fork_domain_layout(
+    config: ResolvedProjectConfig,
+    canonical_git_common_dir: str,
+    spec: ForkDomainLayoutCheck,
+    existing_forks: Vec<ForkRegistryRecord>,
+    exclude_fork_id: Option<str>,
+) needs { std.sys.Fs } fails { Error } {
+    let fork_id = spec.fork_id
+    let dest_root = spec.dest_root
+    let domain = spec.domain
+    let destination_identity = spec.destination_identity
+    let domain_path = spec.domain_path
+    let ownership = spec.ownership
+    if !is_valid_fork_id_token(fork_id.value) {
+        fail Error.PreconditionFailed {
+            reason: "invalid fork_id '${fork_id.value}'"
+        }
+    }
+    if ownership.owner.fork_id != .Some(fork_id.clone()) {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' ownership fork_id does not match '${fork_id.value}'"
+        }
+    }
+    if ownership.resource_identity != destination_identity {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' ownership resource_identity '${ownership.resource_identity}' != '$destination_identity'"
+        }
+    }
+    if btm.adapter.workspace.has_untrusted_symlink_component(domain_path)
+        || btm.adapter.workspace.is_symlink_path(domain_path)
+    {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' path '$domain_path' traverses or targets a symbolic link"
+        }
+    }
+
+    let norm_dest = std.path.normalize(dest_root)
+    let norm_dom = std.path.normalize(domain_path)
+    let expected_id = match domain {
+        "workspace" => "wt:fork:${fork_id.value}"
+        "sqlite" => "sqlite:fork:${fork_id.value}"
+        "uploads" => "uploads:fork:${fork_id.value}"
+        "job_queue" => "jobqueue:fork:${fork_id.value}"
+        "browser" => "browser:fork:${fork_id.value}"
+        other => fail Error.PreconditionFailed {
+            reason: "unknown fork domain '$other'"
+        }
+    }
+    if destination_identity != expected_id {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' destination_identity '$destination_identity' != expected '$expected_id'"
+        }
+    }
+
+    let expected_path = match domain {
+        "workspace" => std.path.normalize(std.path.join(norm_dest, "workspace"))
+        "uploads" => std.path.normalize(std.path.join(norm_dest, "uploads"))
+        "job_queue" => std.path.normalize(std.path.join(norm_dest, "job_queue"))
+        "browser" => std.path.normalize(std.path.join(norm_dest, "browser"))
+        "sqlite" => {
+            let sq_dir = std.path.normalize(std.path.join(norm_dest, "sqlite"))
+            let sq_parent = match try std.path.parent(norm_dom) {
+                .Ok(p) => std.path.normalize(p)
+                .Err(_) => ""
+            }
+            let leaf = match std.path.file_name_view_in(std.path.host_flavor(), norm_dom) {
+                .Some(n) => n.to_owned()
+                .None => ""
+            }
+            if sq_parent != sq_dir || !is_safe_single_sqlite_filename(leaf) {
+                fail Error.PreconditionFailed {
+                    reason: "SQLite fork path '$norm_dom' is not a safe file directly under '$sq_dir'"
+                }
+            }
+            if config.sqlite is .Some(sq_cfg) {
+                let expected_file = "${sanitize_sqlite_filename_stem(sq_cfg.logical_name)}.sqlite"
+                if leaf != expected_file {
+                    fail Error.PreconditionFailed {
+                        reason: "SQLite fork filename '$leaf' does not match configured expected filename '$expected_file'"
+                    }
+                }
+            }
+            std.path.normalize(std.path.join(sq_dir, leaf))
+        }
+        other => fail Error.PreconditionFailed {
+            reason: "unknown fork domain '$other'"
+        }
+    }
+    if norm_dom != expected_path {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' path '$norm_dom' does not match expected layout '$expected_path'"
+        }
+    }
+    let canon_dom = canonicalize_on_disk_path(norm_dom)
+    let canon_exp = canonicalize_on_disk_path(expected_path)
+    if canon_dom != canon_exp {
+        fail Error.PreconditionFailed {
+            reason: "domain '$domain' canonical path '$canon_dom' diverges from expected '$canon_exp'"
+        }
+    }
+    let _ = validate_fork_dest_confinement(
+        config,
+        canonical_git_common_dir,
+        norm_dom,
+        existing_forks,
+        exclude_fork_id,
+    )?
+}
+
+/// Verifies that if `<dest_root>/bindings.json` exists on disk, it is a regular non-symlink file
+/// containing valid `ForkBindings` whose `fork_id` and `checkpoint_id` strictly match the target
+/// fork. Returns `true` if a verified owned `bindings.json` exists, `false` if absent, and FAILS
+/// CLOSED without touching the file if symlinked, unreadable, corrupt, or owned by another fork.
+pub fn verify_bindings_file_owned_if_present(
+    dest_root: str,
+    expected_fork_id: bdev.contract.ForkId,
+    expected_checkpoint_id: bdev.contract.CheckpointId,
+    fail_as_reconcile: bool,
+) -> bool needs { std.sys.Fs } fails { Error } {
+    let bindings_p = fork_bindings_file_path(dest_root)
+    if btm.adapter.workspace.has_untrusted_symlink_component(bindings_p)
+        || btm.adapter.workspace.is_symlink_path(bindings_p)
+    {
+        let msg = "refusing to touch bindings.json '$bindings_p': traverses or targets a symbolic link"
+        if fail_as_reconcile {
+            fail Error.ReconcileNeedsInspection { reason: msg }
+        }
+        fail Error.PreconditionFailed { reason: msg }
+    }
+    match try std.sys.Fs.lstat(bindings_p) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return false
+        .Err(err) => {
+            let msg = "failed stating bindings.json '$bindings_p': $err"
+            if fail_as_reconcile {
+                fail Error.ReconcileNeedsInspection { reason: msg }
+            }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+        .Ok(st) => {
+            if !(st.kind is .File) {
+                let msg = "refusing to delete non-regular bindings.json '$bindings_p'"
+                if fail_as_reconcile {
+                    fail Error.ReconcileNeedsInspection { reason: msg }
+                }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+        }
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(bindings_p)
+    let .Some(raw) = raw_opt else {
+        let msg = "refusing to delete unreadable bindings.json '$bindings_p'"
+        if fail_as_reconcile {
+            fail Error.ReconcileNeedsInspection { reason: msg }
+        }
+        fail Error.PreconditionFailed { reason: msg }
+    }
+    let parsed = match try std.json.decode<ForkBindings>(raw) {
+        .Ok(b) => b
+        .Err(_) => {
+            let msg = "refusing to delete foreign or corrupt bindings.json '$bindings_p'"
+            if fail_as_reconcile {
+                fail Error.ReconcileNeedsInspection { reason: msg }
+            }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+    }
+    if parsed.schema_version != FORK_BINDINGS_SCHEMA_VERSION
+        || parsed.fork_id != expected_fork_id
+        || parsed.checkpoint_id != expected_checkpoint_id
+    {
+        let msg = "refusing to delete bindings.json '$bindings_p': owned by fork '${parsed.fork_id.value}' / checkpoint '${parsed.checkpoint_id.value}', expected '${expected_fork_id.value}' / '${expected_checkpoint_id.value}'"
+        if fail_as_reconcile {
+            fail Error.ReconcileNeedsInspection { reason: msg }
+        }
+        fail Error.PreconditionFailed { reason: msg }
+    }
+    true
+}
+
+/// Validates syntax, symlink safety, and strict confinement for `--dest <path>` BEFORE
+/// checking whether the directory is already occupied. Used pre-reconcile when pending crash
+/// journals may still own an interrupted fork at `--dest`.
+pub fn validate_custom_dest_confinement_only(
     config: ResolvedProjectConfig,
     canonical_git_common_dir: str,
     cwd: str,
     raw_dest: str,
     existing_forks: Vec<ForkRegistryRecord>,
-) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+) -> str needs { std.sys.Fs } fails { Error } {
     if raw_dest.trim().is_empty() {
         fail Error.InvalidArgument {
             field: "dest"
@@ -340,7 +654,47 @@ pub fn validate_custom_dest_path(
             reason: "--dest path '$abs_raw' traverses or targets a symbolic link"
         }
     }
+    validate_fork_dest_confinement(
+        config,
+        canonical_git_common_dir,
+        abs_raw,
+        existing_forks,
+        .None,
+    )?
+}
 
+/// Validates and canonicalizes `--dest <path>` BEFORE creating any directory or writing state.
+///
+/// Refuses exit `2` (`InvalidArgument` / `PreconditionFailed`) if `--dest`:
+/// - is empty, contains NUL/control bytes, or traverses/targets any symbolic link,
+/// - aliases, overlaps, or contains `/`, the source Git repository, Git common dir, or any
+///   configured source path (`sqlite` + companions, `uploads`, `job_queue`, `browser`),
+/// - aliases, overlaps, or contains `state_root` internals (allowing ONLY a fresh directory
+///   strictly beneath `<state_root>/forks/` and disjoint from `<state_root>/forks/registry`),
+/// - overlaps any currently active registered fork's `dest_root`, OR
+/// - already exists as a non-directory or non-empty directory.
+///
+/// Returns `(canonical_dest_root, preexisted_empty_dir)`.
+pub fn validate_custom_dest_path(
+    config: ResolvedProjectConfig,
+    canonical_git_common_dir: str,
+    cwd: str,
+    raw_dest: str,
+    existing_forks: Vec<ForkRegistryRecord>,
+) -> (str, bool) needs { std.sys.Fs } fails { Error } {
+    let canon_dest = validate_custom_dest_confinement_only(
+        config,
+        canonical_git_common_dir,
+        cwd,
+        raw_dest,
+        existing_forks,
+    )?
+
+    let abs_raw = if raw_dest.starts_with("/") {
+        raw_dest.clone()
+    } else {
+        std.path.join(cwd, raw_dest)
+    }
     let preexisted_empty = match try std.sys.Fs.lstat(abs_raw) {
         .Ok(st) => {
             if st.kind is .Symlink {
@@ -371,75 +725,6 @@ pub fn validate_custom_dest_path(
         .Err(std.sys.IoError { kind: .NotFound, .. }) => false
         .Err(err) => fail Error.PreconditionFailed {
             reason: "failed stating --dest path '$abs_raw': $err"
-        }
-    }
-
-    let canon_dest = canonicalize_on_disk_path(abs_raw)
-    if canon_dest == "/" {
-        fail Error.InvalidArgument {
-            field: "dest"
-            reason: "--dest cannot be the filesystem root '/'"
-        }
-    }
-    if paths_overlap(canon_dest, config.canonical_repo_root) {
-        fail Error.PreconditionFailed {
-            reason: "--dest '$canon_dest' cannot alias, overlap, or contain the Git working tree '${config.canonical_repo_root}'"
-        }
-    }
-    if !canonical_git_common_dir.is_empty() && paths_overlap(canon_dest, canonical_git_common_dir) {
-        fail Error.PreconditionFailed {
-            reason: "--dest '$canon_dest' cannot alias, overlap, or contain Git common directory '$canonical_git_common_dir'"
-        }
-    }
-
-    // State-root confinement: allow ONLY a fresh directory strictly beneath `<state_root>/forks/`
-    // and strictly disjoint from `<state_root>/forks/registry`!
-    if paths_overlap(canon_dest, config.state_root) {
-        let forks_base = canonicalize_on_disk_path(forks_root_dir(config.state_root))
-        let registry_base = canonicalize_on_disk_path(fork_registry_dir(config.state_root))
-        let forks_prefix = "$forks_base/"
-        let strictly_under_forks = canon_dest.starts_with(forks_prefix) && canon_dest != forks_base
-        if !strictly_under_forks || paths_overlap(canon_dest, registry_base) {
-            fail Error.PreconditionFailed {
-                reason: "--dest '$canon_dest' overlaps state_root '${config.state_root}' internals; choose a path outside state_root or a fresh directory directly under '$forks_base/'"
-            }
-        }
-    }
-
-    if config.sqlite is .Some(sq) {
-        if paths_overlap(canon_dest, sq.canonical_path)
-            || paths_overlap(canon_dest, "${sq.canonical_path}-wal")
-            || paths_overlap(canon_dest, "${sq.canonical_path}-shm")
-            || paths_overlap(canon_dest, "${sq.canonical_path}-journal")
-        {
-            fail Error.PreconditionFailed {
-                reason: "--dest '$canon_dest' cannot overlap configured sqlite.path '${sq.canonical_path}'"
-            }
-        }
-    }
-    if config.uploads is .Some(up) && paths_overlap(canon_dest, up.canonical_path) {
-        fail Error.PreconditionFailed {
-            reason: "--dest '$canon_dest' cannot overlap configured uploads.path '${up.canonical_path}'"
-        }
-    }
-    if config.job_queue is .Some(jq) && paths_overlap(canon_dest, jq.canonical_path) {
-        fail Error.PreconditionFailed {
-            reason: "--dest '$canon_dest' cannot overlap configured job_queue.path '${jq.canonical_path}'"
-        }
-    }
-    if config.browser is .Some(br)
-        && (paths_overlap(canon_dest, br.canonical_input_path)
-            || paths_overlap(canon_dest, br.storage_state_file_path))
-    {
-        fail Error.PreconditionFailed {
-            reason: "--dest '$canon_dest' cannot overlap configured browser.storage_state_path '${br.storage_state_file_path}'"
-        }
-    }
-    for existing in existing_forks {
-        if existing.status is .Active && paths_overlap(canon_dest, existing.dest_root) {
-            fail Error.PreconditionFailed {
-                reason: "--dest '$canon_dest' overlaps active fork '${existing.fork_id.value}' at '${existing.dest_root}'"
-            }
         }
     }
 

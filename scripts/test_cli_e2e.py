@@ -1282,6 +1282,7 @@ def main() -> int:
             ("dest-uploads", restore_root / "uploads"),
             ("dest-symlink", sym_dest),
             ("dest-state-store", r_state / "store" / "bad"),
+            ("dest-registry-upper", r_state / "forks" / "REGISTRY"),
         ):
             proc_bd = run_bdev(
                 binary,
@@ -1302,6 +1303,67 @@ def main() -> int:
             env_bd = assert_valid_json_envelope(proc_bd.stdout, root_schema, d_lbl)
             assert env_bd["status"] == "error" and env_bd["ok"] is False
             checks += 1
+
+        # 7f-2. Huge integer probe expectation (`99999999999999999999`) returns clean exit 2 JSON envelope (zero trap!)
+        huge_cfg_path = restore_root / "huge-probe.project.json"
+        huge_cfg_doc = {
+            **r_cfg_doc,
+            "workspace": {"repo_root": str(r_repo)},
+            "lockfile_path": str(r_repo / "package-lock.json"),
+            "data_probes": [
+                {
+                    "probe_id": "p_huge",
+                    "domain": "sqlite",
+                    "target": "SELECT COUNT(*) FROM orders",
+                    "expected": "99999999999999999999",
+                }
+            ],
+        }
+        huge_cfg_path.write_text(json.dumps(huge_cfg_doc, indent=2), encoding="utf-8")
+        proc_shuge = run_bdev(
+            binary,
+            [
+                "save",
+                "huge-probe-scen",
+                "--config",
+                str(huge_cfg_path),
+                "--state-root",
+                str(r_state),
+                "--allow-untracked",
+                "allow_ok.txt",
+                "--json",
+            ],
+            restore_root,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_shuge.returncode == 0, f"save-huge-probe failed: {proc_shuge.stdout} {proc_shuge.stderr}"
+        huge_cp = assert_valid_json_envelope(proc_shuge.stdout, root_schema, "save-huge-probe")["correlation_ids"]["checkpoint_id"]
+        huge_dest = restore_root / "huge-probe-dest"
+        proc_rhuge = run_bdev(
+            binary,
+            [
+                "restore",
+                huge_cp,
+                "--config",
+                str(huge_cfg_path),
+                "--state-root",
+                str(r_state),
+                "--dest",
+                str(huge_dest),
+                "--json",
+            ],
+            restore_root,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_rhuge.returncode == 2 and proc_rhuge.stderr == "", (
+            f"huge-probe expected exit 2 JSON, got rc={proc_rhuge.returncode} stdout={proc_rhuge.stdout!r} stderr={proc_rhuge.stderr!r}"
+        )
+        env_rhuge = assert_valid_json_envelope(proc_rhuge.stdout, root_schema, "restore-huge-probe")
+        assert env_rhuge["errors"][0]["code"] == "PRECONDITION_FAILED"
+        assert not huge_dest.exists()
+        checks += 1
 
         # 7g. Schema drift refusal (ALTER TABLE on live SQLite -> --current-code fails exit 2 SCHEMA_DRIFT,
         #     zero leftover fork dir created!)

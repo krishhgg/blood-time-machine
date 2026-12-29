@@ -207,50 +207,223 @@ priv fn try_remove_empty_dir_safe(dir_path: str) needs { std.sys.Fs } {
     }
 }
 
-/// Removes ONLY engine-owned shell artifacts (`bindings.json`, empty `sqlite/` subdir, and
-/// empty `dest_root` when `!dest_root_existed`), NEVER blindly running `remove_tree` so any
-/// unexpected foreign file outside owned domains is preserved untouched.
+/// Collects non-existent ancestor directories strictly above `dest_root` (stopping at the
+/// first existing parent, `/`, `state_root`, or `<state_root>/forks`) in outermost-to-innermost
+/// order so rollback/reconcile removes ONLY newly created empty parent dirs for nested `--dest`.
+priv fn collect_missing_ancestor_dirs(
+    dest_root: str,
+    state_root: str,
+) -> Vec<str> needs { std.sys.Fs } {
+    let rev_missing: Vec<str> = []
+    let forks_dir = canonicalize_on_disk_path(forks_root_dir(state_root))
+    let sr_canon = canonicalize_on_disk_path(state_root)
+    let cur = std.path.normalize(dest_root)
+    loop {
+        let .Ok(parent_raw) = try std.path.parent(cur) else {
+            break
+        }
+        let parent = std.path.normalize(parent_raw)
+        if parent.is_empty() || parent == cur || parent == "/" {
+            break
+        }
+        if paths_overlap_ci(parent, sr_canon) && (parent == sr_canon || parent == forks_dir) {
+            break
+        }
+        if path_exists_any(parent) {
+            break
+        }
+        rev_missing.push(parent.clone())
+        cur = parent
+    }
+    let ordered: Vec<str> = []
+    let i = rev_missing.len()
+    while i > 0 {
+        i -= 1
+        ordered.push(rev_missing[i].clone())
+    }
+    ordered
+}
+
+/// Two-phase safe shell cleanup:
+/// 1. Preflight (zero deletions): verifies `dest_root` is not a symlink, verifies `bindings.json`
+///    (if present) strictly belongs to `(expected_fork_id, expected_checkpoint_id)`, verifies NO
+///    unexpected foreign entry exists in `dest_root`, and verifies `<dest_root>/sqlite` (if
+///    `had_sqlite_domain` and present) is an empty real directory. Fails closed immediately
+///    without deleting anything if any foreign file or non-empty directory remains!
+/// 2. Delete: removes verified owned `bindings.json`, atomic temp files, empty `sqlite/` (only
+///    when `had_sqlite_domain`), empty `dest_root` (only when `!dest_root_existed`), and newly
+///    created empty `created_dest_ancestors` (innermost first).
 priv fn cleanup_fork_root_shell_safe(
     dest_root: str,
     dest_root_existed: bool,
+    expected_fork_id: bdev.contract.ForkId,
+    expected_checkpoint_id: bdev.contract.CheckpointId,
+    had_sqlite_domain: bool,
+    created_dest_ancestors: Vec<str>,
+    fail_as_reconcile: bool,
 ) needs { std.sys.Fs } fails { Error } {
     if btm.adapter.workspace.has_untrusted_symlink_component(dest_root)
         || btm.adapter.workspace.is_symlink_path(dest_root)
     {
-        fail Error.ReconcileNeedsInspection {
-            reason: "fork dest_root '$dest_root' traverses or targets a symbolic link"
+        let msg = "fork dest_root '$dest_root' traverses or targets a symbolic link"
+        if fail_as_reconcile {
+            fail Error.ReconcileNeedsInspection { reason: msg }
         }
+        fail Error.PreconditionFailed { reason: msg }
     }
     if !path_exists_any(dest_root) {
+        if !dest_root_existed {
+            let idx = created_dest_ancestors.len()
+            while idx > 0 {
+                idx -= 1
+                try_remove_empty_dir_safe(created_dest_ancestors[idx])
+            }
+        }
         return
     }
-    let bindings_p = fork_bindings_file_path(dest_root)
-    if (try std.sys.Fs.lstat(bindings_p)) is .Ok(bst) && (bst.kind is .File) {
+
+    // Phase 1 (Preflight — zero mutations): verify bindings.json ownership + absence of foreign entries!
+    let bindings_owned = verify_bindings_file_owned_if_present(
+        dest_root,
+        expected_fork_id,
+        expected_checkpoint_id,
+        fail_as_reconcile,
+    )?
+
+    let entries = match try std.sys.Fs.list(dest_root) {
+        .Ok(es) => es
+        .Err(err) => {
+            let msg = "failed listing fork dest_root '$dest_root': $err"
+            if fail_as_reconcile {
+                fail Error.ReconcileNeedsInspection { reason: msg }
+            }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+    }
+    let owned_tmps: Vec<str> = []
+    let has_sqlite_dir = false
+    for e in entries {
+        if e.name == FORK_BINDINGS_FILENAME {
+            if !bindings_owned {
+                let msg = "unexpected unverified bindings.json in '$dest_root'"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+        } else if e.name == "sqlite" && had_sqlite_domain {
+            let sq_dir = std.path.normalize(std.path.join(dest_root, "sqlite"))
+            if btm.adapter.workspace.has_untrusted_symlink_component(sq_dir)
+                || btm.adapter.workspace.is_symlink_path(sq_dir)
+            {
+                let msg = "fork sqlite directory '$sq_dir' is a symbolic link; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            let sq_st = match try std.sys.Fs.lstat(sq_dir) {
+                .Ok(st) => st
+                .Err(err) => {
+                    let msg = "failed stating fork sqlite directory '$sq_dir': $err"
+                    if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                    fail Error.PreconditionFailed { reason: msg }
+                }
+            }
+            if !(sq_st.kind is .Dir) {
+                let msg = "fork sqlite path '$sq_dir' is not a directory; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            let sq_children = match try std.sys.Fs.list(sq_dir) {
+                .Ok(cs) => cs
+                .Err(err) => {
+                    let msg = "failed listing fork sqlite directory '$sq_dir': $err"
+                    if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                    fail Error.PreconditionFailed { reason: msg }
+                }
+            }
+            if !sq_children.is_empty() {
+                let msg = "fork sqlite directory '$sq_dir' still contains ${sq_children.len()} unexpected entry(s) (first: '${sq_children[0].name}'); preserving untouched for manual inspection"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+            has_sqlite_dir = true
+        } else if btm.store.parse_atomic_blood_tmp_leaf(e.name).is_some() {
+            let tmp_p = std.path.normalize(std.path.join(dest_root, e.name))
+            if (try std.sys.Fs.lstat(tmp_p)) is .Ok(tst) && (tst.kind is .File) && tst.nlink == 1 {
+                owned_tmps.push(tmp_p)
+            } else {
+                let msg = "unexpected non-regular or multi-linked temp entry '${e.name}' in '$dest_root'; preserving untouched"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.PreconditionFailed { reason: msg }
+            }
+        } else {
+            let msg = "fork dest_root '$dest_root' still contains unexpected entry '${e.name}'; preserving untouched for manual inspection"
+            if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+            fail Error.PreconditionFailed { reason: msg }
+        }
+    }
+
+    // Phase 2 (Verified deletions only):
+    if bindings_owned {
+        let bindings_p = fork_bindings_file_path(dest_root)
         match try std.sys.Fs.remove_os(std.path.OsPath.from_str(bindings_p)) {
             .Ok(_) => ()
             .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
-            .Err(err) => fail Error.DiscardFailed {
-                reason: "failed removing fork bindings file '$bindings_p': $err"
-                retryable: true
+            .Err(err) => {
+                let msg = "failed removing fork bindings file '$bindings_p': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
             }
         }
     }
-    if (try std.sys.Fs.list(dest_root)) is .Ok(entries) {
-        for e in entries {
-            if btm.store.parse_atomic_blood_tmp_leaf(e.name).is_some() {
-                let tmp_p = std.path.normalize(std.path.join(dest_root, e.name))
-                if (try std.sys.Fs.lstat(tmp_p)) is .Ok(tst) && (tst.kind is .File) && tst.nlink == 1 {
-                    match try std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_p)) {
-                        .Ok(_) => ()
-                        .Err(_) => ()
-                    }
-                }
+    for tmp_p in owned_tmps {
+        match try std.sys.Fs.remove_os(std.path.OsPath.from_str(tmp_p)) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing atomic temp file '$tmp_p': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
             }
         }
     }
-    try_remove_empty_dir_safe(std.path.normalize(std.path.join(dest_root, "sqlite")))
+    if has_sqlite_dir {
+        let sq_dir = std.path.normalize(std.path.join(dest_root, "sqlite"))
+        match try std.sys.Fs.remove(sq_dir) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing empty fork sqlite dir '$sq_dir': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+    }
     if !dest_root_existed {
-        try_remove_empty_dir_safe(dest_root)
+        match try std.sys.Fs.remove(dest_root) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => {
+                let msg = "failed removing empty fork dest_root '$dest_root': $err"
+                if fail_as_reconcile { fail Error.ReconcileNeedsInspection { reason: msg } }
+                fail Error.DiscardFailed { reason: msg, retryable: true }
+            }
+        }
+        let idx = created_dest_ancestors.len()
+        while idx > 0 {
+            idx -= 1
+            let anc = created_dest_ancestors[idx]
+            if btm.adapter.workspace.has_untrusted_symlink_component(anc)
+                || btm.adapter.workspace.is_symlink_path(anc)
+            {
+                break
+            }
+            match try std.sys.Fs.list(anc) {
+                .Ok(rem) if rem.is_empty() => match try std.sys.Fs.remove(anc) {
+                    .Ok(_) => ()
+                    .Err(_) => break
+                }
+                _ => break
+            }
+        }
     }
 }
 
@@ -290,7 +463,11 @@ priv fn describe_restore_refusal(domain: str, out: btm.core.RestoreOutcome) -> E
     }
 }
 
-priv fn parse_u64_decimal(s: str) -> Option<u64> {
+priv const U64_MAX_DIV_10: u64 = 1844674407370955161u64
+priv const U64_MAX_MOD_10: u64 = 5u64
+
+/// Overflow-safe unsigned decimal parser returning `.None` on non-digits or values > `u64::MAX`.
+pub fn parse_u64_decimal(s: str) -> Option<u64> {
     if s.is_empty() {
         return .None
     }
@@ -300,7 +477,11 @@ priv fn parse_u64_decimal(s: str) -> Option<u64> {
         if b < '0' || b > '9' {
             return .None
         }
-        acc = acc * 10u64 + (b - '0').to_u64()
+        let d = (b - '0').to_u64()
+        if acc > U64_MAX_DIV_10 || (acc == U64_MAX_DIV_10 && d > U64_MAX_MOD_10) {
+            return .None
+        }
+        acc = acc * 10u64 + d
     }
     .Some(acc)
 }
@@ -635,6 +816,313 @@ priv fn evaluate_sqlite_probe(
     }
 }
 
+priv fn is_valid_sha256_hex_64(raw: str) -> bool {
+    if raw.len() != 64 {
+        return false
+    }
+    for i in 0..64 {
+        let b = raw.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_subslice(haystack: Vec<u8>, needle: Vec<u8>) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let limit = haystack.len() - needle.len()
+    for start in 0..=limit {
+        let all_match = for j in 0..needle.len() {
+            if haystack[start + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_match {
+            return true
+        }
+    }
+    false
+}
+
+priv fn evaluate_file_probe(
+    base_dir: str,
+    probe: btm.core.DataProbeSpec,
+) -> DataProbeResult needs { std.sys.Fs } {
+    if !btm.core.is_safe_relative_artifact_path(probe.target) {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "unsafe_path"
+            passed: false
+            detail: "probe '${probe.probe_id}' target '${probe.target}' is not a safe relative path"
+        }
+    }
+    let full = std.path.normalize(std.path.join(base_dir, probe.target))
+    if btm.adapter.workspace.has_untrusted_symlink_component(full)
+        || btm.adapter.workspace.is_symlink_path(full)
+    {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: probe.expected.clone()
+            observed: "symlink_refused"
+            passed: false
+            detail: "probe '${probe.probe_id}' target '${probe.target}' traverses or targets a symbolic link"
+        }
+    }
+    let exists = path_exists_regular_file(full)
+    let exp = probe.expected
+
+    if exp == "present" || exp == "exists" {
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if exists { "exists" } else { "absent" }
+            passed: exists
+            detail: if exists {
+                "path '${probe.target}' in ${probe.domain} exists"
+            } else {
+                "path '${probe.target}' in ${probe.domain} does not exist"
+            }
+        }
+    }
+    if exp == "absent" {
+        let is_absent = !path_exists_any(full)
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if is_absent { "absent" } else { "present" }
+            passed: is_absent
+            detail: if is_absent {
+                "path '${probe.target}' in ${probe.domain} is absent as expected"
+            } else {
+                "path '${probe.target}' in ${probe.domain} exists (expected absent)"
+            }
+        }
+    }
+    if exp.starts_with("sha256:") {
+        let want_hex = exp[7..exp.len()].clone()
+        if !is_valid_sha256_hex_64(want_hex) {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' sha256 expectation '$exp' must be 'sha256:<64-hex>'"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $exp)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for sha256 probe"
+            }
+        }
+        let actual = btm.core.sha256_hex_digest(raw)
+        let want_norm = "sha256:${ascii_lower(want_hex)}"
+        let ok = actual == want_norm
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: actual.clone()
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} matched digest $want_norm"
+            } else {
+                "path '${probe.target}' in ${probe.domain} digest '$actual' != expected '$want_norm'"
+            }
+        }
+    }
+    if exp.starts_with("contains:") {
+        let needle_str = exp[9..exp.len()].clone()
+        if needle_str.is_empty() {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' contains expectation must be non-empty"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $exp)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for contains probe"
+            }
+        }
+        let ok = bytes_contains_subslice(raw, std.bytes.of_str(needle_str))
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if ok { "found" } else { "not_found" }
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} contained expected substring"
+            } else {
+                "path '${probe.target}' in ${probe.domain} did not contain expected substring"
+            }
+        }
+    }
+    if exp.starts_with("exact:") {
+        let want_text = exp[6..exp.len()].clone()
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected exact match)"
+            }
+        }
+        let raw = match try std.sys.Fs.read(full) {
+            .Ok(b) => b
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "read_failed"
+                passed: false
+                detail: "failed reading '${probe.target}' in ${probe.domain} for exact probe"
+            }
+        }
+        let ok = raw == std.bytes.of_str(want_text)
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: if ok { "matched" } else { "mismatch" }
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} matched exact content"
+            } else {
+                "path '${probe.target}' in ${probe.domain} did not match exact expected content"
+            }
+        }
+    }
+    if exp.starts_with("bytes:") {
+        let size_str = exp[6..exp.len()].clone()
+        let .Some(want_bytes) = parse_u64_decimal(size_str) else {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "invalid_expectation"
+                passed: false
+                detail: "probe '${probe.probe_id}' bytes expectation '$exp' is not a valid u64 byte length"
+            }
+        }
+        if !exists {
+            return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "absent"
+                passed: false
+                detail: "path '${probe.target}' in ${probe.domain} is absent (expected $want_bytes bytes)"
+            }
+        }
+        let actual_len = match try std.sys.Fs.lstat(full) {
+            .Ok(st) => st.len
+            .Err(_) => return DataProbeResult {
+                probe_id: probe.probe_id.clone()
+                domain: probe.domain.clone()
+                target: probe.target.clone()
+                expected: exp.clone()
+                observed: "stat_failed"
+                passed: false
+                detail: "failed stating '${probe.target}' in ${probe.domain}"
+            }
+        }
+        let ok = actual_len == want_bytes
+        return DataProbeResult {
+            probe_id: probe.probe_id.clone()
+            domain: probe.domain.clone()
+            target: probe.target.clone()
+            expected: exp.clone()
+            observed: "bytes:$actual_len"
+            passed: ok
+            detail: if ok {
+                "path '${probe.target}' in ${probe.domain} byte length $actual_len matched expected $want_bytes"
+            } else {
+                "path '${probe.target}' in ${probe.domain} byte length $actual_len != expected $want_bytes"
+            }
+        }
+    }
+
+    DataProbeResult {
+        probe_id: probe.probe_id.clone()
+        domain: probe.domain.clone()
+        target: probe.target.clone()
+        expected: exp.clone()
+        observed: "unsupported_expectation"
+        passed: false
+        detail: "unsupported ${probe.domain} probe expectation '$exp'; expected present, exists, absent, sha256:<64-hex>, contains:<text>, exact:<text>, or bytes:<u64>"
+    }
+}
+
 priv fn evaluate_data_probes(
     probes: Vec<btm.core.DataProbeSpec>,
     sqlite_dest_opt: Option<str>,
@@ -675,35 +1163,7 @@ priv fn evaluate_data_probes(
             } else {
                 workspace_path
             }
-            if !btm.core.is_safe_relative_artifact_path(probe.target) {
-                results.push(DataProbeResult {
-                    probe_id: probe.probe_id.clone()
-                    domain: probe.domain.clone()
-                    target: probe.target.clone()
-                    expected: probe.expected.clone()
-                    observed: "unsafe_path"
-                    passed: false
-                    detail: "probe '${probe.probe_id}' target '${probe.target}' is not a safe relative path"
-                })
-                continue
-            }
-            let full = std.path.normalize(std.path.join(base_dir, probe.target))
-            let exists = !btm.adapter.workspace.has_untrusted_symlink_component(full)
-                && path_exists_regular_file(full)
-            let ok = if probe.expected == "absent" { !exists } else { exists }
-            results.push(DataProbeResult {
-                probe_id: probe.probe_id.clone()
-                domain: probe.domain.clone()
-                target: probe.target.clone()
-                expected: probe.expected.clone()
-                observed: if exists { "exists" } else { "absent" }
-                passed: ok
-                detail: if ok {
-                    "path '${probe.target}' in ${probe.domain} satisfied expectation '${probe.expected}'"
-                } else {
-                    "path '${probe.target}' in ${probe.domain} did not satisfy expectation '${probe.expected}'"
-                }
-            })
+            results.push(evaluate_file_probe(base_dir, probe))
         } else {
             results.push(DataProbeResult {
                 probe_id: probe.probe_id.clone()
@@ -719,34 +1179,41 @@ priv fn evaluate_data_probes(
     results
 }
 
+priv enum RevisionMigrationLookup {
+    Declared { version: Option<str> }
+    ConfigAbsentInRevision
+}
+
 /// Reads an optional `migration_version` declared inside the materialized revision worktree's
-/// `btm.project.json` when the project config lives inside the repository.
+/// `btm.project.json` when the project config lives inside the repository, distinguishing a
+/// revision config that omits `migration_version` (`Declared { version: .None }`) from a
+/// revision where the config file does not exist (`ConfigAbsentInRevision`).
 priv fn read_revision_migration_version(
     cfg: ResolvedProjectConfig,
     materialized_ws_dir: str,
-) -> Option<str> needs { std.sys.Fs } {
+) -> RevisionMigrationLookup needs { std.sys.Fs } {
     let repo_prefix = "${cfg.canonical_repo_root}/"
     if !cfg.config_path.starts_with(repo_prefix) {
-        return .None
+        return .ConfigAbsentInRevision
     }
     let rel_cfg = cfg.config_path[repo_prefix.len()..cfg.config_path.len()].clone()
     if !btm.core.is_safe_relative_artifact_path(rel_cfg) {
-        return .None
+        return .ConfigAbsentInRevision
     }
     let rev_cfg_path = std.path.normalize(std.path.join(materialized_ws_dir, rel_cfg))
     if btm.adapter.workspace.has_untrusted_symlink_component(rev_cfg_path)
         || !path_exists_regular_file(rev_cfg_path)
     {
-        return .None
+        return .ConfigAbsentInRevision
     }
     let raw_opt: Option<str> = try std.sys.Fs.read_text(rev_cfg_path)
     let .Some(raw) = raw_opt else {
-        return .None
+        return .ConfigAbsentInRevision
     }
     if (try std.json.decode<ProjectConfigFile>(raw)) is .Ok(parsed) {
-        return parsed.migration_version
+        return .Declared { version: parsed.migration_version }
     }
-    .None
+    .ConfigAbsentInRevision
 }
 
 priv fn cleanup_fork_domains_with_handles(
@@ -905,6 +1372,9 @@ pub fn restore_checkpoint_with_hook(
     }
 
     // Validate custom `--dest` early (before touching state_root or creating any dir!).
+    // If prior crash journals exist, defer the "already exists and non-empty" occupancy check
+    // until after `reconcile_engine_on_startup` so retrying the same `--dest` after a mid-restore
+    // SIGKILL cleanly sweeps and reuses the interrupted destination.
     let canon_cwd = canonicalize_on_disk_path(req.cwd)
     if req.dest_override is .Some(raw_dest) {
         let pre_forks = if path_exists_any(fork_registry_dir(cfg.state_root)) {
@@ -912,7 +1382,15 @@ pub fn restore_checkpoint_with_hook(
         } else {
             []
         }
-        let _ = validate_custom_dest_path(cfg, git_common_dir, canon_cwd, raw_dest, pre_forks)?
+        let has_pending_journals = match try std.sys.Fs.list(engine_journals_dir(cfg.state_root)) {
+            .Ok(es) => !es.is_empty()
+            .Err(_) => false
+        }
+        if has_pending_journals {
+            let _ = validate_custom_dest_confinement_only(cfg, git_common_dir, canon_cwd, raw_dest, pre_forks)?
+        } else {
+            let _ = validate_custom_dest_path(cfg, git_common_dir, canon_cwd, raw_dest, pre_forks)?
+        }
     }
 
     // Fail closed with zero writes if `state_root` / `store` does not exist yet (no checkpoints saved).
@@ -967,7 +1445,7 @@ pub fn restore_checkpoint_with_hook(
                 generation: gen
             })?
         } catch {
-            err => fail Error.from_adapter("disk_store.reopen_post_reconcile", err)
+            err => fail Error.from_restore_adapter("disk_store.reopen_post_reconcile", err)
         }
     }
 
@@ -981,7 +1459,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "checkpoint '${cp_id.value}' is corrupt ('$artifact_id'): $reason"
                     }
-                    err => fail Error.from_adapter("store.get", err)
+                    err => fail Error.from_restore_adapter("store.get", err)
                 }
                 let .Some(found) = got else {
                     fail Error.NotFound {
@@ -995,7 +1473,7 @@ pub fn restore_checkpoint_with_hook(
                 let sc_id = try {
                     btm.core.derive_scenario_id(cfg.project_id, req.target)?
                 } catch {
-                    err => fail Error.from_adapter("derive_scenario_id", err)
+                    err => fail Error.from_restore_adapter("derive_scenario_id", err)
                 }
                 let got = try {
                     btm.core.CheckpointStore.resolve_latest(sc_id, cfg.target_identity)?
@@ -1003,7 +1481,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "checkpoint store corrupt while resolving scenario '${req.target}' ('$artifact_id'): $reason"
                     }
-                    err => fail Error.from_adapter("store.resolve_latest", err)
+                    err => fail Error.from_restore_adapter("store.resolve_latest", err)
                 }
                 let .Some(found) = got else {
                     fail Error.NotFound {
@@ -1175,14 +1653,14 @@ pub fn restore_checkpoint_with_hook(
                 let sq_desc_st = try {
                     btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
                 } catch {
-                    err => fail Error.from_adapter("sqlite.describe.init", err)
+                    err => fail Error.from_restore_adapter("sqlite.describe.init", err)
                 }
                 let sq_desc_h = std.sync.Shared.new_mutex(sq_desc_st)
                 let live_desc = provide { btm.adapter.sqlite.DbAdapter.Sqlite(move sq_desc_h) } {
                     try {
                         btm.core.DbAdapter.describe(sq_cfg.source_identity)?
                     } catch {
-                        err => fail Error.from_adapter("sqlite.describe", err)
+                        err => fail Error.from_restore_adapter("sqlite.describe", err)
                     }
                 }
                 let live_schema_fp = live_desc.schema_fingerprint
@@ -1247,7 +1725,7 @@ pub fn restore_checkpoint_with_hook(
         .None => try {
             btm.core.derive_scenario_id(cfg.project_id, manifest.label)?
         } catch {
-            err => fail Error.from_adapter("derive_scenario_id", err)
+            err => fail Error.from_restore_adapter("derive_scenario_id", err)
         }
     }
     let scenario_name = manifest.label.clone()
@@ -1366,6 +1844,12 @@ pub fn restore_checkpoint_with_hook(
         holder_id: lease_holder.clone()
     }
 
+    let created_dest_ancestors: Vec<str> = if !dest_root_existed {
+        collect_missing_ancestor_dirs(dest_root, cfg.state_root)
+    } else {
+        []
+    }
+
     // 8. Persist durable Restore OperationJournal BEFORE creating dest_root, acquiring lease, or
     //    restoring ANY domain so any crash or SIGKILL leaves exact cleanup instructions!
     let journal = OperationJournal {
@@ -1386,6 +1870,7 @@ pub fn restore_checkpoint_with_hook(
         fork_id: .Some(fork_id.clone())
         fork_dest_root: .Some(dest_root.clone())
         fork_dest_root_existed: dest_root_existed
+        created_dest_ancestors: created_dest_ancestors.clone()
         planned_fork_domains: planned_domains.clone()
         checkpoint_lease_id: .Some(lease_id.clone())
         checkpoint_lease_holder: .Some(lease_holder.clone())
@@ -1403,7 +1888,7 @@ pub fn restore_checkpoint_with_hook(
     let ws_st = try {
         btm.adapter.workspace.AdapterState.new(build_workspace_adapter_config(cfg, gen))?
     } catch {
-        err => fail Error.from_adapter("workspace.init", err)
+        err => fail Error.from_restore_adapter("workspace.init", err)
     }
     if ws_dest_opt is .Some((wd, wp)) {
         ws_st.register_explicit_path(wd.destination_identity, wp)
@@ -1416,7 +1901,7 @@ pub fn restore_checkpoint_with_hook(
             let st = try {
                 btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
             } catch {
-                err => fail Error.from_adapter("sqlite.init", err)
+                err => fail Error.from_restore_adapter("sqlite.init", err)
             }
             st.register_explicit_path(sd.destination_identity, sp)
             .Some(std.sync.Shared.new_mutex(st))
@@ -1430,7 +1915,7 @@ pub fn restore_checkpoint_with_hook(
             let st = try {
                 btm.adapter.fixtures.FixtureAdapterState.new_uploads(build_uploads_config(cfg, up_cfg, gen))?
             } catch {
-                err => fail Error.from_adapter("uploads.open", err)
+                err => fail Error.from_restore_adapter("uploads.open", err)
             }
             st.register_explicit_path(ud.destination_identity, up_p)
             .Some(std.sync.Shared.new_mutex(st))
@@ -1444,7 +1929,7 @@ pub fn restore_checkpoint_with_hook(
             let st = try {
                 btm.adapter.fixtures.FixtureAdapterState.new_job_queue(build_job_queue_config(cfg, jq_info, gen))?
             } catch {
-                err => fail Error.from_adapter("job_queue.open", err)
+                err => fail Error.from_restore_adapter("job_queue.open", err)
             }
             st.register_explicit_path(jd.destination_identity, jq_p)
             .Some(std.sync.Shared.new_mutex(st))
@@ -1460,7 +1945,7 @@ pub fn restore_checkpoint_with_hook(
                     build_browser_adapter_config(cfg, br_cfg, br_cfg.canonical_input_path, gen),
                 )?
             } catch {
-                err => fail Error.from_adapter("browser.init", err)
+                err => fail Error.from_restore_adapter("browser.init", err)
             }
             st.register_explicit_path(bd.destination_identity, br_p)
             .Some(std.sync.Shared.new_mutex(st))
@@ -1496,7 +1981,7 @@ pub fn restore_checkpoint_with_hook(
                     restore_store_fencing,
                 )?
             } catch {
-                err => fail Error.from_adapter("store.acquire_lease", err)
+                err => fail Error.from_restore_adapter("store.acquire_lease", err)
             }
         }
         lease_acquired = true
@@ -1526,7 +2011,7 @@ pub fn restore_checkpoint_with_hook(
                             btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                                 reason: "workspace artifact '$artifact_id' is corrupt: $reason"
                             }
-                            err => fail Error.from_adapter("store.materialize.workspace", err)
+                            err => fail Error.from_restore_adapter("store.materialize.workspace", err)
                         }
                     }
                     let ws_out = provide { btm.adapter.workspace.WorkspaceAdapter.Git(std.sync.Shared.share(ws_h)) } {
@@ -1540,7 +2025,7 @@ pub fn restore_checkpoint_with_hook(
                                 code_only: true
                             })?
                         } catch {
-                            err => fail Error.from_adapter("workspace.restore_disposable", err)
+                            err => fail Error.from_restore_adapter("workspace.restore_disposable", err)
                         }
                     }
                     if !(ws_out is .Restored { readiness, .. } && readiness.ready) {
@@ -1562,7 +2047,7 @@ pub fn restore_checkpoint_with_hook(
                             btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                                 reason: "materializing revision '$artifact_id' failed verification: $reason"
                             }
-                            err => fail Error.from_adapter("workspace.materialize_revision", err)
+                            err => fail Error.from_restore_adapter("workspace.materialize_revision", err)
                         }
                     }
                     if !(ws_out is .Restored { readiness, .. } && readiness.ready) {
@@ -1580,12 +2065,12 @@ pub fn restore_checkpoint_with_hook(
             }
         }
 
-        // For `--revision <rev>`, inspect declared revision's migration_version (if present in materialized tree).
+        // For `--revision <rev>`, inspect declared revision's migration_version (if present in materialized tree)
+        // and apply the EXACT same one-sided presence check as `--current-code` (P2.5)!
         let effective_configured_mig: Option<str> = if code_mode is .Revision {
-            let rev_mig_opt = read_revision_migration_version(cfg, workspace_path)
-            let rev_mig_check: Option<str> = match rev_mig_opt {
-                .Some(rm) => .Some(rm.clone())
-                .None => {
+            let rev_mig_check: Option<str> = match read_revision_migration_version(cfg, workspace_path) {
+                .Declared { version } => version
+                .ConfigAbsentInRevision => {
                     let cp_rev_opt: Option<str> = match manifest.code_identity {
                         .Some(ci) => .Some(ci.revision.clone())
                         .None => .None
@@ -1597,12 +2082,14 @@ pub fn restore_checkpoint_with_hook(
                     }
                 }
             }
-            if checkpoint_mig is .Some(cm) && rev_mig_check is .Some(rm) && cm != rm {
+            if (checkpoint_mig.is_some() || rev_mig_check.is_some()) && checkpoint_mig != rev_mig_check {
+                let cp_m_lbl = checkpoint_mig ?? "<none>"
+                let rev_m_lbl = rev_mig_check ?? "<none>"
                 fail Error.SchemaDrift {
-                    expected_schema: rm.clone()
-                    checkpoint_schema: cm.clone()
+                    expected_schema: rev_m_lbl.clone()
+                    checkpoint_schema: cp_m_lbl.clone()
                     basis: "declared_revision"
-                    reason: "migration_version mismatch under --revision '$code_revision' (basis=declared_revision): checkpoint migration_version='$cm' != revision migration_version='$rm'; re-run with --original-code or --allow-migrations (Phase 5A-1c)"
+                    reason: "migration_version mismatch under --revision '$code_revision' (basis=declared_revision): checkpoint migration_version='$cp_m_lbl' != revision migration_version='$rev_m_lbl'; re-run with --original-code or --allow-migrations (Phase 5A-1c)"
                 }
             }
             rev_mig_check
@@ -1628,7 +2115,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "SQLite artifact '$artifact_id' is corrupt: $reason"
                     }
-                    err => fail Error.from_adapter("store.materialize.sqlite", err)
+                    err => fail Error.from_restore_adapter("store.materialize.sqlite", err)
                 }
             }
             let sq_sentinel = btm.core.IsolationSentinel {
@@ -1650,7 +2137,7 @@ pub fn restore_checkpoint_with_hook(
                         allow_schema_migration: false
                     })?
                 } catch {
-                    err => fail Error.from_adapter("sqlite.restore_to_disposable", err)
+                    err => fail Error.from_restore_adapter("sqlite.restore_to_disposable", err)
                 }
             }
             let .Restored { readiness, sentinel_verified, .. } = sq_out else {
@@ -1692,7 +2179,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "uploads artifact '$artifact_id' is corrupt: $reason"
                     }
-                    err => fail Error.from_adapter("store.materialize.uploads", err)
+                    err => fail Error.from_restore_adapter("store.materialize.uploads", err)
                 }
             }
             let up_sentinel = btm.core.IsolationSentinel {
@@ -1715,7 +2202,7 @@ pub fn restore_checkpoint_with_hook(
                         sentinel: .Some(up_sentinel)
                     })?
                 } catch {
-                    err => fail Error.from_adapter("uploads.restore_fixture", err)
+                    err => fail Error.from_restore_adapter("uploads.restore_fixture", err)
                 }
             }
             let .Restored { readiness, sentinel_verified, .. } = up_out else {
@@ -1746,7 +2233,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "job_queue artifact '$artifact_id' is corrupt: $reason"
                     }
-                    err => fail Error.from_adapter("store.materialize.job_queue", err)
+                    err => fail Error.from_restore_adapter("store.materialize.job_queue", err)
                 }
             }
             let jq_sentinel = btm.core.IsolationSentinel {
@@ -1769,7 +2256,7 @@ pub fn restore_checkpoint_with_hook(
                         sentinel: .Some(jq_sentinel)
                     })?
                 } catch {
-                    err => fail Error.from_adapter("job_queue.restore_fixture", err)
+                    err => fail Error.from_restore_adapter("job_queue.restore_fixture", err)
                 }
             }
             let .Restored { readiness, sentinel_verified, .. } = jq_out else {
@@ -1801,7 +2288,7 @@ pub fn restore_checkpoint_with_hook(
                     btm.core.AdapterError.CorruptArtifact { artifact_id, reason } => fail Error.PreconditionFailed {
                         reason: "browser artifact '$artifact_id' is corrupt: $reason"
                     }
-                    err => fail Error.from_adapter("store.materialize.browser", err)
+                    err => fail Error.from_restore_adapter("store.materialize.browser", err)
                 }
             }
             let br_fence = make_fencing(br_cfg.source_profile_identity, gen, op_id)
@@ -1815,7 +2302,7 @@ pub fn restore_checkpoint_with_hook(
                         expected_source_profile: br_cfg.source_profile_identity.clone()
                     })?
                 } catch {
-                    err => fail Error.from_adapter("browser.restore_context", err)
+                    err => fail Error.from_restore_adapter("browser.restore_context", err)
                 }
                 let .Restored { readiness, .. } = br_out else {
                     fail describe_restore_refusal("browser", br_out)
@@ -1832,7 +2319,7 @@ pub fn restore_checkpoint_with_hook(
                         br_fence,
                     )?
                 } catch {
-                    err => fail Error.from_adapter("browser.verify_restored_record", err)
+                    err => fail Error.from_restore_adapter("browser.verify_restored_record", err)
                 }
             }
             if !br_check.verified {
@@ -1843,7 +2330,7 @@ pub fn restore_checkpoint_with_hook(
             let (_, disk_meta, _) = try {
                 btm.adapter.browser.read_managed_profile_from_disk(br_path)?
             } catch {
-                err => fail Error.from_adapter("browser.read_restored_meta", err)
+                err => fail Error.from_restore_adapter("browser.read_restored_meta", err)
             }
             if disk_meta.account_label.trim().is_empty() || disk_meta.current_route.trim().is_empty() {
                 fail Error.PreconditionFailed {
@@ -1969,7 +2456,15 @@ pub fn restore_checkpoint_with_hook(
                         jq_h_opt,
                         br_h_opt,
                     )
-                    let shell_clean = (try cleanup_fork_root_shell_safe(dest_root, dest_root_existed)).is_ok()
+                    let shell_clean = (try cleanup_fork_root_shell_safe(
+                        dest_root,
+                        dest_root_existed,
+                        fork_id,
+                        cp_id,
+                        sq_dest_opt.is_some(),
+                        created_dest_ancestors,
+                        false,
+                    )).is_ok()
                     if doms_clean && shell_clean {
                         match try retire_engine_journal(cfg.state_root, op_id) {
                             .Ok(_) => ()
@@ -2027,7 +2522,15 @@ pub fn restore_checkpoint_with_hook(
                 jq_h_opt,
                 br_h_opt,
             )
-            let shell_clean = (try cleanup_fork_root_shell_safe(dest_root, dest_root_existed)).is_ok()
+            let shell_clean = (try cleanup_fork_root_shell_safe(
+                dest_root,
+                dest_root_existed,
+                fork_id,
+                cp_id,
+                sq_dest_opt.is_some(),
+                created_dest_ancestors,
+                false,
+            )).is_ok()
             if doms_clean && shell_clean {
                 match try retire_engine_journal(cfg.state_root, op_id) {
                     .Ok(_) => ()
@@ -2141,10 +2644,9 @@ pub fn discard_fork(
     }
     if reg.target_identity != cfg.target_identity
         || reg.canonical_repo_root != cfg.canonical_repo_root
-        || paths_overlap(reg.dest_root, cfg.canonical_repo_root)
     {
         fail Error.PreconditionFailed {
-            reason: "fork registry record '${req.fork_id}' does not match project target/repo identity or overlaps live repo"
+            reason: "fork registry record '${req.fork_id}' does not match project target/repo identity"
         }
     }
     if reg.status is .Discarded {
@@ -2158,22 +2660,58 @@ pub fn discard_fork(
         }
     }
 
+    // Shared ownership & confinement preflight BEFORE touching ANY domain or bindings.json!
+    let existing_forks = list_fork_registry_records(cfg.state_root)?
+    let _ = validate_fork_dest_confinement(
+        cfg,
+        git_common_dir,
+        reg.dest_root,
+        existing_forks,
+        .Some(reg.fork_id.value.clone()),
+    )?
+    let had_sqlite_domain = false
+    let seen_doms: Set<str> = Set.new()
+    for dom in reg.owned_domains {
+        if !seen_doms.insert(dom.domain.clone()) {
+            fail Error.PreconditionFailed {
+                reason: "fork registry record '${reg.fork_id.value}' contains duplicate domain '${dom.domain}'"
+            }
+        }
+        validate_expected_fork_domain_layout(
+            cfg,
+            git_common_dir,
+            ForkDomainLayoutCheck {
+                fork_id: reg.fork_id.clone()
+                dest_root: reg.dest_root.clone()
+                domain: dom.domain.clone()
+                destination_identity: dom.destination_identity.clone()
+                domain_path: dom.path.clone()
+                ownership: dom.ownership.clone()
+            },
+            existing_forks,
+            .Some(reg.fork_id.value.clone()),
+        )?
+        if dom.domain == "sqlite" {
+            had_sqlite_domain = true
+        }
+    }
+    let _ = verify_bindings_file_owned_if_present(
+        reg.dest_root,
+        reg.fork_id,
+        reg.checkpoint_id,
+        false,
+    )?
+
     let cleaned_domains: Vec<str> = []
     let failures: Vec<str> = []
+    let has_non_retryable = false
     for dom in reg.owned_domains {
-        if btm.adapter.workspace.has_untrusted_symlink_component(dom.path)
-            || paths_overlap(dom.path, cfg.canonical_repo_root)
-            || dom.ownership.owner.fork_id != .Some(reg.fork_id.clone())
-        {
-            failures.push("${dom.domain}: unsafe path or mismatched fork_id")
-            continue
-        }
         let outcome_res: Result<btm.core.CleanupOutcome, Error> = match dom.domain {
             "workspace" => {
                 let st = try {
                     btm.adapter.workspace.AdapterState.new(build_workspace_adapter_config(cfg, gen))?
                 } catch {
-                    err => fail Error.from_adapter("discard.workspace.init", err)
+                    err => fail Error.from_discard_adapter("discard.workspace.init", err)
                 }
                 st.register_explicit_path(dom.destination_identity, dom.path)
                 let h = std.sync.Shared.new_mutex(st)
@@ -2184,19 +2722,20 @@ pub fn discard_fork(
                         mode: .DiscardOwnedFork
                     }) {
                         .Ok(o) => .Ok(o)
-                        .Err(err) => .Err(Error.from_adapter("discard.workspace.cleanup", err))
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.workspace.cleanup", err))
                     }
                 }
             }
             "sqlite" => {
                 let .Some(sq_cfg) = cfg.sqlite else {
+                    has_non_retryable = true
                     failures.push("sqlite: sqlite is not configured")
                     continue
                 }
                 let st = try {
                     btm.adapter.sqlite.AdapterState.new(build_sqlite_adapter_config(cfg, sq_cfg, gen))?
                 } catch {
-                    err => fail Error.from_adapter("discard.sqlite.init", err)
+                    err => fail Error.from_discard_adapter("discard.sqlite.init", err)
                 }
                 st.register_explicit_path(dom.destination_identity, dom.path)
                 let h = std.sync.Shared.new_mutex(st)
@@ -2207,19 +2746,20 @@ pub fn discard_fork(
                         mode: .DiscardOwnedFork
                     }) {
                         .Ok(o) => .Ok(o)
-                        .Err(err) => .Err(Error.from_adapter("discard.sqlite.cleanup", err))
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.sqlite.cleanup", err))
                     }
                 }
             }
             "uploads" => {
                 let .Some(up_cfg) = cfg.uploads else {
+                    has_non_retryable = true
                     failures.push("uploads: uploads is not configured")
                     continue
                 }
                 let st = try {
                     btm.adapter.fixtures.FixtureAdapterState.new_uploads(build_uploads_config(cfg, up_cfg, gen))?
                 } catch {
-                    err => fail Error.from_adapter("discard.uploads.init", err)
+                    err => fail Error.from_discard_adapter("discard.uploads.init", err)
                 }
                 st.register_explicit_path(dom.destination_identity, dom.path)
                 let h = std.sync.Shared.new_mutex(st)
@@ -2230,19 +2770,20 @@ pub fn discard_fork(
                         mode: .DiscardOwnedFork
                     }) {
                         .Ok(o) => .Ok(o)
-                        .Err(err) => .Err(Error.from_adapter("discard.uploads.cleanup", err))
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.uploads.cleanup", err))
                     }
                 }
             }
             "job_queue" => {
                 let .Some(jq_info) = jq_rt else {
+                    has_non_retryable = true
                     failures.push("job_queue: job_queue is not configured")
                     continue
                 }
                 let st = try {
                     btm.adapter.fixtures.FixtureAdapterState.new_job_queue(build_job_queue_config(cfg, jq_info, gen))?
                 } catch {
-                    err => fail Error.from_adapter("discard.job_queue.init", err)
+                    err => fail Error.from_discard_adapter("discard.job_queue.init", err)
                 }
                 st.register_explicit_path(dom.destination_identity, dom.path)
                 let h = std.sync.Shared.new_mutex(st)
@@ -2253,12 +2794,13 @@ pub fn discard_fork(
                         mode: .DiscardOwnedFork
                     }) {
                         .Ok(o) => .Ok(o)
-                        .Err(err) => .Err(Error.from_adapter("discard.job_queue.cleanup", err))
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.job_queue.cleanup", err))
                     }
                 }
             }
             "browser" => {
                 let .Some(br_cfg) = cfg.browser else {
+                    has_non_retryable = true
                     failures.push("browser: browser is not configured")
                     continue
                 }
@@ -2267,7 +2809,7 @@ pub fn discard_fork(
                         build_browser_adapter_config(cfg, br_cfg, br_cfg.canonical_input_path, gen),
                     )?
                 } catch {
-                    err => fail Error.from_adapter("discard.browser.init", err)
+                    err => fail Error.from_discard_adapter("discard.browser.init", err)
                 }
                 st.register_explicit_path(dom.destination_identity, dom.path)
                 let h = std.sync.Shared.new_mutex(st)
@@ -2278,11 +2820,12 @@ pub fn discard_fork(
                         mode: .DiscardOwnedFork
                     }) {
                         .Ok(o) => .Ok(o)
-                        .Err(err) => .Err(Error.from_adapter("discard.browser.cleanup", err))
+                        .Err(err) => .Err(Error.from_discard_adapter("discard.browser.cleanup", err))
                     }
                 }
             }
             other => {
+                has_non_retryable = true
                 failures.push("unknown domain '$other'")
                 continue
             }
@@ -2290,9 +2833,19 @@ pub fn discard_fork(
         match outcome_res {
             .Ok(outcome) => match check_cleanup_outcome_ok(dom.domain, dom.destination_identity, outcome) {
                 .Ok(_) => cleaned_domains.push(dom.domain.clone())
-                .Err(msg) => failures.push(msg)
+                .Err(msg) => {
+                    if !(outcome is .TransientFailure { .. }) {
+                        has_non_retryable = true
+                    }
+                    failures.push(msg)
+                }
             }
-            .Err(err) => failures.push("${dom.domain}: ${err.message()}")
+            .Err(err) => {
+                if !err.is_retryable() {
+                    has_non_retryable = true
+                }
+                failures.push("${dom.domain}: ${err.message()}")
+            }
         }
     }
 
@@ -2302,13 +2855,35 @@ pub fn discard_fork(
             failures.push("registry_update: ${perr.message()}")
         }
         let joined = std.text.join(failures, "; ")
+        if has_non_retryable {
+            fail Error.PreconditionFailed {
+                reason: "discard refused for fork '${reg.fork_id.value}' (requires operator inspection): $joined"
+            }
+        }
         fail Error.DiscardFailed {
             reason: "partial cleanup discarding fork '${reg.fork_id.value}': $joined"
             retryable: true
         }
     }
 
-    cleanup_fork_root_shell_safe(reg.dest_root, reg.dest_root_existed)?
+    if (try cleanup_fork_root_shell_safe(
+        reg.dest_root,
+        reg.dest_root_existed,
+        reg.fork_id,
+        reg.checkpoint_id,
+        had_sqlite_domain,
+        [],
+        false,
+    )) is .Err(shell_err) {
+        if !cleaned_domains.is_empty() {
+            let partial = ForkRegistryRecord { status: .PartialCleanup, ..reg.clone() }
+            match try persist_fork_registry_record(cfg.state_root, partial) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail shell_err
+    }
     let updated = ForkRegistryRecord { status: .Discarded, ..reg.clone() }
     let _ = persist_fork_registry_record(cfg.state_root, updated)?
 

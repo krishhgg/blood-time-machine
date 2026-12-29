@@ -441,8 +441,8 @@ priv fn reconcile_capture_staging_op(
 }
 
 priv fn reconcile_restore_disposable_op(
-    st: AdapterState,
-    bound: BoundOperationRecord,
+    mut st: AdapterState,
+    move bound: BoundOperationRecord,
 ) -> ReconcileAction needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     let .RestoreDisposable {
         destination_identity,
@@ -452,16 +452,18 @@ priv fn reconcile_restore_disposable_op(
         ownership,
         stage_dir_id,
         dest_dir_id,
+        dest_git_file_id,
         marker_file_id,
         move_to_dest_started,
-        ..
     } = bound.rec.kind.clone() else {
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: bound.rec.op_id.clone()
             reason: "expected RestoreDisposable journal variant"
         }
     }
-    let op_id = bound.rec.op_id.clone()
+    let cur_bound = move bound
+    let cur_move_started = move_to_dest_started
+    let op_id = cur_bound.rec.op_id.clone()
     if has_untrusted_symlink_component(dest_dir)
         || has_untrusted_symlink_component(stage_dir)
         || has_untrusted_symlink_component(marker_path)
@@ -470,8 +472,8 @@ priv fn reconcile_restore_disposable_op(
     {
         let _ = update_bound_op_journal(
             st.recovery_root_dir,
-            bound,
-            OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+            cur_bound,
+            OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
         )?
         return ReconcileAction {
             op_id
@@ -503,8 +505,8 @@ priv fn reconcile_restore_disposable_op(
         }
     }
 
-    let move_might_have_applied = move_to_dest_started
-        || (bound.rec.phase is .Swapped)
+    let move_might_have_applied = cur_move_started
+        || (cur_bound.rec.phase is .Swapped)
         || dest_dir_id.is_some()
 
     // If THIS operation already started or completed moving to `dest_dir` AND the marker is
@@ -524,7 +526,7 @@ priv fn reconcile_restore_disposable_op(
                     reason: "staging worktree '$stage_dir' is still registered after committed restore cleanup; retaining journal '$op_id'"
                 }
             }
-            remove_bound_op_journal(st.recovery_root_dir, bound)?
+            remove_bound_op_journal(st.recovery_root_dir, cur_bound)?
             return ReconcileAction {
                 op_id
                 resource_identity: destination_identity.clone()
@@ -536,6 +538,34 @@ priv fn reconcile_restore_disposable_op(
 
     let stage_present = path_present_or_dangling(stage_dir)
     let stage_was_registered = is_worktree_registered(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
+    let dest_present_pre = path_present_or_dangling(dest_dir)
+    let dest_reg_pre = is_worktree_registered(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
+    let dest_has_stage_inode = dest_present_pre
+        && (stage_dir_id is .Some(sid))
+        && (try stat_bound_dir_id(dest_dir)) == .Ok(sid)
+
+    // Empty-mount / missing-artifact deferral:
+    // If we previously proved `stage_dir` existed on disk (`stage_dir_id.is_some()`) and it is
+    // STILL registered in Git yet absent on disk (and NOT at `dest_dir` from a half-finished
+    // `git worktree move`), OR if we previously created `marker_path` (`marker_file_id.is_some()`)
+    // yet `marker_path` is now absent (e.g., an unmounted volume leaving an empty mount directory
+    // in place!), defer non-destructively WITHOUT unregistering `stage_dir` or dropping the
+    // journal so remounting cleans up `.btm-wt-stage-*` and the pending marker cleanly!
+    let stage_missing_under_mount = stage_dir_id.is_some()
+        && !stage_present
+        && stage_was_registered
+        && !dest_has_stage_inode
+    let marker_missing_under_mount = marker_file_id.is_some()
+        && !path_present_or_dangling(marker_path)
+        && (stage_was_registered || dest_reg_pre)
+    if stage_missing_under_mount || marker_missing_under_mount {
+        return ReconcileAction {
+            op_id
+            resource_identity: destination_identity.clone()
+            outcome: "deferred_unverified_destination"
+            detail: "recorded staging worktree or pending ownership marker for '$destination_identity' is absent on disk (possible empty mount point); retaining journal '$op_id' and preserving registrations untouched"
+        }
+    }
 
     // Uncommitted restore crash: remove orphaned `stage_dir` (including `locked initializing`
     // registrations even if directory was already deleted!) and remove `dest_dir` ONLY when we
@@ -548,15 +578,15 @@ priv fn reconcile_restore_disposable_op(
         } else {
             match stage_dir_id {
                 .Some(sid) => (try stat_bound_dir_id(stage_dir)) == .Ok(sid)
-                .None => (bound.rec.phase is .Prepared)
+                .None => (cur_bound.rec.phase is .Prepared)
                     && (stage_was_registered || path_present_or_dangling("$stage_dir/.git") || dir_is_empty_safe(stage_dir))
             }
         }
         if !stage_owned {
             let _ = update_bound_op_journal(
                 st.recovery_root_dir,
-                bound,
-                OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+                cur_bound,
+                OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
             )?
             return ReconcileAction {
                 op_id
@@ -565,7 +595,45 @@ priv fn reconcile_restore_disposable_op(
                 detail: "staging worktree '$stage_dir' identity does not match interrupted restore; preserving directory"
             }
         }
+        // Durably clear `move_to_dest_started: false` BEFORE removing `stage_dir` when
+        // `dest_dir` does NOT hold `stage_dir_id`: if a retry pass runs after `kill -9` between
+        // stage removal and marker/journal removal, clearing the flag first guarantees the retry
+        // can NEVER mistake a foreign absent registration at `dest_dir` for this operation's own!
+        if cur_move_started
+            && !dest_has_stage_inode
+            && !(cur_bound.rec.phase is .Swapped)
+            && dest_dir_id.is_none()
+        {
+            cur_bound = update_bound_op_journal(
+                st.recovery_root_dir,
+                cur_bound,
+                OperationJournalRecord {
+                    kind: .RestoreDisposable {
+                        destination_identity: destination_identity.clone()
+                        dest_dir: dest_dir.clone()
+                        marker_path: marker_path.clone()
+                        stage_dir: stage_dir.clone()
+                        ownership: ownership.clone()
+                        stage_dir_id
+                        dest_dir_id
+                        dest_git_file_id
+                        marker_file_id
+                        move_to_dest_started: false
+                    }
+                    ..cur_bound.rec.clone()
+                },
+            )?
+            cur_move_started = false
+            move_might_have_applied = false
+        }
         remove_git_worktree_force(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
+        if st.fault_point is .HardCrashReconcileRestoreAfterStageRemoval {
+            st.fault_point = .None
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "reconcile_restore.hard_crash_after_stage_removal"
+                reason: "simulated hard kill -9 after stage removal before marker/journal removal"
+            }
+        }
     }
 
     let readable_pending_marker_matches = match read_any_valid_marker(marker_path) {
@@ -580,7 +648,8 @@ priv fn reconcile_restore_disposable_op(
     let dest_owned_by_op = false
     if dest_present {
         // Note: `git worktree move` on the same filesystem preserves the directory inode, so
-        // `stage_dir_id` ALSO matches `dest_dir` even if crash happened immediately after move!
+        // `stage_dir_id` ALSO matches `dest_dir` even if crash happened immediately after move
+        // OR mid-move before Git updated worktree metadata!
         if !path_matches_any_dir_id(dest_dir, dest_dir_id, stage_dir_id) {
             // Check whether a concurrent foreign directory appeared at `dest_dir` causing
             // `git worktree move` to nest OUR `stage_dir` inside `dest_dir/<basename(stage_dir)>`.
@@ -604,8 +673,8 @@ priv fn reconcile_restore_disposable_op(
             } else {
                 let _ = update_bound_op_journal(
                     st.recovery_root_dir,
-                    bound,
-                    OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+                    cur_bound,
+                    OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
                 )?
                 return ReconcileAction {
                     op_id
@@ -663,8 +732,8 @@ priv fn reconcile_restore_disposable_op(
     ) {
         let _ = update_bound_op_journal(
             st.recovery_root_dir,
-            bound,
-            OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+            cur_bound,
+            OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
         )?
         return ReconcileAction {
             op_id
@@ -687,7 +756,7 @@ priv fn reconcile_restore_disposable_op(
     if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
         let _ = sync_dir_best_effort(p)
     }
-    remove_bound_op_journal(st.recovery_root_dir, bound)?
+    remove_bound_op_journal(st.recovery_root_dir, cur_bound)?
     ReconcileAction {
         op_id
         resource_identity: destination_identity.clone()
@@ -698,7 +767,7 @@ priv fn reconcile_restore_disposable_op(
 
 priv fn reconcile_handoff_disposable_op(
     mut st: AdapterState,
-    bound: BoundOperationRecord,
+    move bound: BoundOperationRecord,
 ) -> ReconcileAction needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     let .HandoffDisposable {
         destination_identity,
@@ -716,15 +785,17 @@ priv fn reconcile_handoff_disposable_op(
         stage_dir_id,
         rollback_marker_file_id,
         new_dir_id,
+        new_git_file_id,
         swap_to_dest_started,
-        ..
     } = bound.rec.kind.clone() else {
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: bound.rec.op_id.clone()
             reason: "expected HandoffDisposable journal variant"
         }
     }
-    let op_id = bound.rec.op_id.clone()
+    let cur_bound = move bound
+    let cur_swap_started = swap_to_dest_started
+    let op_id = cur_bound.rec.op_id.clone()
     if has_untrusted_symlink_component(dest_dir)
         || has_untrusted_symlink_component(stage_dir)
         || has_untrusted_symlink_component(rollback_dir)
@@ -736,8 +807,8 @@ priv fn reconcile_handoff_disposable_op(
     {
         let _ = update_bound_op_journal(
             st.recovery_root_dir,
-            bound,
-            OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+            cur_bound,
+            OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
         )?
         return ReconcileAction {
             op_id
@@ -820,7 +891,7 @@ priv fn reconcile_handoff_disposable_op(
         if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
             let _ = sync_dir_best_effort(p)
         }
-        remove_bound_op_journal(st.recovery_root_dir, bound)?
+        remove_bound_op_journal(st.recovery_root_dir, cur_bound)?
         return ReconcileAction {
             op_id
             resource_identity: destination_identity.clone()
@@ -838,8 +909,8 @@ priv fn reconcile_handoff_disposable_op(
     if !marker_is_prior {
         let _ = update_bound_op_journal(
             st.recovery_root_dir,
-            bound,
-            OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+            cur_bound,
+            OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
         )?
         return ReconcileAction {
             op_id
@@ -852,21 +923,25 @@ priv fn reconcile_handoff_disposable_op(
     // 1. Remove uncommitted replacement worktree if still at `stage_dir` (including locked init!).
     let stage_present = path_present_or_dangling(stage_dir)
     let stage_was_registered = is_worktree_registered(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
+    let dest_present_pre = path_present_or_dangling(dest_dir)
+    let dest_has_stage_inode = dest_present_pre
+        && (stage_dir_id is .Some(sid))
+        && (try stat_bound_dir_id(dest_dir)) == .Ok(sid)
     if stage_present || stage_was_registered {
         let stage_owned = if !stage_present {
             stage_was_registered
         } else {
             match stage_dir_id {
                 .Some(sid) => (try stat_bound_dir_id(stage_dir)) == .Ok(sid)
-                .None => (bound.rec.phase is .Prepared)
+                .None => (cur_bound.rec.phase is .Prepared)
                     && (stage_was_registered || path_present_or_dangling("$stage_dir/.git") || dir_is_empty_safe(stage_dir))
             }
         }
         if !stage_owned {
             let _ = update_bound_op_journal(
                 st.recovery_root_dir,
-                bound,
-                OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+                cur_bound,
+                OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
             )?
             return ReconcileAction {
                 op_id
@@ -874,6 +949,44 @@ priv fn reconcile_handoff_disposable_op(
                 outcome: "manual_conflict"
                 detail: "handoff staging worktree '$stage_dir' identity drifted; preserving both '$stage_dir' and '$rollback_dir'"
             }
+        }
+        // Durably clear `swap_to_dest_started: false` BEFORE removing `stage_dir` whenever
+        // `dest_dir` does NOT hold `stage_dir_id`: this guarantees that subsequent
+        // `reconcile_on_startup` passes (after `deferred_foreign_destination` or a mid-reconcile
+        // `kill -9`) can NEVER see `stage_dir` gone with `swap_to_dest_started: true` and delete
+        // a foreign absent worktree registration at `dest_dir`!
+        if cur_swap_started
+            && !dest_has_stage_inode
+            && !(cur_bound.rec.phase is .Swapped)
+            && new_dir_id.is_none()
+        {
+            cur_bound = update_bound_op_journal(
+                st.recovery_root_dir,
+                cur_bound,
+                OperationJournalRecord {
+                    kind: .HandoffDisposable {
+                        destination_identity: destination_identity.clone()
+                        dest_dir: dest_dir.clone()
+                        marker_path: marker_path.clone()
+                        stage_dir: stage_dir.clone()
+                        rollback_dir: rollback_dir.clone()
+                        rollback_wt: rollback_wt.clone()
+                        rollback_marker_path: rollback_marker_path.clone()
+                        prior_ownership: prior_ownership.clone()
+                        new_ownership: new_ownership.clone()
+                        prior_dir_id
+                        prior_marker_file_id
+                        prior_marker_sha256: prior_marker_sha256.clone()
+                        stage_dir_id
+                        rollback_marker_file_id
+                        new_dir_id
+                        new_git_file_id
+                        swap_to_dest_started: false
+                    }
+                    ..cur_bound.rec.clone()
+                },
+            )?
+            cur_swap_started = false
         }
         remove_git_worktree_force(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
     }
@@ -912,8 +1025,8 @@ priv fn reconcile_handoff_disposable_op(
             }
             let _ = update_bound_op_journal(
                 st.recovery_root_dir,
-                bound,
-                OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+                cur_bound,
+                OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
             )?
             return ReconcileAction {
                 op_id
@@ -925,7 +1038,7 @@ priv fn reconcile_handoff_disposable_op(
     } else if dest_reg {
         let rbk_holds_prior = path_present_or_dangling(rollback_wt)
             && (try stat_bound_dir_id(rollback_wt)) == .Ok(prior_dir_id)
-        let swap_owned_dest = (swap_to_dest_started || (bound.rec.phase is .Swapped) || new_dir_id.is_some())
+        let swap_owned_dest = (cur_swap_started || (cur_bound.rec.phase is .Swapped) || new_dir_id.is_some())
             && !stage_present
             && !stage_was_registered
         if dest_parent_exists && rbk_holds_prior && swap_owned_dest {
@@ -962,8 +1075,8 @@ priv fn reconcile_handoff_disposable_op(
     if (try stat_bound_dir_id(dest_dir)) != .Ok(prior_dir_id) {
         let _ = update_bound_op_journal(
             st.recovery_root_dir,
-            bound,
-            OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+            cur_bound,
+            OperationJournalRecord { phase: .ManualConflict, ..cur_bound.rec.clone() },
         )?
         return ReconcileAction {
             op_id
@@ -987,7 +1100,7 @@ priv fn reconcile_handoff_disposable_op(
     if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
         let _ = sync_dir_best_effort(p)
     }
-    remove_bound_op_journal(st.recovery_root_dir, bound)?
+    remove_bound_op_journal(st.recovery_root_dir, cur_bound)?
     ReconcileAction {
         op_id
         resource_identity: destination_identity.clone()
@@ -1075,11 +1188,11 @@ pub fn reconcile_on_startup(
             .CaptureStaging { .. } => try reconcile_capture_staging_op(st, bound)
             .RestoreDisposable { .. } => {
                 pruned = true
-                try reconcile_restore_disposable_op(st, bound)
+                try reconcile_restore_disposable_op(mut st, move bound)
             }
             .HandoffDisposable { .. } => {
                 pruned = true
-                try reconcile_handoff_disposable_op(mut st, bound)
+                try reconcile_handoff_disposable_op(mut st, move bound)
             }
         }
         match single_res {

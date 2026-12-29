@@ -1221,19 +1221,134 @@ pub struct CloneProbeRequest {
     pub expected_run_id: str
 }
 
-/// Bounded probe (<= 300ms connect/read/write) verifying whether `req.orig_endpoint` is STILL alive
-/// hosting a distinct Redis process with `req.expected_run_id` or `req.expected_server_id`.
-/// Returns `true` iff a distinct live Redis process still answers at `req.orig_endpoint` with the
-/// recorded server identity — proving the currently connected server is a copied-RDB/AOF clone!
+/// Three-state outcome of probing whether an original Redis endpoint is still alive
+/// hosting the server recorded in a recovery journal (copied-RDB/AOF clone guard).
+/// ONLY `.OriginalDefinitelyUnreachable` authorizes restart recovery on a different endpoint;
+/// BOTH `.OriginalStillAlive` and `.OriginalIndeterminate` fail closed (`DeferredDifferentTarget`).
+@derive(Eq, Show)
+pub enum CloneProbeOutcome {
+    /// Original endpoint answered with a distinct live Redis process carrying `expected_run_id`
+    /// or `expected_server_id`.
+    OriginalStillAlive { reason: str }
+    /// Deterministic evidence proves no distinct original server exists at `orig_endpoint`:
+    /// TCP/DNS failed deterministically (`ECONNREFUSED`, `EHOSTUNREACH`, `ENETUNREACH`,
+    /// `EADDRNOTAVAIL`, DNS NXDOMAIN/not-found), OR `orig_endpoint` is confirmed to be the exact
+    /// same running Redis process (`probe_run_id == live_run_id`), OR a healthy reachable Redis
+    /// server answered both `INFO server` and `GET __btm_registry__:server_identity` with
+    /// non-matching identity.
+    OriginalDefinitelyUnreachable
+    /// Probe could not prove the original is absent (connect/read/write timeout, paused/slow
+    /// server, Redis `BUSY`, `NOAUTH`/`WRONGPASS`, TLS failure, EOF/reset after TCP connect,
+    /// DNS temporary/server error, or unexpected protocol error). Caller MUST fail closed.
+    OriginalIndeterminate { reason: str }
+}
+
+priv fn parse_ip_literal_opt(host: str) -> Option<std.sys.IpAddr> {
+    let ip_opt: Option<std.sys.IpAddr> = try std.sys.IpAddr.parse(host)
+    ip_opt
+}
+
+priv fn is_deterministic_tcp_unreachable(err: std.sys.IoError) -> bool {
+    match err.kind {
+        .Other { code } =>
+            code == std.os.ECONNREFUSED
+                || code == std.os.EHOSTUNREACH
+                || code == std.os.ENETUNREACH
+                || code == std.os.EADDRNOTAVAIL
+        _ => false
+    }
+}
+
+priv enum TcpReachability {
+    ListenerReachable
+    DefinitelyUnreachable
+    Indeterminate { reason: str }
+}
+
+priv fn probe_tcp_reachability(
+    host: str,
+    port: u16,
+    timeout_ms: u64,
+) -> TcpReachability
+    needs { std.sys.Net, std.sys.Dns }
+{
+    let ips: Vec<std.sys.IpAddr> = []
+    if parse_ip_literal_opt(host) is .Some(ip) {
+        ips.push(ip)
+    } else {
+        match try std.sys.Dns.resolve(host) {
+            .Ok(addrs) => {
+                if addrs.is_empty() {
+                    return .DefinitelyUnreachable
+                }
+                for a in addrs {
+                    if parse_ip_literal_opt(a) is .Some(ip) {
+                        ips.push(ip)
+                    }
+                }
+                if ips.is_empty() {
+                    return .DefinitelyUnreachable
+                }
+            }
+            .Err(dns_err) => {
+                match dns_err {
+                    .NotFound { .. } => return .DefinitelyUnreachable
+                    _ => return .Indeterminate {
+                        reason: "DNS lookup for '$host' failed indeterminately ($dns_err)"
+                    }
+                }
+            }
+        }
+    }
+
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1000u64).to_i64()
+        nsec: ((timeout_ms % 1000u64) * 1_000_000u64).to_i64()
+    }
+    let indeterminate_reason: Option<str> = .None
+    for ip in ips {
+        match try std.sys.Net.connect(std.sys.SocketAddr.from_ip(ip, port), .Some(ts)) {
+            .Ok(fd) => {
+                std.sys.Net.close_quiet(move fd)
+                return .ListenerReachable
+            }
+            .Err(io_err) => {
+                if !is_deterministic_tcp_unreachable(io_err) && indeterminate_reason is .None {
+                    indeterminate_reason = .Some("TCP connect to '$host:$port' failed indeterminately ($io_err)")
+                }
+            }
+        }
+    }
+    match indeterminate_reason {
+        .Some(reason) => .Indeterminate { reason }
+        .None => .DefinitelyUnreachable
+    }
+}
+
+/// Strictly three-state bounded probe (<= 300ms connect/read/write) verifying whether
+/// `req.orig_endpoint` is still alive hosting the server recorded in a recovery journal.
+/// Fails closed (`.OriginalStillAlive` / `.OriginalIndeterminate`) on ANY timeout, `BUSY`,
+/// `NOAUTH`/`WRONGPASS`, TLS failure, or read/EOF error after TCP connect succeeds!
 pub fn probe_endpoint_still_holds_server(
     live_connection: ConnectionConfig,
     req: CloneProbeRequest,
-) -> bool
+) -> CloneProbeOutcome
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
     let .Some((host, port)) = parse_canonical_endpoint(req.orig_endpoint) else {
-        return false
+        return .OriginalIndeterminate {
+            reason: "original endpoint '${req.orig_endpoint}' is unparseable; failing closed"
+        }
     }
+    // Phase 1: Structured TCP/DNS reachability check (only deterministic unreachable authorizes recovery).
+    match probe_tcp_reachability(host, port, 300u64) {
+        .DefinitelyUnreachable => return .OriginalDefinitelyUnreachable
+        .Indeterminate { reason } => return .OriginalIndeterminate { reason }
+        .ListenerReachable => ()
+    }
+    // Phase 2: A TCP listener IS accepting connections at `orig_endpoint`.
+    // Any handshake, auth (`NOAUTH`/`WRONGPASS`), `BUSY`, timeout, TLS, or EOF/read failure from
+    // here onward MUST return `.OriginalIndeterminate` (fail closed!).
     let probe_cfg = ConnectionConfig {
         host
         port
@@ -1242,24 +1357,42 @@ pub fn probe_endpoint_still_holds_server(
         write_timeout_ms: 300
         ..live_connection.clone()
     }
-    let .Ok(pclient) = try connect_redis(probe_cfg) else {
-        return false
+    let pclient = match try connect_redis(probe_cfg) {
+        .Ok(c) => c
+        .Err(err) => return .OriginalIndeterminate {
+            reason: "live TCP listener at '${req.orig_endpoint}' failed Redis handshake/auth ($err); failing closed"
+        }
     }
     defer pclient.close()
-    let probe_run_id = try redis_server_run_id(mut pclient)
-    if probe_run_id is .Ok(prid) {
-        // Reaching the exact same running process via a hostname alias is NOT a clone.
-        if prid == req.live_run_id {
-            return false
-        }
-        if prid == req.expected_run_id {
-            return true
+    let prid = match try redis_server_run_id(mut pclient) {
+        .Ok(rid) => rid
+        .Err(err) => return .OriginalIndeterminate {
+            reason: "live listener at '${req.orig_endpoint}' failed INFO server ($err); failing closed"
         }
     }
-    if (try read_redis_server_identity(mut pclient)) is .Ok(.Some(psid)) && psid == req.expected_server_id {
-        return true
+    // Reaching the exact same running process via a hostname alias is NOT a clone.
+    if prid == req.live_run_id {
+        return .OriginalDefinitelyUnreachable
     }
-    false
+    if prid == req.expected_run_id {
+        return .OriginalStillAlive {
+            reason: "original endpoint '${req.orig_endpoint}' is still alive with matching run_id='$prid'"
+        }
+    }
+    match try read_redis_server_identity(mut pclient) {
+        .Ok(.Some(psid)) => {
+            if psid == req.expected_server_id {
+                return .OriginalStillAlive {
+                    reason: "original endpoint '${req.orig_endpoint}' is still alive with matching server_id='$psid'"
+                }
+            }
+            .OriginalDefinitelyUnreachable
+        }
+        .Ok(.None) => .OriginalDefinitelyUnreachable
+        .Err(err) => .OriginalIndeterminate {
+            reason: "live listener at '${req.orig_endpoint}' failed reading server_identity ($err); failing closed"
+        }
+    }
 }
 
 /// Classification of whether an on-disk recovery journal binds the currently connected Redis
@@ -1272,7 +1405,8 @@ priv enum TargetBindingVerdict {
     /// endpoint is not still alive holding this server.
     RestartedSameServer
     /// Different logical DB, missing/mismatched persistent `server_id` (including a fresh
-    /// replacement server at the exact same `host:port`), or copied-RDB clone detected.
+    /// replacement server at the exact same `host:port`), or copied-RDB clone detected /
+    /// indeterminate probe.
     DifferentTarget { reason: str }
     /// Journal omits required `(server_id, server_run_id, redis_db, target_endpoint)` binding.
     MissingRequiredBinding { reason: str }
@@ -1286,7 +1420,7 @@ priv fn verify_journal_target_binding(
     live_connection: ConnectionConfig,
     live_server_id: Option<str>,
     live_run_id: str,
-    mut clone_cache: Map<str, bool>,
+    mut clone_cache: Map<str, CloneProbeOutcome>,
 ) -> TargetBindingVerdict
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
@@ -1322,13 +1456,13 @@ priv fn verify_journal_target_binding(
         return .ExactLiveMatch
     }
     // Rule 5: Same persistent server_id, different run_id (restart OR copied-RDB/AOF clone).
-    // If endpoint changed, probe the recorded original endpoint (<= 300ms) to ensure the original
-    // server is NOT still alive there!
+    // If endpoint changed, probe the recorded original endpoint (<= 300ms) with strict
+    // three-state fail-closed semantics!
     let live_ep = live_connection.canonical_endpoint()
     if j_ep != live_ep {
         let cache_key = "$j_ep|$j_sid|$j_rid"
-        let cached_opt: Option<bool> = try clone_cache.get(cache_key)
-        let orig_alive = match cached_opt {
+        let cached_opt: Option<CloneProbeOutcome> = try clone_cache.get(cache_key)
+        let probe_outcome = match cached_opt {
             .Some(v) => v
             .None => {
                 let res = probe_endpoint_still_holds_server(
@@ -1340,13 +1474,17 @@ priv fn verify_journal_target_binding(
                         expected_run_id: j_rid.clone()
                     },
                 )
-                clone_cache.insert(cache_key, res)
+                clone_cache.insert(cache_key, res.clone())
                 res
             }
         }
-        if orig_alive {
-            return .DifferentTarget {
-                reason: "copied-RDB clone detected: original endpoint '$j_ep' is still alive holding server_id='$j_sid'/run_id='$j_rid' while connected to '$live_ep'; preserving record and clone Redis untouched"
+        match probe_outcome {
+            .OriginalDefinitelyUnreachable => ()
+            .OriginalStillAlive { reason } => return .DifferentTarget {
+                reason: "copied-RDB clone detected ($reason) while connected to '$live_ep'; preserving record and clone Redis untouched"
+            }
+            .OriginalIndeterminate { reason } => return .DifferentTarget {
+                reason: "copied-RDB clone guard indeterminate ($reason) while connected to '$live_ep'; failing closed and preserving record and Redis untouched"
             }
         }
     }
@@ -1443,7 +1581,7 @@ pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
 ) -> CleanupRecoveryCheck
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
 {
-    let clone_cache: Map<str, bool> = Map.new()
+    let clone_cache: Map<str, CloneProbeOutcome> = Map.new()
 
     let j_exists = match try std.sys.Fs.exists(guard.jpath) {
         .Ok(b) => b
@@ -1890,7 +2028,7 @@ priv fn reconcile_single_handoff_journal(
     live_server_id: Option<str>,
     live_run_id: str,
     max_journal_bytes: u64,
-    mut clone_cache: Map<str, bool>,
+    mut clone_cache: Map<str, CloneProbeOutcome>,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { btm.core.AdapterError }
@@ -2151,7 +2289,7 @@ priv fn reconcile_single_fresh_restore_journal(
     live_server_id: Option<str>,
     live_run_id: str,
     max_journal_bytes: u64,
-    mut clone_cache: Map<str, bool>,
+    mut clone_cache: Map<str, CloneProbeOutcome>,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { btm.core.AdapterError }
@@ -2325,7 +2463,7 @@ priv fn reconcile_single_tombstone_cleanup(
     connection: ConnectionConfig,
     live_server_id: Option<str>,
     live_run_id: str,
-    mut clone_cache: Map<str, bool>,
+    mut clone_cache: Map<str, CloneProbeOutcome>,
 ) -> Option<HandoffReconcileAction>
     needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots }
     fails { btm.core.AdapterError }
@@ -2474,7 +2612,7 @@ pub fn reconcile_handoff_on_startup_bounded(
     redis_ping(mut client)?
     let live_run_id = redis_server_run_id(mut client)?
     let live_server_id = read_redis_server_identity(mut client)?
-    let clone_cache: Map<str, bool> = Map.new()
+    let clone_cache: Map<str, CloneProbeOutcome> = Map.new()
 
     let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len() + fresh_names.len() + tombstone_names.len())
 

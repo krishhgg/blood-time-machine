@@ -9455,7 +9455,7 @@ test "redis7: copied-RDB clone probe detects live original server and allows unr
         }
 
         // 1. Clone process (`clone_run_id != live_run_id`) probing live original endpoint carrying
-        //    matching `live_sid` & `live_run_id`: MUST return `true` (clone detected -> DEFER)!
+        //    matching `live_sid` & `live_run_id`: MUST return `OriginalStillAlive` (clone detected -> DEFER)!
         let clone_run_id = "clone_redis_run_id_000000000000000000000"
         assert probe_endpoint_still_holds_server(
             cfg,
@@ -9465,10 +9465,10 @@ test "redis7: copied-RDB clone probe detects live original server and allows unr
                 expected_server_id: live_sid.clone()
                 expected_run_id: live_run_id.clone()
             },
-        )
+        ) is .OriginalStillAlive { .. }
 
         // 2. Original restarted at `cfg.canonical_endpoint()` (different run_id from journal's
-        //    `old_run_id`, SAME persistent `live_sid`) while clone probes it: STILL returns `true`!
+        //    `old_run_id`, SAME persistent `live_sid`) while clone probes it: STILL `OriginalStillAlive`!
         assert probe_endpoint_still_holds_server(
             cfg,
             CloneProbeRequest {
@@ -9477,10 +9477,10 @@ test "redis7: copied-RDB clone probe detects live original server and allows unr
                 expected_server_id: live_sid.clone()
                 expected_run_id: "older_pre_restart_run_id_000000000000000"
             },
-        )
+        ) is .OriginalStillAlive { .. }
 
-        // 3. Same running process reached via alias (`probe_run_id == live_run_id`): returns `false`!
-        assert !probe_endpoint_still_holds_server(
+        // 3. Same running process reached via alias (`probe_run_id == live_run_id`): `OriginalDefinitelyUnreachable`!
+        assert probe_endpoint_still_holds_server(
             cfg,
             CloneProbeRequest {
                 orig_endpoint: cfg.canonical_endpoint()
@@ -9488,10 +9488,10 @@ test "redis7: copied-RDB clone probe detects live original server and allows unr
                 expected_server_id: live_sid.clone()
                 expected_run_id: "older_pre_restart_run_id_000000000000000"
             },
-        )
+        ) is .OriginalDefinitelyUnreachable
 
-        // 4. Unreachable dead old ephemeral port / invalid host: returns `false` within <= 300ms!
-        assert !probe_endpoint_still_holds_server(
+        // 4. Unreachable dead old ephemeral port / invalid host (NXDOMAIN): `OriginalDefinitelyUnreachable`!
+        assert probe_endpoint_still_holds_server(
             cfg,
             CloneProbeRequest {
                 orig_endpoint: "other-redis.invalid:6379"
@@ -9499,7 +9499,7 @@ test "redis7: copied-RDB clone probe detects live original server and allows unr
                 expected_server_id: live_sid.clone()
                 expected_run_id: live_run_id
             },
-        )
+        ) is .OriginalDefinitelyUnreachable
     }
 }
 
@@ -9663,6 +9663,332 @@ test "redis7: pre-claim fresh restore and pre-transition handoff after prior res
         {
             let c = require_real_redis(cfg)?
             defer c.close()
+            assert read_redis_server_identity(mut c)?.is_none()
+        }
+    }
+}
+
+// ============================================================================
+// 53. Round 4 P1: Post-Claim Reply Drop & Post-ServerIdChanged-Retry Reply Drop
+//     Preserve Fresh-Restore Journal for Clean Startup Rollback to DBSIZE == 0
+// ============================================================================
+
+test "redis7: post-claim reply drop preserves fresh-restore journal directly and after ServerIdChanged retry" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let base_cfg = test_redis_config(.Resp3)?
+        // Dedicated logical Redis DB (14) so SERVER_IDENTITY_KEY rotation & DBSIZE checks are isolated.
+        let cfg = ConnectionConfig { db: 14u32, ..base_cfg }
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:r4_p1:$nonce:src"
+        let fork_direct = "redis:btmtest:r4_p1:$nonce:fork_direct"
+        let fork_retry = "redis:btmtest:r4_p1:$nonce:fork_retry"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_direct)
+        defer cleanup_test_prefix(cfg, fork_retry)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-r4-p1-")?
+        defer tmp.close_quiet()
+
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:1").view_of(), "v1_val")?
+        }
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-r4p1"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        let captured_at: u64 = 1_735_510_000_000
+        let cp_id = bdev.contract.CheckpointId { value: "cp_rd_r4p1_0001" }
+        let owner_1 = mk_owner("owner_r4_p1", "run_r4_p1_01", .Some("fk_r4_p1_0001"))
+        let f2 = mk_fence(src_ns, 2, "holder_r4p1")
+        let dest_direct = mk_dest(.RedisNamespace, fork_direct, src_ns, owner_1, 2)
+        let dest_retry = mk_dest(.RedisNamespace, fork_retry, src_ns, owner_1, 2)
+
+        let l1 = std.sync.Shared.share(adapter_h)
+        let mat = provide { RedisServiceAdapter(move l1) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-r4p1", kind: .Redis,
+                source_namespace: src_ns.clone(),
+                staging_destination: mk_dest(.StagingDir, "stage:r4p1:$nonce", src_ns, owner_1, 2),
+                fencing: f2.clone(), captured_at_ms: captured_at, required: true
+            })? else { std.test.fail_msg("expected Captured"); return }
+            materialize_staged(tmp.path(), cp_id, artifact, "lease_r4p1", 2)?
+        }
+
+        // Case 1: Direct reply drop AFTER `LUA_CLAIM_FRESH_NAMESPACE` succeeded in Redis!
+        // Journal MUST remain intact on disk so `reconcile_handoff_on_startup` cleanly rolls back!
+        std.sync.Shared.with_mutex(adapter_h) { mut st =>
+            st.restore_fault_inject = .SimulateClaimReplyDrop
+        }
+        let l2 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l2) } {
+            assert (try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-r4p1", kind: .Redis,
+                materialized: mat.clone(), destination: dest_direct.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 20
+            })) is .Err(.Unavailable { .. })
+        }
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_direct)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let .Some(.Ok(rec)) = read_live_ownership_record(mut c, namespace_key_prefix(fork_direct).view_of())? else {
+                std.test.fail_msg("expected live pending_commit marker after post-claim reply drop"); return
+            }
+            assert rec.pending_commit
+        }
+
+        let acts_1 = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_1 == [.RolledBackFreshRestore { destination_identity: fork_direct.clone() }]
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_direct)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(fork_direct).view_of())?.is_empty()
+            assert !registry_is_member(mut c, namespace_key_prefix(fork_direct).view_of())?
+            assert read_redis_server_identity(mut c)?.is_none()
+        }
+
+        // Case 2: Reply drop AFTER a `.ServerIdChanged` retry!
+        // Attempt 0 gets `.ServerIdChanged`, updates the on-disk journal to the rotated server_id,
+        // attempt 1 claims Redis, and the reply drops -> journal MUST remain intact with the
+        // rotated server_id so `reconcile_handoff_on_startup` cleanly rolls back to zero BTM keys!
+        std.sync.Shared.with_mutex(adapter_h) { mut st =>
+            st.restore_fault_inject = .RotateServerIdBeforeClaimAndDropReply
+        }
+        let l3 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l3) } {
+            assert (try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-r4p1", kind: .Redis,
+                materialized: mat.clone(), destination: dest_retry.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 40
+            })) is .Err(.Unavailable { .. })
+        }
+        assert has_pending_fresh_restore_journal(tmp.path(), fork_retry)?
+        let j_retry = read_fresh_restore_journal_file(fresh_restore_journal_path(tmp.path(), fork_retry))?
+        assert j_retry.server_id == .Some("bsrv_rotated_before_claim_00000000000001")
+
+        let acts_2 = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_2 == [.RolledBackFreshRestore { destination_identity: fork_retry.clone() }]
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_retry)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(fork_retry).view_of())?.is_empty()
+            assert !registry_is_member(mut c, namespace_key_prefix(fork_retry).view_of())?
+            assert read_redis_server_identity(mut c)?.is_none()
+        }
+
+        // Verify subsequent fresh restore + cleanup succeed cleanly on BOTH previously dropped forks!
+        let l4 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l4) } {
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-r4p1", kind: .Redis,
+                materialized: mat.clone(), destination: dest_direct.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 60
+            })? is .Restored { .. }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id, service_name: "redis-r4p1", kind: .Redis,
+                materialized: mat, destination: dest_retry.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 80
+            })? is .Restored { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: dest_direct.ownership, fencing: f2.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: dest_retry.ownership, fencing: f2
+            })? is .Cleaned { .. }
+        }
+    }
+}
+
+// ============================================================================
+// 54. Round 4 P2: Three-State Clone Probe Fails Closed on Slow/Paused Timeout,
+//     BUSY Lua Script, NOAUTH/WRONGPASS Auth Error, and Unexpected EOF
+// ============================================================================
+
+test "redis7: clone-guard probe fails closed on timeout, BUSY, NOAUTH/WRONGPASS, and EOF while recovering ECONNREFUSED" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let base_cfg = test_redis_config(.Resp3)?
+        // Dedicated logical Redis DB (15) for isolated clone-guard reconciliation testing.
+        let cfg = ConnectionConfig { db: 15u32, ..base_cfg }
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:r4_p2:$nonce:src"
+        let fork_ns = "redis:btmtest:r4_p2:$nonce:fork"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-r4-p2-")?
+        defer tmp.close_quiet()
+
+        let owner_1 = mk_owner("owner_r4_p2", "run_r4_p2_01", .Some("fk_r4_p2_0001"))
+        let dest = mk_dest(.RedisNamespace, fork_ns, src_ns, owner_1, 2)
+        let op_id = generate_handoff_operation_id()?
+        let old_run_id = "orig_server_pre_clone_run_id_00000000000"
+
+        let live_sid = {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sid = ensure_redis_server_identity(mut c)?
+            let fp = namespace_key_prefix(fork_ns)
+            let pend = encode_live_ownership_bytes_with_op(dest.ownership, true, .Some(op_id.clone()))?
+            assert eval_claim_fresh_namespace_with_sid(mut c, fp.view_of(), pend.view_of(), sid)? is .Claimed
+            sid
+        }
+
+        // Helper closure-style pattern: run a 1-shot local TCP server handling 2 connections
+        // (1 for Phase 1 TCP reachability + 1 for Phase 2 Redis protocol probe) with a scripted
+        // response mode: 0=silent/timeout, 1=BUSY, 2=NOAUTH, 3=WRONGPASS, 4=immediate EOF.
+        let modes: Vec<u32> = [0u32, 1u32, 2u32, 3u32, 4u32]
+        for mode in modes {
+            let listener = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { backlog: 8 },
+            )?
+            defer std.sys.Net.close_quiet(move listener)
+            let mock_port = std.sys.Net.local_port(listener)?
+            let mock_ep = "127.0.0.1:${mock_port}"
+
+            // Write a fresh-restore journal pointing at `mock_ep` with matching `live_sid`
+            // and older `old_run_id` (simulating a clone reconciling while original is at `mock_ep`).
+            {
+                let j = FreshRestoreJournalRecord {
+                    format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                    operation_id: op_id.clone()
+                    destination_identity: fork_ns.clone()
+                    source_namespace: src_ns.clone()
+                    phase: .Claiming
+                    target_ownership: dest.ownership.clone()
+                    server_id: .Some(live_sid.clone())
+                    server_run_id: .Some(old_run_id.clone())
+                    redis_db: .Some(cfg.db)
+                    target_endpoint: .Some(mock_ep.clone())
+                    owned_keys_b64: []
+                }
+                let jpath = fresh_restore_journal_path(tmp.path(), fork_ns)
+                std.sys.Fs.make_dir_all(handoff_journal_dir(tmp.path()))?
+                std.sys.Fs.write(jpath, std.bytes.of_str(std.json.encode(j)))?
+            }
+
+            let acts: Vec<HandoffReconcileAction> = []
+            let rec_err: str = ""
+            let s_tmp = tmp.path()
+
+            provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+                scope {
+                    let t_srv = fork {
+                        // Connection 1: Phase 1 TCP reachability probe accepts & closes.
+                        if (try std.sys.Net.accept(listener)) is .Ok(c1) {
+                            std.sys.Net.close_quiet(move c1)
+                        }
+                        // Connection 2: Phase 2 Redis protocol probe.
+                        if (try std.sys.Net.accept(listener)) is .Ok(c2) {
+                            if mode == 0u32 {
+                                // Paused / slow original: consume client handshake without replying
+                                // until the client hits its 300ms read timeout and closes the socket!
+                                let rx = std.bytes.Bytes.with_capacity(512)
+                                for _ in 0..8u64 {
+                                    match try std.sys.Net.recv_upto(c2, mut rx, 512) {
+                                        .Ok(0u64) => break
+                                        .Ok(_) => ()
+                                        .Err(_) => break
+                                    }
+                                }
+                                std.sys.Net.close_quiet(move c2)
+                            } else if mode == 4u32 {
+                                // Immediate EOF right after TCP accept.
+                                std.sys.Net.close_quiet(move c2)
+                            } else {
+                                let rx = std.bytes.Bytes.with_capacity(512)
+                                let _ = try std.sys.Net.recv_upto(c2, mut rx, 512)
+                                let reply = if mode == 1u32 {
+                                    "-BUSY Redis is busy running a script. You can only call SCRIPT KILL or SHUTDOWN NOSAVE.\r\n"
+                                } else if mode == 2u32 {
+                                    "-NOAUTH Authentication required.\r\n"
+                                } else {
+                                    "-WRONGPASS invalid username-password pair or user is disabled.\r\n"
+                                }
+                                let _ = try std.sys.Net.send(c2, std.bytes.of_str(reply).view_of())
+                                std.sys.Net.close_quiet(move c2)
+                            }
+                        }
+                    }
+
+                    match try reconcile_handoff_on_startup(s_tmp, cfg) {
+                        .Ok(a) => { acts = a }
+                        .Err(e) => { rec_err = "$e" }
+                    }
+                    let _ = std.tasks.Task.join(move t_srv)
+                }
+            }
+            assert rec_err == ""
+            assert acts.len() == 1
+            assert acts[0] is .DeferredDifferentTarget { .. }
+            // Journal and live pending marker MUST stay untouched on EVERY indeterminate mode!
+            assert has_pending_fresh_restore_journal(tmp.path(), fork_ns)?
+        }
+
+        // Finally: bind an ephemeral port and IMMEDIATELY close it so TCP returns ECONNREFUSED
+        // (proving nothing is listening at `dead_ep`) -> `reconcile_handoff_on_startup` MUST
+        // authorize recovery (`OriginalDefinitelyUnreachable`), roll back cleanly, and remove
+        // idle `SERVER_IDENTITY_KEY` (`DBSIZE == 0`)!
+        let dead_port = {
+            let tmp_l = std.sys.Net.listen(
+                std.sys.SocketAddr.localhost(0),
+                std.sys.ListenOptions { backlog: 1 },
+            )?
+            defer std.sys.Net.close_quiet(move tmp_l)
+            std.sys.Net.local_port(tmp_l)?
+        }
+        {
+            let j_dead = FreshRestoreJournalRecord {
+                format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                operation_id: op_id
+                destination_identity: fork_ns.clone()
+                source_namespace: src_ns.clone()
+                phase: .Claiming
+                target_ownership: dest.ownership.clone()
+                server_id: .Some(live_sid)
+                server_run_id: .Some(old_run_id)
+                redis_db: .Some(cfg.db)
+                target_endpoint: .Some("127.0.0.1:${dead_port}")
+                owned_keys_b64: []
+            }
+            std.sys.Fs.write(fresh_restore_journal_path(tmp.path(), fork_ns), std.bytes.of_str(std.json.encode(j_dead)))?
+        }
+        let final_acts = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert final_acts == [.RolledBackFreshRestore { destination_identity: fork_ns.clone() }]
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_ns)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(fork_ns).view_of())?.is_empty()
             assert read_redis_server_identity(mut c)?.is_none()
         }
     }

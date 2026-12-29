@@ -317,6 +317,12 @@ pub layer RedisQuiescenceParticipant(
                     reason: "quiescence request participant mismatch for '${st.participant_id}'"
                 }
             }
+            if st.ownership_lost {
+                fail btm.core.AdapterError.OwnershipMismatch {
+                    resource_identity: st.target_identity.clone()
+                    reason: "Redis quiescence participant '${st.participant_id}' has ownership_lost=true; refusing freeze"
+                }
+            }
 
             let conn_res = try connect_redis(st.connection)
             let .Ok(client) = conn_res else {
@@ -331,6 +337,25 @@ pub layer RedisQuiescenceParticipant(
                 }
             }
 
+            let target_prefix = namespace_key_prefix(st.target_identity)
+            let lost_key = prefixed_str_key(target_prefix.view_of(), OWNERSHIP_LOST_KEY_SUFFIX)
+            if has_live_ownership_lost_marker(mut client, target_prefix.view_of())? {
+                st.ownership_lost = true
+                fail btm.core.AdapterError.OwnershipMismatch {
+                    resource_identity: st.target_identity.clone()
+                    reason: "live Redis namespace '${st.target_identity}' has persisted ownership_lost marker; refusing freeze"
+                }
+            }
+            if read_live_quiescence_record(mut client, st.target_identity, st.participant_id)? is .Some(live_q)
+                && live_q.ownership_lost
+            {
+                st.ownership_lost = true
+                fail btm.core.AdapterError.OwnershipMismatch {
+                    resource_identity: st.target_identity.clone()
+                    reason: "persisted Redis quiescence record for '${st.participant_id}' has ownership_lost=true; refusing freeze"
+                }
+            }
+
             if st.frozen {
                 let active_id = if st.active_token is .Some(t) { t.token_id.clone() } else { "unknown" }
                 return btm.core.QuiescenceOutcome.RefusedAlreadyFrozen {
@@ -341,7 +366,6 @@ pub layer RedisQuiescenceParticipant(
 
             // Compute canonical source-namespace content watermark at freeze() time covering
             // all user keys, types, values, absolute PEXPIRETIME TTLs, and stream metadata.
-            let target_prefix = namespace_key_prefix(st.target_identity)
             let watermark = compute_namespace_content_watermark(mut client, target_prefix.view_of(), [])?
 
             let seq = st.next_token_seq
@@ -382,8 +406,9 @@ pub layer RedisQuiescenceParticipant(
             let encoded = std.bytes.of_str(std.json.encode(next_rec))
 
             // Acquire freeze atomically inside Redis via Lua EVAL so competing participant
-            // instances can never overwrite each other's active freeze records.
-            match eval_acquire_quiesce_freeze(mut client, mkey.view_of(), encoded.view_of())? {
+            // instances can never overwrite each other's active freeze records or bypass
+            // ownership loss (`<ns>:__btm_ownership_lost__` or persisted `ownership_lost=true`).
+            match eval_acquire_quiesce_freeze(mut client, mkey.view_of(), lost_key.view_of(), encoded.view_of())? {
                 .Acquired => {
                     st.next_token_seq = seq + 1
                     st.frozen = true
@@ -399,8 +424,9 @@ pub layer RedisQuiescenceParticipant(
                 }
                 .OwnershipLost => {
                     st.ownership_lost = true
-                    btm.core.QuiescenceOutcome.Unavailable {
-                        reason: "Redis quiescence participant '${st.participant_id}' has ownership_lost=true"
+                    fail btm.core.AdapterError.OwnershipMismatch {
+                        resource_identity: st.target_identity.clone()
+                        reason: "Redis quiescence participant '${st.participant_id}' or namespace '${st.target_identity}' has ownership_lost=true; refusing freeze"
                     }
                 }
                 .Corrupt => {
@@ -471,6 +497,14 @@ pub layer RedisQuiescenceParticipant(
                         st.freeze_watermark = .None
                         return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
                     }
+                    .Ok(.AlreadyResumed) => {
+                        let resumed_tok = active.clone()
+                        st.frozen = false
+                        st.last_resumed_token = .Some(resumed_tok.clone())
+                        st.active_token = .None
+                        st.freeze_watermark = .None
+                        return btm.core.ResumeOutcome.AlreadyResumed { token: resumed_tok }
+                    }
                     .Ok(.StaleOrMismatched) => {
                         return btm.core.ResumeOutcome.StaleOrMismatchedToken {
                             participant_id: st.participant_id.clone()
@@ -481,7 +515,7 @@ pub layer RedisQuiescenceParticipant(
                         st.ownership_lost = true
                         return btm.core.ResumeOutcome.OwnershipLost {
                             participant_id: st.participant_id.clone()
-                            reason: "persisted Redis quiescence record reports ownership_lost=true"
+                            reason: "persisted Redis quiescence record or namespace marker reports ownership_lost=true"
                         }
                     }
                     .Ok(.Corrupt) | .Err(_) => {
@@ -493,17 +527,29 @@ pub layer RedisQuiescenceParticipant(
                 }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
-                // Verify live Redis has NOT been freshly re-frozen by another participant instance
-                // before reporting AlreadyResumed; a superseded token must be rejected as stale!
-                let live_superseded = match try connect_redis(st.connection) {
-                    .Ok(client) => {
-                        defer client.close()
-                        match try read_live_quiescence_record(mut client, st.target_identity, st.participant_id) {
-                            .Ok(.Some(live_q)) => live_q.frozen
-                            _ => false
+                // Verify live Redis has NOT been marked ownership_lost or freshly re-frozen by
+                // another participant instance before reporting AlreadyResumed!
+                let live_lost = false
+                let live_superseded = false
+                if (try connect_redis(st.connection)) is .Ok(client) {
+                    defer client.close()
+                    let target_prefix = namespace_key_prefix(st.target_identity)
+                    if (try has_live_ownership_lost_marker(mut client, target_prefix.view_of())) is .Ok(true) {
+                        live_lost = true
+                    } else if (try read_live_quiescence_record(mut client, st.target_identity, st.participant_id)) is .Ok(.Some(live_q)) {
+                        if live_q.ownership_lost {
+                            live_lost = true
+                        } else if live_q.frozen {
+                            live_superseded = true
                         }
                     }
-                    .Err(_) => false
+                }
+                if live_lost {
+                    st.ownership_lost = true
+                    return btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.participant_id.clone()
+                        reason: "Redis quiescence ownership_lost detected before returning AlreadyResumed"
+                    }
                 }
                 if live_superseded {
                     return btm.core.ResumeOutcome.StaleOrMismatchedToken {
@@ -585,6 +631,14 @@ pub layer RedisQuiescenceParticipant(
                         st.freeze_watermark = .None
                         return btm.core.ResumeOutcome.Resumed { token: resumed_tok }
                     }
+                    .Ok(.AlreadyResumed) => {
+                        let resumed_tok = active.clone()
+                        st.frozen = false
+                        st.last_resumed_token = .Some(resumed_tok.clone())
+                        st.active_token = .None
+                        st.freeze_watermark = .None
+                        return btm.core.ResumeOutcome.AlreadyResumed { token: resumed_tok }
+                    }
                     .Ok(.StaleOrMismatched) => {
                         return btm.core.ResumeOutcome.StaleOrMismatchedToken {
                             participant_id: st.participant_id.clone()
@@ -595,7 +649,7 @@ pub layer RedisQuiescenceParticipant(
                         st.ownership_lost = true
                         return btm.core.ResumeOutcome.OwnershipLost {
                             participant_id: st.participant_id.clone()
-                            reason: "persisted Redis quiescence record reports ownership_lost=true across restart"
+                            reason: "persisted Redis quiescence record or namespace marker reports ownership_lost=true across restart"
                         }
                     }
                     .Ok(.Corrupt) | .Err(_) => {
@@ -607,15 +661,27 @@ pub layer RedisQuiescenceParticipant(
                 }
             }
             if st.last_resumed_token is .Some(prev) && token.matches_binding(prev) {
-                let live_superseded = match try connect_redis(st.connection) {
-                    .Ok(client) => {
-                        defer client.close()
-                        match try read_live_quiescence_record(mut client, st.target_identity, st.participant_id) {
-                            .Ok(.Some(live_q)) => live_q.frozen
-                            _ => false
+                let live_lost = false
+                let live_superseded = false
+                if (try connect_redis(st.connection)) is .Ok(client) {
+                    defer client.close()
+                    let target_prefix = namespace_key_prefix(st.target_identity)
+                    if (try has_live_ownership_lost_marker(mut client, target_prefix.view_of())) is .Ok(true) {
+                        live_lost = true
+                    } else if (try read_live_quiescence_record(mut client, st.target_identity, st.participant_id)) is .Ok(.Some(live_q)) {
+                        if live_q.ownership_lost {
+                            live_lost = true
+                        } else if live_q.frozen {
+                            live_superseded = true
                         }
                     }
-                    .Err(_) => false
+                }
+                if live_lost {
+                    st.ownership_lost = true
+                    return btm.core.ResumeOutcome.OwnershipLost {
+                        participant_id: st.participant_id.clone()
+                        reason: "Redis quiescence ownership_lost detected across restart"
+                    }
                 }
                 if live_superseded {
                     return btm.core.ResumeOutcome.StaleOrMismatchedToken {

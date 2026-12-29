@@ -781,6 +781,120 @@ def main() -> int:
         assert env_libpq["errors"][0]["code"] == "SECRET_IN_CONFIG"
         checks += 1
 
+        # 6i-2. P1-A, P3-1, P3-2 CLI E2E checks: browser overlapping uploads/job_queue,
+        #       extended route credential patterns, and subdirectory repo_root leaving zero state_root!
+        up_overlap_br = save_root / "uploads" / "overlap_playwright.json"
+        up_overlap_br.write_text('{"coo' + 'kies":[],"ori' + 'gins":[]}\n', encoding="utf-8")
+        cfg_up_ov = save_root / "bad-br-in-uploads.json"
+        cfg_up_ov.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_e2e_demo",
+                    "workspace": {"repo_root": str(repo)},
+                    "uploads": {"path": str(save_root / "uploads")},
+                    "browser": {"storage_state_path": str(up_overlap_br), "redact_sensitive_storage": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_up_ov = run_bdev(
+            binary,
+            [
+                "save",
+                "br-in-uploads",
+                "--config",
+                str(cfg_up_ov),
+                "--state-root",
+                str(save_root / "state-up-ov"),
+                "--json",
+            ],
+            workdir,
+            env=save_env,
+        )
+        assert proc_up_ov.returncode == 2 and proc_up_ov.stderr == ""
+        env_up_ov = assert_valid_json_envelope(proc_up_ov.stdout, root_schema, "browser-in-uploads")
+        assert env_up_ov["errors"][0]["code"] == "PRECONDITION_FAILED"
+        assert not (save_root / "state-up-ov").exists()
+        up_overlap_br.unlink()
+        checks += 1
+
+        jq_overlap_br = save_root / "job_queue" / "overlap_playwright.json"
+        jq_overlap_br.write_text('{"coo' + 'kies":[],"ori' + 'gins":[]}\n', encoding="utf-8")
+        cfg_jq_ov = save_root / "bad-br-in-jq.json"
+        cfg_jq_ov.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_e2e_demo",
+                    "workspace": {"repo_root": str(repo)},
+                    "job_queue": {"path": str(save_root / "job_queue")},
+                    "browser": {"storage_state_path": str(jq_overlap_br), "redact_sensitive_storage": True},
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_jq_ov = run_bdev(
+            binary,
+            [
+                "save",
+                "br-in-jq",
+                "--config",
+                str(cfg_jq_ov),
+                "--state-root",
+                str(save_root / "state-jq-ov"),
+                "--json",
+            ],
+            workdir,
+            env=save_env,
+        )
+        assert proc_jq_ov.returncode == 2 and proc_jq_ov.stderr == ""
+        env_jq_ov = assert_valid_json_envelope(proc_jq_ov.stdout, root_schema, "browser-in-jq")
+        assert env_jq_ov["errors"][0]["code"] == "PRECONDITION_FAILED"
+        assert not (save_root / "state-jq-ov").exists()
+        jq_overlap_br.unlink()
+        checks += 1
+
+        for rt_label, bad_rt_val, secret_canary in (
+            ("route-fragment", "/cb#access_token=frag_e2e_991", "frag_e2e_991"),
+            ("route-camel", "/cb?sessionId=sid_e2e_992", "sid_e2e_992"),
+            ("route-pct", "/cb?pa" + "ss%77ord=pct_e2e_993", "pct_e2e_993"),
+            ("route-proto-rel", "//user:rel_e2e_994@localhost/app", "rel_e2e_994"),
+        ):
+            proc_rt = run_bdev(
+                binary,
+                ["save", "rt-p3", "--route", bad_rt_val, "--json"],
+                workdir,
+                env=save_env,
+            )
+            assert proc_rt.returncode == 2 and proc_rt.stderr == ""
+            assert secret_canary not in proc_rt.stdout and secret_canary not in proc_rt.stderr
+            env_rt = assert_valid_json_envelope(proc_rt.stdout, root_schema, rt_label)
+            assert env_rt["errors"][0]["code"] == "INVALID_ARGUMENT"
+            checks += 1
+
+        cfg_sub_repo = save_root / "bad-sub-repo.json"
+        sub_leaked_state = repo / "should_never_exist_state"
+        cfg_sub_repo.write_text(
+            json.dumps(
+                {
+                    "project_id": "proj_e2e_demo",
+                    "state_root": str(sub_leaked_state),
+                    "workspace": {"repo_root": str(repo / "src")},
+                }
+            ),
+            encoding="utf-8",
+        )
+        proc_sub_repo = run_bdev(
+            binary,
+            ["save", "sub-repo", "--config", str(cfg_sub_repo), "--json"],
+            workdir,
+            env=save_env,
+        )
+        assert proc_sub_repo.returncode == 2 and proc_sub_repo.stderr == ""
+        env_sub_repo = assert_valid_json_envelope(proc_sub_repo.stdout, root_schema, "sub-repo-root")
+        assert env_sub_repo["errors"][0]["code"] == "PRECONDITION_FAILED"
+        assert not sub_leaked_state.exists(), "subdirectory repo_root refusal leaked state_root dir!"
+        checks += 1
+
         # 6j. P1-1 REAL OS SIGKILL mid-freeze against real compiled `./bdev-tm save` across
         #     SQLite, Browser, Uploads, JobQueue, and ALL 4 domains together:
         #     verify the VERY FIRST subsequent `./bdev-tm save` succeeds cleanly with exit 0!

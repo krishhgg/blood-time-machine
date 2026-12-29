@@ -944,7 +944,24 @@ pub layer ServiceAdapter.Fixtures(
                                     .None,
                                     cap_cmd.extra_env,
                                 )?
-                                let exec_out = execute_allowlisted_hook(cap_cmd, config.allowlist, env_vars)?
+                                let cap_state_dir = st.state_dir.clone()
+                                let cap_src_root = st.source_root_dir.clone()
+                                let exec_out = execute_allowlisted_hook_tracked(
+                                    cap_cmd,
+                                    config.allowlist,
+                                    env_vars,
+                                    |inc| {
+                                        let running_j = OperationJournal {
+                                            hook_child_pid: .Some(inc.pid)
+                                            hook_child_pgid: .Some(inc.pgid)
+                                            hook_child_boot_id: .Some(inc.boot_id.clone())
+                                            hook_child_starttime: .Some(inc.starttime.clone())
+                                            ..journal.clone()
+                                        }
+                                        try write_operation_journal(cap_state_dir, running_j, cap_src_root)
+                                    },
+                                )?
+                                write_operation_journal(st.state_dir, journal.clone(), st.source_root_dir)?
                                 match exec_out {
                                     .TimedOut { timeout_ms } => {
                                         let _ = cleanup_temps_and_maybe_drop_journal(st.state_dir, journal_id, temp_paths, st.source_root_dir)
@@ -1690,8 +1707,10 @@ pub layer ServiceAdapter.Fixtures(
             }
 
             // 6. Create empty planned_tmp_dir, IMMEDIATELY bind its (dev, ino) + expected snapshot
-            //    entries/digests in the durable Prepared journal BEFORE writing any files (so a
-            //    SIGKILL mid-population NEVER wedges the target!), then populate atomically!
+            //    entries/digests (or for ProjectHook, a pending ownership marker bound to
+            //    `temp_dir_id` + `req.destination.ownership`) in the durable Prepared journal
+            //    BEFORE writing any files (so a SIGKILL mid-population NEVER wedges the target!),
+            //    then populate atomically!
             let temp_dir_id = create_planned_dir_exact(planned_tmp_dir, st.source_root_dir)?
             let expected_restore_entries: Vec<ExpectedTempEntry> = match st.kind_config {
                 .UploadsDir { .. } => match decoded_uploads {
@@ -1704,12 +1723,43 @@ pub layer ServiceAdapter.Fixtures(
                 }
                 .ProjectHook { .. } => []
             }
+            let pending_hook_marker_fid: Option<BoundFileId> = .None
+            let pending_hook_marker_digest: Option<str> = .None
+            if st.fixture_kind is .ProjectHook {
+                let pending_sc = OwnershipSidecar {
+                    version: OWNERSHIP_SIDECAR_VERSION
+                    fixture_kind: st.fixture_kind
+                    service_name: st.service_name.clone()
+                    ownership: req.destination.ownership.clone()
+                    ownership_lost: false
+                    pending_commit: true
+                    cleanup_attempts: 0
+                    dir_id: temp_dir_id
+                    source_identity: st.source_namespace.clone()
+                    source_dir_id: live_source_dir_id
+                    owned_entries: []
+                    sentinel_rel_path: .None
+                    source_baseline_watermark: .None
+                }
+                let pending_bytes = std.bytes.of_str(std.json.encode(pending_sc))
+                let pm_fid = create_planned_file_exact(
+                    planned_tmp_marker,
+                    pending_bytes,
+                    .Some(0o600u32),
+                    st.source_root_dir,
+                )?
+                let _ = sync_dir_best_effort(dest_parent)
+                pending_hook_marker_fid = .Some(pm_fid)
+                pending_hook_marker_digest = .Some(btm.core.sha256_hex_digest(pending_bytes))
+            }
             let bound_journal = OperationJournal {
                 temp_dest_dir_id: .Some(temp_dir_id)
                 expected_temp_entries: expected_restore_entries
+                temp_marker_fid: pending_hook_marker_fid
+                temp_marker_digest: pending_hook_marker_digest.clone()
                 ..journal
             }
-            write_operation_journal(st.state_dir, bound_journal, st.source_root_dir)?
+            write_operation_journal(st.state_dir, bound_journal.clone(), st.source_root_dir)?
 
             let sentinel_rel: Option<str> = match st.kind_config {
                 .UploadsDir { .. } => {
@@ -1763,7 +1813,31 @@ pub layer ServiceAdapter.Fixtures(
                         req.sentinel,
                         restore_cmd.extra_env,
                     )?
-                    let exec_res = execute_allowlisted_hook(restore_cmd, config.allowlist, env_vars)?
+                    let rst_state_dir = st.state_dir.clone()
+                    let rst_src_root = st.source_root_dir.clone()
+                    let exec_res = execute_allowlisted_hook_tracked(
+                        restore_cmd,
+                        config.allowlist,
+                        env_vars,
+                        |inc| {
+                            let running_j = OperationJournal {
+                                hook_child_pid: .Some(inc.pid)
+                                hook_child_pgid: .Some(inc.pgid)
+                                hook_child_boot_id: .Some(inc.boot_id.clone())
+                                hook_child_starttime: .Some(inc.starttime.clone())
+                                ..bound_journal.clone()
+                            }
+                            try write_operation_journal(rst_state_dir, running_j, rst_src_root)
+                        },
+                    )?
+                    // Hook process & isolated process group have exited; clear recorded child PID.
+                    write_operation_journal(st.state_dir, bound_journal.clone(), st.source_root_dir)?
+                    if st.crash_point is .AfterHookRestoreBeforeTempPopulated {
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "restore.injected_crash"
+                            reason: "simulated crash after ProjectHook restore wrote arbitrary outputs in Prepared phase (before TempPopulated)"
+                        }
+                    }
                     remove_owned_tree_best_effort(hook_in_file, st.source_root_dir)
                     match exec_res {
                         .Exited { code: 0u8, .. } => ()
@@ -1864,13 +1938,42 @@ pub layer ServiceAdapter.Fixtures(
             }
             let new_sidecar_bytes = std.bytes.of_str(std.json.encode(new_sidecar))
             let temp_marker_digest = btm.core.sha256_hex_digest(new_sidecar_bytes)
-            let temp_marker_fid = create_planned_file_exact(
-                planned_tmp_marker,
-                new_sidecar_bytes,
-                .Some(0o600u32),
-                st.source_root_dir,
-            )?
+            // Persist the expected committed marker digest in the `Prepared` journal BEFORE
+            // replacing the pending marker so a `SIGKILL` strictly between replacing the marker
+            // and writing `TempPopulated` still validates & cleans cleanly on startup reconcile!
+            let marker_transition_journal = if pending_hook_marker_fid.is_some() {
+                let tj = OperationJournal {
+                    committed_temp_marker_digest: .Some(temp_marker_digest.clone())
+                    ..bound_journal
+                }
+                write_operation_journal(st.state_dir, tj.clone(), st.source_root_dir)?
+                tj
+            } else {
+                bound_journal
+            }
+            let temp_marker_fid = match pending_hook_marker_fid {
+                .Some(pm_fid) => replace_planned_file_bound(
+                    planned_tmp_marker,
+                    pm_fid,
+                    new_sidecar_bytes,
+                    .Some(0o600u32),
+                    st.source_root_dir,
+                )?
+                .None => create_planned_file_exact(
+                    planned_tmp_marker,
+                    new_sidecar_bytes,
+                    .Some(0o600u32),
+                    st.source_root_dir,
+                )?
+            }
             let _ = sync_dir_best_effort(dest_parent)
+
+            if st.crash_point is .AfterHookMarkerReplaceBeforeTempPopulated {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "restore.injected_crash"
+                    reason: "simulated crash strictly after replacing ProjectHook pending marker BEFORE writing TempPopulated journal"
+                }
+            }
 
             // Update durable journal to TempPopulated WITH exact bound (dev, ino) + per-entry SHA-256 digests BEFORE first rename!
             let populated_journal = OperationJournal {
@@ -1879,7 +1982,8 @@ pub layer ServiceAdapter.Fixtures(
                 temp_owned_entries: owned_entries
                 temp_marker_fid: .Some(temp_marker_fid)
                 temp_marker_digest: .Some(temp_marker_digest)
-                ..bound_journal
+                committed_temp_marker_digest: .None
+                ..marker_transition_journal
             }
             write_operation_journal(st.state_dir, populated_journal, st.source_root_dir)?
 

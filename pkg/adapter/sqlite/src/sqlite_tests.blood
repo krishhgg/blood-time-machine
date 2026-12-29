@@ -4724,7 +4724,8 @@ priv layer FaultBackupLstatFs(
 
     fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
         std.sys.Fs.link_os(from, to)?
-        if !from.display_safe().contains(".rbk/") && !to.display_safe().contains(".rbk/") {
+        let to_s = to.display_safe()
+        if to_s.ends_with(".sqlite") && !from.display_safe().contains(".rbk/") && !to_s.contains(".rbk/") {
             std.sync.Shared.with_mutex(st) { mut s => s.armed = true }
         }
     }
@@ -9812,5 +9813,1113 @@ test "sqlite conformance: shared SentinelVerification harness passes all 5 unifi
                 tracks_content_drift: true
             })?
         }
+    }
+}
+
+// ============================================================================
+// Phase 4 Cleanup: Durable Staging/Restore Intents, startup reconcile, & real SIGKILL tests
+// ============================================================================
+
+priv fn seed_multi_mb_sqlite_db(
+    path: str,
+    row_count: u64,
+) needs { btm.adapter.sqlite_ffi.SqliteEngine } fails { btm.adapter.sqlite_ffi.SqliteError } {
+    let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(path, .ReadWriteCreate, 50i32)?
+    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+    btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+        conn,
+        "PRAGMA page_size=4096; PRAGMA journal_mode=DELETE; CREATE TABLE payloads (id INTEGER PRIMARY KEY, body TEXT NOT NULL);",
+    )?
+    // Build a 4000-byte payload row and insert `row_count` rows in a single transaction (~3.2 MB for 800 rows).
+    let chunk = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sql = std.bytes.Bytes.with_capacity(row_count * 64 + 256)
+    sql.push_str("BEGIN IMMEDIATE;")
+    for i in 0u64..row_count {
+        sql.push_str("INSERT INTO payloads VALUES (")
+        sql.push_u64(i + 1)
+        sql.push_str(", printf('%.*c', 3800, 'x') || '")
+        sql.push_str(chunk)
+        sql.push_str("');")
+    }
+    sql.push_str("COMMIT;")
+    let stmt = sql.to_str() ?? "COMMIT;"
+    btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(conn, stmt)?
+}
+
+test "sqlite crash_safety: real OS SIGKILL mid-capture on multi-MB DB converges via reconcile_on_startup preserving foreign files and source DB" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-sigkill-cap-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("multi_mb_source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_root = tmp.join("forks")?
+        let source_id = "sqlite:local:sigkill_cap.db"
+        let stage_id = "stage:sq:sigkill_cap01"
+        let foreign_stage_id = "stage:sq:foreign_unmarked"
+        let fork_id = "sqlite:fork:sigkill_cap_ok"
+        let owner = mk_owner("owner_sk_cap", "run_sk_cap", .Some("fk_sk_cap_0001"))
+        let f2 = mk_fence(source_id, 2, "holder_sk_cap")
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_sk_cap_01")?
+
+        seed_multi_mb_sqlite_db(src_path, 800)?
+        let src_bytes_before = std.sys.Fs.read(src_path)?
+        let src_fid_before = stat_bound_file_id(src_path)?
+        assert src_bytes_before.len() > 2_000_000
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_root.clone()
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // Plant an unmarked foreign staging dir + sibling user file that MUST NEVER be touched!
+        let foreign_stage_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, foreign_stage_id) }
+        std.sys.Fs.make_dir_all(foreign_stage_dir)?
+        let foreign_stage_file = std.path.normalize("$foreign_stage_dir/user_data.txt")
+        let foreign_sibling = std.path.normalize("$staging_root/keep_user_file.txt")
+        std.sys.Fs.write(foreign_stage_file, std.bytes.of_str("foreign-staging-user-data"))?
+        std.sys.Fs.write(foreign_sibling, std.bytes.of_str("foreign-sibling-keep"))?
+
+        // 1. Run real capture up to right after persisting durable CaptureIntentJournal + binding
+        //    staging_dir_id, backup_dir_id, and exclusive tmp_backup_fid (BEFORE copying DB bytes).
+        let stage_dest = mk_dest(.StagingDir, stage_id, source_id, owner, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterIntentBeforeBackup }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let crash_res = try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: stage_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })
+            assert crash_res is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+
+        let staging_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stage_id) }
+        let intent_path = capture_intent_path(staging_root, staging_dir)
+        assert path_exists_safe(intent_path)
+        assert !path_exists_safe(ownership_sidecar_path(staging_dir))
+        let intent = std.json.decode<CaptureIntentJournal>(std.sys.Fs.read_text(intent_path)?)?
+        let .Some(tmp_backup_path) = intent.temp_backup_path else {
+            std.test.fail_msg("expected recorded temp_backup_path in CaptureIntentJournal")
+            return
+        }
+        let .Some(tmp_backup_fid) = intent.temp_backup_fid else {
+            std.test.fail_msg("expected recorded temp_backup_fid in CaptureIntentJournal")
+            return
+        }
+        assert stat_bound_file_id(tmp_backup_path)? == tmp_backup_fid
+
+        // 2. Spawn a REAL OS child process executing SQLite Online Backup from our multi-MB
+        //    source DB into the exact pre-bound tmp_backup_path (with tiny cache_size so SQLite
+        //    spills real dirty pages to disk immediately), signal MID_BACKUP once on-disk bytes
+        //    are non-empty, then hit it with REAL OS SIGKILL (kill -9) mid-backup!
+        let py_backup = "import os, sqlite3, sys, time\nsrc_p, dst_p = sys.argv[1], sys.argv[2]\nsrc = sqlite3.connect(f'file:{src_p}?mode=ro', uri=True)\ndst = sqlite3.connect(dst_p)\ndst.execute('PRAGMA locking_mode=EXCLUSIVE;')\ndst.execute('PRAGMA cache_size=4;')\ndst.execute('PRAGMA synchronous=FULL;')\nsignaled = [False]\ndef on_progress(status, remaining, total):\n    if not signaled[0] and (os.path.getsize(dst_p) > 0 or (total - remaining) >= 128):\n        signaled[0] = True\n        sys.stdout.write('MID_BACKUP\\n')\n        sys.stdout.flush()\n        time.sleep(60)\nsrc.backup(dst, pages=8, progress=on_progress)\n"
+        let base_cmd = std.sys.command("python3")
+        let child_cmd = std.sys.Command {
+            args: ["-c", py_backup, src_path.clone(), tmp_backup_path.clone()]
+            ..base_cmd
+        }
+        let child = std.sys.spawn_io(child_cmd, std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: false
+            detached: false
+        })?
+        let child_pid = child.pid().to_u64()
+        let ready_buf = std.bytes.Bytes.new()
+        let got_mid = false
+        for _ in 0u64..40u64 {
+            let r = try child.read_stdout_within(mut ready_buf, 250_000_000u64)
+            if r is .Ok(n) && n > 0 && (ready_buf.to_str() ?? "").contains("MID_BACKUP") {
+                got_mid = true
+                break
+            }
+        }
+        let kill_res = try std.sys.Process.kill(child_pid, 9i32)
+        let wait_res = try std.sys.IoChild.wait(move child)
+        assert got_mid
+        assert kill_res.is_ok()
+        let .Ok(exit_status) = wait_res else {
+            std.test.fail_msg("expected child wait status after SIGKILL")
+            return
+        }
+        assert exit_status is .Signal { number: 9u8 }
+
+        // Mid-backup partial DB bytes exist on disk with our exact bound inode and NO owner sidecar!
+        assert stat_bound_file_id(tmp_backup_path)? == tmp_backup_fid
+        assert std.sys.Fs.lstat(tmp_backup_path)?.len > 0
+        assert !path_exists_safe(ownership_sidecar_path(staging_dir))
+
+        // 3. Before reconcile: retry capture refuses occupied, cleanup_owned refuses unmarked foreign
+        //    dir AND refuses interrupted staging dir with TransientFailure (never blindly deleting!).
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: stage_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? is .RefusedStagingOccupied { .. }
+
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: f2.clone()
+            })? is .TransientFailure { .. }
+
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: mk_dest(.StagingDir, foreign_stage_id, source_id, owner, 2).ownership
+                fencing: f2.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+        }
+
+        // 4. Restart adapter cleanly from AdapterConfig alone: stale fencing fails closed, then
+        //    live reconcile_on_startup cleans ALL owned interrupted capture residue on pass 1!
+        let restarted = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move restarted)
+
+        assert (try reconcile_on_startup(restarted, mk_fence(source_id, 1, "holder_stale"))) is .Err(.StaleGeneration { .. })
+        assert path_exists_safe(tmp_backup_path)
+
+        let acts1 = reconcile_on_startup(restarted, f2)?
+        if acts1 != [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: stage_id.clone() }] {
+            std.test.fail_msg("unexpected acts1 after SIGKILL mid-capture: $acts1")
+            return
+        }
+        assert !path_exists_safe(tmp_backup_path)
+        assert !path_exists_safe(staging_dir)
+        assert !path_exists_safe(intent_path)
+        assert !path_exists_safe(intents_root_dir(staging_root))
+        // Second pass is strictly Clean!
+        assert reconcile_on_startup(restarted, f2)? == [StartupReconcileAction.Clean]
+
+        // Foreign files and live source DB stayed 100% untouched!
+        assert std.sys.Fs.read_text(foreign_stage_file)? == "foreign-staging-user-data"
+        assert std.sys.Fs.read_text(foreign_sibling)? == "foreign-sibling-keep"
+        assert stat_bound_file_id(src_path)? == src_fid_before
+        assert std.sys.Fs.read(src_path)? == src_bytes_before
+
+        // 5. Subsequent capture into the SAME staging_id succeeds, cleanup_owned cleanly removes
+        //    the completed staging directory, and restore from materialized artifact succeeds!
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(restarted)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: stage_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected subsequent capture to succeed after reconcile_on_startup")
+                return
+            }
+            let mat = materialize_staged_file(restarted, cp_id, artifact, "lease_sk_cap_ok", 2)?
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: f2.clone()
+            })? is .Cleaned { .. }
+            assert !path_exists_safe(staging_dir)
+            assert !path_exists_safe(ownership_sidecar_path(staging_dir))
+
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: mk_dest(.SqliteClone, fork_id, source_id, owner, 2)
+                fencing: f2
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fingerprint)
+            })? is .Restored { .. }
+        }
+    }
+}
+
+test "sqlite crash_safety: real OS SIGKILL mid-restore and full capture/restore/handoff crash matrix converge via reconcile_on_startup" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-sigkill-rst-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_root = tmp.join("forks")?
+        let source_id = "sqlite:local:sigkill_rst.db"
+        let owner_a = mk_owner("owner_sk_ra", "run_sk_ra", .Some("fk_sk_ra_0001"))
+        let owner_b = mk_owner("owner_sk_rb", "run_sk_rb", .Some("fk_sk_rb_0002"))
+        let f2 = mk_fence(source_id, 2, "holder_sk_r")
+        let f3 = mk_fence(source_id, 3, "holder_sk_r")
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_sk_rst_01")?
+
+        seed_sample_sqlite_db(src_path, false)?
+        let src_bytes_before = std.sys.Fs.read(src_path)?
+
+        let cfg2 = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_root.clone()
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg2)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // Plant a foreign user DB in forks_root that MUST stay untouched across every reconcile!
+        std.sys.Fs.make_dir_all(forks_root)?
+        let foreign_fork = std.path.normalize("$forks_root/user_private.sqlite")
+        std.sys.Fs.write(foreign_fork, std.bytes.of_str("USER_PRIVATE_FILE"))?
+
+        // 1. Capture crash points: AfterBackupBeforeLink, AfterLinkBeforeMarker, AfterMarkerBeforeIntentRemove.
+        let s1_id = "stage:sq:cp_after_bak"
+        let s1_dest = mk_dest(.StagingDir, s1_id, source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s1_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: s1_id.clone() }]
+        assert !path_exists_safe(std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, s1_id) })
+
+        let s2_id = "stage:sq:cp_after_link"
+        let s2_dest = mk_dest(.StagingDir, s2_id, source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterLinkBeforeMarker }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s2_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: s2_id.clone() }]
+        assert !path_exists_safe(std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, s2_id) })
+
+        let s3_id = "stage:sq:cp_after_marker"
+        let s3_dest = mk_dest(.StagingDir, s3_id, source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterMarkerBeforeIntentRemove }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s3_dest.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.CaptureIntentFinalized { staging_identity: s3_id.clone() }]
+        // Committed staging dir survived finalization and is cleanly removed by cleanup_owned!
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s3_dest.ownership
+                fencing: f2.clone()
+            })? is .Cleaned { .. }
+        }
+
+        // Capture a clean artifact for restore tests.
+        let s_ok = mk_dest(.StagingDir, "stage:sq:rst_clean_art", source_id, owner_a, 2)
+        let (mat, schema_fp) = provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_ok.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else {
+                std.test.fail_msg("expected Captured")
+                return
+            }
+            let m = materialize_staged_file(st_h, cp_id, artifact, "lease_sk_rst", 2)?
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_ok.ownership
+                fencing: f2.clone()
+            })? is .Cleaned { .. }
+            (m, schema_fingerprint)
+        }
+
+        // 2. Real OS SIGKILL during interrupted first-time restore temp write!
+        let f1_id = "sqlite:fork:sk_first_tmp"
+        let f1_dest = mk_dest(.SqliteClone, f1_id, source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .RestoreFirstAfterTempWriteBeforeMarker }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        let f1_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, f1_id) }
+        let f1_intent_p = restore_intent_path(staging_root, f1_path)
+        let f1_j = std.json.decode<RestoreIntentJournal>(std.sys.Fs.read_text(f1_intent_p)?)?
+        // Spawn a real OS child actively writing bytes into the exact temp inode, then SIGKILL it!
+        let py_wr = "import sys, time\nwith open(sys.argv[1], 'r+b') as f:\n    f.seek(0)\n    f.write(b'PARTIAL_TRUNCATED_WRITE' * 128)\n    f.flush()\n    sys.stdout.write('WRITING\\n')\n    sys.stdout.flush()\n    time.sleep(60)\n"
+        let wr_base = std.sys.command("python3")
+        let wr_cmd = std.sys.Command {
+            args: ["-c", py_wr, f1_j.tmp_path.clone()]
+            ..wr_base
+        }
+        let wr_child = std.sys.spawn_io(wr_cmd, std.sys.SpawnOptions {
+            stdin: .Null
+            stdout: .Capture
+            stderr: .Null
+            own_group: true
+            reset_sigpipe: false
+            detached: false
+        })?
+        let wr_pid = wr_child.pid().to_u64()
+        let wr_buf = std.bytes.Bytes.new()
+        let wr_ready = false
+        for _ in 0u64..40u64 {
+            let r = try wr_child.read_stdout_within(mut wr_buf, 250_000_000u64)
+            if r is .Ok(n) && n > 0 && (wr_buf.to_str() ?? "").contains("WRITING") {
+                wr_ready = true
+                break
+            }
+        }
+        let k_res = try std.sys.Process.kill(wr_pid, 9i32)
+        let w_res = try std.sys.IoChild.wait(move wr_child)
+        assert wr_ready && k_res.is_ok()
+        assert w_res is .Ok(.Signal { number: 9u8 })
+
+        // Post-restart reconcile cleans the truncated temp file + intent cleanly!
+        let rec_rst = std.sync.Shared.new_mutex(AdapterState.new(cfg2)?)
+        defer std.sync.Shared.release_mutex(move rec_rst)
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: f1_id.clone() }]
+        assert !path_exists_safe(f1_j.tmp_path)
+        assert !path_exists_safe(f1_intent_p)
+        assert !path_exists_safe(f1_path)
+
+        // 3. First-restore crash after hard_link before marker finalization -> cleans dest + pending marker + intent!
+        std.sync.Shared.with_mutex(rec_rst) { mut st => st.crash_point = .RestoreFirstAfterLinkBeforeFinalize }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(rec_rst)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        assert path_exists_safe(f1_path) && path_exists_safe(ownership_sidecar_path(f1_path))
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: f1_id.clone() }]
+        assert !path_exists_safe(f1_path)
+        assert !path_exists_safe(ownership_sidecar_path(f1_path))
+        assert !path_exists_safe(f1_intent_p)
+
+        // Clean first restore now succeeds!
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(rec_rst)) } {
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+            })? is .Restored { .. }
+        }
+
+        // Seed uncheckpointed WAL row on f1_path so handoff rollback proves WAL family preservation!
+        prepare_uncheckpointed_wal_fork(f1_path, tmp.join("snap_ho_sk")?)?
+        let prior_main_bytes = std.sys.Fs.read(f1_path)?
+        let prior_wal_bytes = std.sys.Fs.read("${f1_path}-wal")?
+        let prior_fid = stat_bound_file_id(f1_path)?
+
+        let f1_dest_3 = mk_dest(.SqliteClone, f1_id, source_id, owner_b, 3)
+        let ho = btm.core.OwnershipHandoff {
+            previous_ownership: f1_dest.ownership.clone()
+            new_ownership: f1_dest_3.ownership.clone()
+            handoff_reason: "crash recovery handoff"
+        }
+
+        // 4a. Handoff crash after moving prior WAL fork to rbk_dir before promote -> HandoffRolledBack!
+        std.sync.Shared.with_mutex(rec_rst) { mut st => st.crash_point = .RestoreHandoffAfterMovePriorBeforePromote }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(rec_rst)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest_3.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+                ownership_handoff: .Some(ho.clone())
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        assert !path_exists_safe(f1_path)
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.HandoffRolledBack { destination_identity: f1_id.clone() }]
+        assert stat_bound_file_id(f1_path)? == prior_fid
+        assert std.sys.Fs.read(f1_path)? == prior_main_bytes
+        assert std.sys.Fs.read("${f1_path}-wal")? == prior_wal_bytes
+
+        // 4b. Handoff crash after promoting new fork before marker commit -> HandoffRolledBack!
+        std.sync.Shared.with_mutex(rec_rst) { mut st => st.crash_point = .RestoreHandoffAfterPromoteBeforeMarker }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(rec_rst)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest_3.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+                ownership_handoff: .Some(ho.clone())
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.HandoffRolledBack { destination_identity: f1_id.clone() }]
+        assert stat_bound_file_id(f1_path)? == prior_fid
+        assert std.sys.Fs.read(f1_path)? == prior_main_bytes
+        assert std.sys.Fs.read("${f1_path}-wal")? == prior_wal_bytes
+
+        // 4c. Handoff crash after committing new marker before rbk cleanup -> HandoffFinalized!
+        std.sync.Shared.with_mutex(rec_rst) { mut st => st.crash_point = .RestoreHandoffAfterMarkerBeforeRbkCleanup }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(rec_rst)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp_id.clone()
+                materialized: mat.clone()
+                destination: f1_dest_3.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(schema_fp.clone())
+                ownership_handoff: .Some(ho)
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.HandoffFinalized { destination_identity: f1_id.clone() }]
+        assert read_ownership_sidecar(ownership_sidecar_path(f1_path))?.ownership.generation == 3
+        assert reconcile_on_startup(rec_rst, f2)? == [StartupReconcileAction.Clean]
+        // Zero leftover .tmp or .rbk entries in forks_root, and foreign file + source untouched!
+        for ent in std.sys.Fs.list(forks_root)? {
+            assert !ent.name.ends_with(".tmp") && !ent.name.ends_with(".rbk")
+        }
+        assert std.sys.Fs.read_text(foreign_fork)? == "USER_PRIVATE_FILE"
+        assert std.sys.Fs.read(src_path)? == src_bytes_before
+    }
+}
+
+test "sqlite crash_safety: reconcile_on_startup fails closed on foreign entry, inode drift, active connection, and other source_identity" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-reconcile-guard-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let other_src_path = tmp.join("other_source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_root = tmp.join("forks")?
+        let source_id = "sqlite:local:rec_guard.db"
+        let other_source_id = "sqlite:local:rec_other.db"
+        let owner = mk_owner("owner_rg", "run_rg", .Some("fk_rg_guard_01"))
+        let f2 = mk_fence(source_id, 2, "holder_rg")
+        let f2_other = mk_fence(other_source_id, 2, "holder_rg_other")
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_sq_rg_01")?
+
+        seed_sample_sqlite_db(src_path, false)?
+        seed_sample_sqlite_db(other_src_path, false)?
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_root.clone()
+            current_generation: 2
+        }
+        let other_cfg = AdapterConfig {
+            source_identity: other_source_id.clone()
+            source_db_path: other_src_path
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_root.clone()
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+        let other_h = std.sync.Shared.new_mutex(AdapterState.new(other_cfg)?)
+        defer std.sync.Shared.release_mutex(move other_h)
+
+        // 1. Interrupted capture on other_source_id sharing staging_root MUST be skipped by source_id!
+        let other_stage = mk_dest(.StagingDir, "stage:sq:other_src", other_source_id, owner, 2)
+        std.sync.Shared.with_mutex(other_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(other_h)) } {
+            let other_cap = try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: other_source_id.clone()
+                staging_destination: other_stage.clone()
+                fencing: f2_other.clone()
+                require_quiesced: false
+            })
+            if !(other_cap is .Err(.TransientFailure { operation: "capture.injected_crash", .. })) {
+                std.test.fail_msg("unexpected other_h capture outcome: $other_cap")
+                return
+            }
+        }
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+        assert reconcile_on_startup(other_h, f2_other)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:other_src" }]
+
+        // 2. Foreign file dropped inside interrupted staging dir -> NeedsManualInspection, foreign file untouched!
+        let s_for = mk_dest(.StagingDir, "stage:sq:rg_foreign", source_id, owner, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_for.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        let s_for_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:rg_foreign") }
+        let intruder = std.path.normalize("$s_for_dir/db/human_notes.txt")
+        std.sys.Fs.write(intruder, std.bytes.of_str("DO_NOT_DELETE_HUMAN_FILE"))?
+        let acts_for = reconcile_on_startup(st_h, f2)?
+        assert acts_for.len() == 1 && acts_for[0] is .NeedsManualInspection { .. }
+        assert std.sys.Fs.read_text(intruder)? == "DO_NOT_DELETE_HUMAN_FILE"
+        // Removing ONLY the intruder allows reconcile_on_startup to converge cleanly!
+        std.sys.Fs.remove(intruder)?
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:rg_foreign" }]
+
+        // 3. Temp file inode replaced by a foreign file -> NeedsManualInspection, replacement preserved!
+        let s_ino = mk_dest(.StagingDir, "stage:sq:rg_inode", source_id, owner, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_ino.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        let s_ino_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:rg_inode") }
+        let s_ino_intent_p = capture_intent_path(staging_root, s_ino_dir)
+        let s_ino_j = std.json.decode<CaptureIntentJournal>(std.sys.Fs.read_text(s_ino_intent_p)?)?
+        let .Some(s_ino_tmp) = s_ino_j.temp_backup_path else {
+            std.test.fail_msg("expected temp_backup_path")
+            return
+        }
+        std.sys.Fs.write_atomic(s_ino_tmp, std.bytes.of_str("REPLACED_FOREIGN_INODE"))?
+        let acts_ino = reconcile_on_startup(st_h, f2)?
+        assert acts_ino.len() == 1 && acts_ino[0] is .NeedsManualInspection { .. }
+        assert std.sys.Fs.read_text(s_ino_tmp)? == "REPLACED_FOREIGN_INODE"
+        // Clean up this test's intentional foreign replacement before subtest 4.
+        std.sys.Fs.remove(s_ino_tmp)?
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:rg_inode" }]
+
+        // 4. Active open SQLite reader on interrupted temp backup -> NeedsManualInspection until closed!
+        let s_busy = mk_dest(.StagingDir, "stage:sq:rg_busy", source_id, owner, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp_id
+                source_identity: source_id.clone()
+                staging_destination: s_busy
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        let s_busy_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:rg_busy") }
+        let s_busy_intent_p = capture_intent_path(staging_root, s_busy_dir)
+        let s_busy_j = std.json.decode<CaptureIntentJournal>(std.sys.Fs.read_text(s_busy_intent_p)?)?
+        let .Some(s_busy_tmp) = s_busy_j.temp_backup_path else {
+            std.test.fail_msg("expected temp_backup_path")
+            return
+        }
+        {
+            let reader = btm.adapter.sqlite_ffi.SqliteEngine.open(s_busy_tmp, .ReadOnly, 0i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move reader)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(reader, "BEGIN DEFERRED; SELECT count(*) FROM orders;")?
+            let acts_busy = reconcile_on_startup(st_h, f2)?
+            assert acts_busy.len() == 1 && acts_busy[0] is .NeedsManualInspection { .. }
+            assert path_exists_safe(s_busy_tmp)
+        }
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:rg_busy" }]
+        assert !path_exists_safe(s_busy_dir)
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+    }
+}
+
+test "sqlite P4-R1 P1-2: recovers legitimate nlink==2 (tmp, dest) crash state across capture, first restore, and handoff while refusing nlink==3 external hard link" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-p4r1-nl2-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        let store_dir = tmp.join("store")?
+        seed_sample_sqlite_db(src_path, false)?
+
+        let source_id = "sqlite:local:p4r1_nl2.db"
+        let owner_a = mk_owner("owner_nl2_a", "run_nl2_1", .Some("fk_nl2_0001"))
+        let owner_b = mk_owner("owner_nl2_b", "run_nl2_2", .Some("fk_nl2_0002"))
+        let f2 = mk_fence(source_id, 2, "holder_nl2")
+        let f3 = mk_fence(source_id, 3, "holder_nl2")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_sq_nl2_001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_sq_nl2_002")?
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_dir.clone()
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // --- Path A: SQLite capture `nlink == 2` between hard_link(tmp, bak) and unlink(tmp) ---
+        let s_cap = mk_dest(.StagingDir, "stage:sq:nl2_cap", source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_cap.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        let s_cap_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:nl2_cap") }
+        let cap_j = std.json.decode<CaptureIntentJournal>(std.sys.Fs.read_text(capture_intent_path(staging_root, s_cap_dir))?)?
+        let .Some(cap_tmp) = cap_j.temp_backup_path else { std.test.fail_msg("expected cap_tmp"); return }
+        assert hard_link_no_clobber(cap_tmp, cap_j.planned_backup_path)? == .Committed
+        assert std.sys.Fs.lstat(cap_j.planned_backup_path)?.nlink == 2
+
+        // Negative guard: 3rd external hard link (`nlink == 3`) MUST fail closed!
+        let ext_link_cap = tmp.join("ext_link_cap.sqlite")?
+        assert hard_link_no_clobber(cap_j.planned_backup_path, ext_link_cap)? == .Committed
+        assert std.sys.Fs.lstat(cap_j.planned_backup_path)?.nlink == 3
+        let act_nl3_cap = reconcile_on_startup(st_h, f2)?
+        assert act_nl3_cap.len() == 1 && (act_nl3_cap[0] is .NeedsManualInspection { .. })
+        std.sys.Fs.remove(ext_link_cap)?
+        assert std.sys.Fs.lstat(cap_j.planned_backup_path)?.nlink == 2
+
+        // Legitimate `nlink == 2` `(tmp, bak)` MUST recover cleanly!
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:nl2_cap" }]
+        assert !path_exists_safe(s_cap_dir)
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+
+        // Produce real published checkpoint v1 and v2 for restore & handoff tests.
+        let s_pub1 = mk_dest(.StagingDir, "stage:sq:nl2_pub1", source_id, owner_a, 2)
+        let (art1, fp1) = provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_pub1.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else { std.test.fail_msg("expected Captured v1"); return }
+            (artifact, schema_fingerprint)
+        }
+        let mat1 = materialize_staged_file(st_h, cp1, art1, "lease_nl2_1", 2)?
+
+        // Mutate source for v2 capture.
+        {
+            let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(src_path, .ReadWrite, 2000i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(conn, "INSERT INTO orders (id, status, amount) VALUES (99, 'paid', 9900);")?
+        }
+        let s_pub2 = mk_dest(.StagingDir, "stage:sq:nl2_pub2", source_id, owner_b, 2)
+        let (art2, fp2) = provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp2.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_pub2.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else { std.test.fail_msg("expected Captured v2"); return }
+            (artifact, schema_fingerprint)
+        }
+        let mat2 = materialize_staged_file(st_h, cp2, art2, "lease_nl2_2", 2)?
+
+        // --- Path B: SQLite first restore `nlink == 2` between hard_link(tmp, dest) and unlink(tmp) ---
+        let fk_fr = mk_dest(.SqliteClone, "sqlite:fork:nl2_first_rst", source_id, owner_a, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .RestoreFirstAfterLinkBeforeFinalize }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat1.clone()
+                destination: fk_fr.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp1.clone())
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        let fk_fr_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, "sqlite:fork:nl2_first_rst") }
+        let fr_j = std.json.decode<RestoreIntentJournal>(std.sys.Fs.read_text(restore_intent_path(staging_root, fk_fr_path))?)?
+        // Re-link tmp_path to fk_fr_path to reproduce exact SIGKILL between link(tmp, dest) and unlink(tmp)!
+        assert hard_link_no_clobber(fk_fr_path, fr_j.tmp_path)? == .Committed
+        assert std.sys.Fs.lstat(fk_fr_path)?.nlink == 2
+
+        let ext_link_fr = tmp.join("ext_link_fr.sqlite")?
+        assert hard_link_no_clobber(fk_fr_path, ext_link_fr)? == .Committed
+        let act_nl3_fr = reconcile_on_startup(st_h, f2)?
+        assert act_nl3_fr.len() == 1 && (act_nl3_fr[0] is .NeedsManualInspection { .. })
+        std.sys.Fs.remove(ext_link_fr)?
+
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: "sqlite:fork:nl2_first_rst" }]
+        assert !path_exists_safe(fk_fr_path) && !path_exists_safe(fr_j.tmp_path) && !path_exists_safe(ownership_sidecar_path(fk_fr_path))
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+
+        // --- Path C: SQLite handoff `nlink == 2` between hard_link(tmp, dest) and unlink(tmp) ---
+        let fk_ho_id = "sqlite:fork:nl2_handoff"
+        let fk_ho_a = mk_dest(.SqliteClone, fk_ho_id, source_id, owner_a, 2)
+        let fk_ho_b = mk_dest(.SqliteClone, fk_ho_id, source_id, owner_b, 3)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat1
+                destination: fk_ho_a.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp1)
+            })? is .Restored { .. }
+        }
+        let fk_ho_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, fk_ho_id) }
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .RestoreHandoffAfterMovePriorBeforePromote }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp2
+                materialized: mat2
+                destination: fk_ho_b.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp2)
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk_ho_a.ownership.clone()
+                    new_ownership: fk_ho_b.ownership.clone()
+                    handoff_reason: "nl2 handoff test"
+                })
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        let ho_j = std.json.decode<RestoreIntentJournal>(std.sys.Fs.read_text(restore_intent_path(staging_root, fk_ho_path))?)?
+        assert !path_exists_safe(fk_ho_path)
+        assert hard_link_no_clobber(ho_j.tmp_path, fk_ho_path)? == .Committed
+        assert std.sys.Fs.lstat(fk_ho_path)?.nlink == 2
+
+        let ext_link_ho = tmp.join("ext_link_ho.sqlite")?
+        assert hard_link_no_clobber(fk_ho_path, ext_link_ho)? == .Committed
+        let act_nl3_ho = reconcile_on_startup(st_h, f2)?
+        assert act_nl3_ho.len() == 1 && (act_nl3_ho[0] is .NeedsManualInspection { .. })
+        std.sys.Fs.remove(ext_link_ho)?
+
+        // Legitimate `nlink == 2` `(tmp, dest)` handoff crash MUST roll back cleanly to prior v1 fork!
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.HandoffRolledBack { destination_identity: fk_ho_id.clone() }]
+        assert !path_exists_safe(ho_j.tmp_path)
+        assert std.sys.Fs.lstat(fk_ho_path)?.nlink == 1
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+        // Prior v1 DB MUST be byte-for-byte intact and readable!
+        assert btm.core.sha256_hex_digest(std.sys.Fs.read(fk_ho_path)?) == art1.digest
+        {
+            let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(fk_ho_path, .ReadOnly, 2000i32)?
+            defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+            btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(conn, "PRAGMA integrity_check; SELECT count(*) FROM orders;")?
+        }
+        let _ = store_dir
+    }
+}
+
+test "sqlite P4-R1 P2-1 & P2-3: recovers handoff backup-marker crash before rbk_marker_fid persistence and sweeps 0-byte atomic intent temp files" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-p4r1-p21-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        seed_sample_sqlite_db(src_path, false)?
+
+        let source_id = "sqlite:local:p4r1_p21.db"
+        let owner_a = mk_owner("owner_p21_a", "run_p21_1", .Some("fk_p21_0001"))
+        let owner_b = mk_owner("owner_p21_b", "run_p21_2", .Some("fk_p21_0002"))
+        let f2 = mk_fence(source_id, 2, "holder_p21")
+        let f3 = mk_fence(source_id, 3, "holder_p21")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_sq_p21_001")?
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path.clone()
+            staging_root_dir: staging_root.clone()
+            forks_root_dir: forks_dir.clone()
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        let s_pub = mk_dest(.StagingDir, "stage:sq:p21_pub", source_id, owner_a, 2)
+        let (art1, fp1) = provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let .Captured { artifact, schema_fingerprint } = btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_pub
+                fencing: f2.clone()
+                require_quiesced: false
+            })? else { std.test.fail_msg("expected Captured"); return }
+            (artifact, schema_fingerprint)
+        }
+        let mat1 = materialize_staged_file(st_h, cp1, art1, "lease_p21", 2)?
+
+        let fk_id = "sqlite:fork:p21_ho"
+        let fk_a = mk_dest(.SqliteClone, fk_id, source_id, owner_a, 2)
+        let fk_b = mk_dest(.SqliteClone, fk_id, source_id, owner_b, 3)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            let r_init = btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat1.clone()
+                destination: fk_a.clone()
+                fencing: f2.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp1.clone())
+            })?
+            if !(r_init is .Restored { .. }) {
+                std.test.fail_msg("expected Restored for fk_a, got: $r_init")
+                return
+            }
+        }
+        let fk_path = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_file_path(st, fk_id) }
+
+        // Subcase 1 (P2-1): Crash right after owner.json backup created (with nlink==2 temp still linked!)
+        // BEFORE rbk_marker_fid was written to RestoreIntentJournal!
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .RestoreHandoffAfterMovePriorBeforePromote }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat1.clone()
+                destination: fk_b.clone()
+                fencing: f3.clone()
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp1.clone())
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk_a.ownership.clone()
+                    new_ownership: fk_b.ownership.clone()
+                    handoff_reason: "p2-1 backup marker order"
+                })
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        let j_path = restore_intent_path(staging_root, fk_path)
+        let j1 = std.json.decode<RestoreIntentJournal>(std.sys.Fs.read_text(j_path)?)?
+        assert j1.rbk_marker_digest.is_some() && j1.rbk_marker_tmp_name.is_some()
+        let .Some(rbk_dir_v) = j1.rbk_dir else { std.test.fail_msg("expected rbk_dir"); return }
+        let .Some(rbk_tmp_name_v) = j1.rbk_marker_tmp_name else { std.test.fail_msg("expected rbk_marker_tmp_name"); return }
+        let rbk_dir = rbk_dir_v.clone()
+        let rbk_tmp_name = rbk_tmp_name_v.clone()
+        // Clear rbk_marker_fid to simulate SIGKILL strictly before persisting rbk_marker_fid,
+        // and link rbk_tmp_name -> owner.json (nlink == 2) to exercise both cuts at once!
+        let j1_no_fid = RestoreIntentJournal { rbk_marker_fid: .None, ..j1.clone() }
+        std.sys.Fs.write_atomic(j_path, std.bytes.of_str(std.json.encode(j1_no_fid)))?
+        assert hard_link_no_clobber("${rbk_dir}/owner.json", "${rbk_dir}/${rbk_tmp_name}")? == .Committed
+        assert std.sys.Fs.lstat("${rbk_dir}/owner.json")?.nlink == 2
+
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.HandoffRolledBack { destination_identity: fk_id.clone() }]
+        assert !path_exists_safe(rbk_dir)
+        assert path_exists_safe(fk_path)
+
+        // Subcase 2 (P2-1): Crash while writing partial `.btm-rbkmkr-*.tmp` (before owner.json existed).
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .RestoreHandoffAfterMovePriorBeforePromote }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.restore_to_disposable(btm.core.RestoreRequest {
+                checkpoint_id: cp1.clone()
+                materialized: mat1
+                destination: fk_b.clone()
+                fencing: f3
+                expected_source_identity: source_id.clone()
+                expected_schema_fingerprint: .Some(fp1)
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fk_a.ownership
+                    new_ownership: fk_b.ownership
+                    handoff_reason: "p2-1 partial rbk marker tmp"
+                })
+            })) is .Err(.TransientFailure { operation: "restore.injected_crash", .. })
+        }
+        let j2 = std.json.decode<RestoreIntentJournal>(std.sys.Fs.read_text(j_path)?)?
+        let .Some(rbk_dir2_v) = j2.rbk_dir else { std.test.fail_msg("expected rbk_dir2"); return }
+        let .Some(rbk_tmp_name2_v) = j2.rbk_marker_tmp_name else { std.test.fail_msg("expected rbk_marker_tmp_name2"); return }
+        let rbk_dir2 = rbk_dir2_v.clone()
+        let rbk_tmp_name2 = rbk_tmp_name2_v.clone()
+        let j2_no_fid = RestoreIntentJournal { rbk_marker_fid: .None, ..j2.clone() }
+        std.sys.Fs.write_atomic(j_path, std.bytes.of_str(std.json.encode(j2_no_fid)))?
+        std.sys.Fs.remove("${rbk_dir2}/owner.json")?
+        std.sys.Fs.write("${rbk_dir2}/${rbk_tmp_name2}", std.bytes.of_str("{\"partial"))?
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.HandoffRolledBack { destination_identity: fk_id }]
+        assert !path_exists_safe(rbk_dir2) && path_exists_safe(fk_path)
+
+        // Subcase 3 (P2-3 + R2 P3): 0-byte atomic intent temp files AND exclusive no-clobber
+        // `hard_link` intent creation (refusing concurrent overwrite without clobbering!).
+        let idir = intents_root_dir(staging_root)
+        std.sys.Fs.make_dir_all(idir)?
+        let excl_probe = "${idir}/excl_nocl_probe.json"
+        let first_fid = create_exclusive_intent_file_bound(excl_probe, std.bytes.of_str("{\"first\":1}"), src_path)?
+        assert first_fid.is_some()
+        // Concurrent second creator MUST return `.None` and NEVER overwrite the existing intent!
+        assert create_exclusive_intent_file_bound(excl_probe, std.bytes.of_str("{\"second\":2}"), src_path)?.is_none()
+        assert std.sys.Fs.read_text(excl_probe)? == "{\"first\":1}"
+        std.sys.Fs.remove(excl_probe)?
+
+        let zero_tmp1 = "${idir}/.btm-intent-tmp-deadbeef01.tmp"
+        let zero_tmp2 = "${idir}/.btm-state-deadbeef02.tmp"
+        std.sys.Fs.write(zero_tmp1, [])?
+        std.sys.Fs.write(zero_tmp2, [])?
+        assert path_exists_safe(zero_tmp1) && path_exists_safe(zero_tmp2)
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.Clean]
+        assert !path_exists_safe(zero_tmp1) && !path_exists_safe(zero_tmp2) && !path_exists_safe(idir)
+
+        // Verify subsequent capture succeeds cleanly with atomic intent creation!
+        let s_after = mk_dest(.StagingDir, "stage:sq:p23_after", source_id, owner_b, 2)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1
+                source_identity: source_id.clone()
+                staging_destination: s_after.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? is .Captured { .. }
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_after.ownership
+                fencing: f2
+            })? is .Cleaned { .. }
+        }
+    }
+}
+
+test "sqlite P4-R1 mutant killer: mismatched (dev, ino) on staging_dir or staging_dir/db refuses cleanup_owned and reconcile_on_startup while preserving foreign directory untouched" {
+    provide { std.sys.Host, btm.adapter.sqlite_ffi.SqliteShim, btm.adapter.sqlite_ffi.SqliteEngine.Live } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-sq-p4r1-mut-")?
+        defer close_test_temp_dir(move tmp)
+
+        let src_path = tmp.join("source.sqlite")?
+        let staging_root = tmp.join("staging")?
+        let forks_dir = tmp.join("forks")?
+        seed_sample_sqlite_db(src_path, false)?
+
+        let source_id = "sqlite:local:p4r1_mut.db"
+        let owner = mk_owner("owner_sq_mut", "run_sq_mut", .Some("fk_sqmut_001"))
+        let f2 = mk_fence(source_id, 2, "holder_sq_mut")
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_sq_mut_001")?
+
+        let cfg = AdapterConfig {
+            source_identity: source_id.clone()
+            source_db_path: src_path
+            staging_root_dir: staging_root
+            forks_root_dir: forks_dir
+            current_generation: 2
+        }
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // Part A: Completed staging cleanup_owned refuses mismatched staging_dir and staging_dir/db (dev, ino)!
+        let s_done = mk_dest(.StagingDir, "stage:sq:mut_done", source_id, owner, 2)
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1.clone()
+                source_identity: source_id.clone()
+                staging_destination: s_done.clone()
+                fencing: f2.clone()
+                require_quiesced: false
+            })? is .Captured { .. }
+        }
+        let s_done_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:mut_done") }
+        let saved_done = tmp.join("saved_done_stage")?
+
+        // Swap top-level staging_dir with a fresh EMPTY foreign dir first (zero planted foreign files!)
+        // so the `(dev, ino)` directory-identity check itself is directly verified!
+        std.sys.Fs.rename(s_done_dir, saved_done)?
+        std.sys.Fs.make_dir_all(s_done_dir)?
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_done.ownership.clone()
+                fencing: f2.clone()
+            })? is .OwnershipLost { .. }
+        }
+        assert path_exists_safe(s_done_dir)
+        std.sys.Fs.write("${s_done_dir}/precious.txt", std.bytes.of_str("FOREIGN_TOP_DIR"))?
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_done.ownership.clone()
+                fencing: f2.clone()
+            })? is .OwnershipLost { .. }
+        }
+        assert std.sys.Fs.read_text("${s_done_dir}/precious.txt")? == "FOREIGN_TOP_DIR"
+        std.sys.Fs.remove_tree(s_done_dir)?
+        std.sys.Fs.rename(saved_done, s_done_dir)?
+
+        // Swap staging_dir/db with a fresh EMPTY foreign dir first, then with a file (different (dev, ino)).
+        let saved_sub = tmp.join("saved_done_sub")?
+        std.sys.Fs.rename("${s_done_dir}/db", saved_sub)?
+        std.sys.Fs.make_dir_all("${s_done_dir}/db")?
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_done.ownership.clone()
+                fencing: f2.clone()
+            })? is .OwnershipLost { .. }
+        }
+        assert path_exists_safe("${s_done_dir}/db")
+        std.sys.Fs.write("${s_done_dir}/db/precious_sub.txt", std.bytes.of_str("FOREIGN_SUB_DIR"))?
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_done.ownership.clone()
+                fencing: f2.clone()
+            })? is .OwnershipLost { .. }
+        }
+        assert std.sys.Fs.read_text("${s_done_dir}/db/precious_sub.txt")? == "FOREIGN_SUB_DIR"
+        std.sys.Fs.remove_tree("${s_done_dir}/db")?
+        std.sys.Fs.rename(saved_sub, "${s_done_dir}/db")?
+
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert btm.core.DbAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: s_done.ownership
+                fencing: f2.clone()
+            })? is .Cleaned { .. }
+        }
+        assert !path_exists_safe(s_done_dir)
+
+        // Part B: Interrupted capture reconcile_on_startup refuses mismatched staging_dir and staging_dir/db (dev, ino)
+        // EVEN when the replacement directory is completely EMPTY (zero planted foreign files)!
+        let s_int = mk_dest(.StagingDir, "stage:sq:mut_int", source_id, owner, 2)
+        std.sync.Shared.with_mutex(st_h) { mut st => st.crash_point = .CaptureAfterBackupBeforeLink }
+        provide { DbAdapter.Sqlite(std.sync.Shared.share(st_h)) } {
+            assert (try btm.core.DbAdapter.capture(btm.core.CaptureRequest {
+                checkpoint_id: cp1
+                source_identity: source_id.clone()
+                staging_destination: s_int
+                fencing: f2.clone()
+                require_quiesced: false
+            })) is .Err(.TransientFailure { operation: "capture.injected_crash", .. })
+        }
+        let s_int_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, "stage:sq:mut_int") }
+        let saved_int = tmp.join("saved_int_stage")?
+
+        std.sys.Fs.rename(s_int_dir, saved_int)?
+        std.sys.Fs.make_dir_all(s_int_dir)?
+        let r_top_empty = reconcile_on_startup(st_h, f2)?
+        assert r_top_empty.len() == 1 && (r_top_empty[0] is .NeedsManualInspection { .. })
+        assert path_exists_safe(s_int_dir)
+        std.sys.Fs.write("${s_int_dir}/keep_top.txt", std.bytes.of_str("FOREIGN_INT_TOP"))?
+        let r_top = reconcile_on_startup(st_h, f2)?
+        assert r_top.len() == 1 && (r_top[0] is .NeedsManualInspection { .. })
+        assert std.sys.Fs.read_text("${s_int_dir}/keep_top.txt")? == "FOREIGN_INT_TOP"
+        std.sys.Fs.remove_tree(s_int_dir)?
+        std.sys.Fs.rename(saved_int, s_int_dir)?
+
+        let saved_int_sub = tmp.join("saved_int_sub")?
+        std.sys.Fs.rename("${s_int_dir}/db", saved_int_sub)?
+        std.sys.Fs.make_dir_all("${s_int_dir}/db")?
+        let r_sub_empty = reconcile_on_startup(st_h, f2)?
+        assert r_sub_empty.len() == 1 && (r_sub_empty[0] is .NeedsManualInspection { .. })
+        assert path_exists_safe("${s_int_dir}/db")
+        std.sys.Fs.write("${s_int_dir}/db/keep_sub.txt", std.bytes.of_str("FOREIGN_INT_SUB"))?
+        let r_sub = reconcile_on_startup(st_h, f2)?
+        assert r_sub.len() == 1 && (r_sub[0] is .NeedsManualInspection { .. })
+        assert std.sys.Fs.read_text("${s_int_dir}/db/keep_sub.txt")? == "FOREIGN_INT_SUB"
+        std.sys.Fs.remove_tree("${s_int_dir}/db")?
+        std.sys.Fs.rename(saved_int_sub, "${s_int_dir}/db")?
+
+        assert reconcile_on_startup(st_h, f2)? == [StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: "stage:sq:mut_int" }]
+        assert !path_exists_safe(s_int_dir)
     }
 }

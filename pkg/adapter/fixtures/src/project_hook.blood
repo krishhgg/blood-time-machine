@@ -504,33 +504,218 @@ pub fn build_sanitized_hook_env(
     env
 }
 
+/// Process-incarnation identity captured immediately after spawning a hook child inside its
+/// own process group (`own_group: true`) and BEFORE releasing the pre-exec gate, binding the
+/// journaled PID/PGID to the live host boot (`boot_id`) and kernel task creation time
+/// (`starttime`) so PID reuse after exit or reboot can NEVER signal an unrelated process.
+@derive(Eq, Show)
+pub struct HookProcessIncarnation {
+    pub pid: u64
+    pub pgid: u64
+    pub boot_id: str
+    pub starttime: str
+}
+
+/// Reads a small virtual `/proc` text file via streaming `read_some` (does NOT rely on
+/// `st_size > 0`, which Linux procfs reports as `0` for virtual files).
+priv fn read_proc_virtual_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .Read) {
+        .Ok(f) => move f
+        .Err(_) => return .None
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.with_capacity(512)
+    while buf.len() < 65536 {
+        let chunk = std.bytes.Bytes.with_capacity(512)
+        match try std.sys.Fs.read_some(fd, mut chunk) {
+            .Ok(0) => break
+            .Ok(_) => buf.push_bytes(chunk.view_of())
+            .Err(_) => return .None
+        }
+    }
+    let text_opt: Option<str> = try std.text.from_utf8_slice(buf.view_of())
+    text_opt
+}
+
+/// Reads the live host boot identity (`/proc/sys/kernel/random/boot_id` on Linux, or
+/// `sysctl -n kern.boottime` fallback on macOS/BSD).
+pub fn read_host_boot_id() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if read_proc_virtual_text("/proc/sys/kernel/random/boot_id") is .Some(raw) {
+        let trimmed = raw.trim()
+        if !trimmed.is_empty() {
+            return .Some("linux:$trimmed")
+        }
+    }
+    let sysctl_cmd = std.sys.Command {
+        program: "sysctl"
+        args: ["-n", "kern.boottime"]
+        cwd: ""
+        env: .Some(["PATH=/usr/sbin:/sbin:/usr/bin:/bin", "LC_ALL=C"])
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2_000_000_000u64
+    }
+    if (try std.sys.Process.run_status(sysctl_cmd)) is .Ok(out) {
+        if out.status is .Code { code: 0u8 } {
+            let trimmed = out.stdout.trim()
+            if !trimmed.is_empty() {
+                return .Some("bsd:$trimmed")
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_ascii_digits_non_empty(s: str) -> bool {
+    if s.is_empty() {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses Linux `/proc/<pid>/stat` field 22 (`starttime` in clock ticks after boot) by locating
+/// the LAST `')'` (closing `<comm>`, which may contain spaces or parentheses) and reading
+/// whitespace-delimited token index 19 (0-based after `')'`, i.e. field 3 + 19 = field 22).
+pub fn parse_linux_proc_stat_starttime(stat_text: str) -> Option<str> {
+    let last_rparen: Option<u64> = .None
+    for i in 0..stat_text.len() {
+        if stat_text.byte(i) == ')' {
+            last_rparen = .Some(i)
+        }
+    }
+    let .Some(idx) = last_rparen else {
+        return .None
+    }
+    if idx + 1 >= stat_text.len() {
+        return .None
+    }
+    let rest = stat_text[(idx + 1)..stat_text.len()].trim()
+    let toks: Vec<str> = []
+    for part in rest.split(" ") {
+        if !part.is_empty() {
+            toks.push(part.clone())
+        }
+    }
+    if toks.len() <= 19 {
+        return .None
+    }
+    let st_tok = toks[19]
+    if !is_ascii_digits_non_empty(st_tok) {
+        return .None
+    }
+    .Some("linux:$st_tok")
+}
+
+/// Reads the live process creation time (`starttime`) for `pid`:
+/// - On Linux: parses field 22 of `/proc/<pid>/stat` (preserves identity across `execve`).
+/// - On macOS/BSD (when `/proc` is absent): reads `/bin/ps -o lstart= -p <pid>`.
+/// Returns `.None` if `pid <= 1`, the process does not exist, or the probe fails.
+pub fn read_process_starttime(pid: u64) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if pid <= 1 {
+        return .None
+    }
+    if (try std.sys.Fs.exists("/proc")) is .Ok(true) {
+        let .Some(stat_raw) = read_proc_virtual_text("/proc/$pid/stat") else {
+            return .None
+        }
+        return parse_linux_proc_stat_starttime(stat_raw)
+    }
+    let ps_cmd = std.sys.Command {
+        program: "/bin/ps"
+        args: ["-o", "lstart=", "-p", "$pid"]
+        cwd: ""
+        env: .Some(["PATH=/usr/bin:/bin", "LC_ALL=C"])
+        stdout: .Capture
+        stderr: .Null
+        timeout_ns: 2_000_000_000u64
+    }
+    if (try std.sys.Process.run_status(ps_cmd)) is .Ok(out) {
+        if out.status is .Code { code: 0u8 } {
+            let trimmed = out.stdout.trim()
+            if !trimmed.is_empty() {
+                return .Some("ps:$trimmed")
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the synchronized POSIX `/bin/sh` pre-exec gate command used by
+/// `execute_allowlisted_hook_tracked`: the child blocks reading a single `"GO\n"` token from its
+/// `stdin` pipe BEFORE calling `exec "$@" </dev/null`. If the parent dies (`SIGKILL`) or fails
+/// before durably journaling `(pid, pgid, boot_id, starttime)` and writing `"GO\n"`, the OS
+/// kernel closes the pipe immediately, causing the child to exit `125` without EVER executing
+/// the user hook! `exec` preserves `pid`, `pgid`, and `starttime` identically.
+pub fn build_hook_pre_exec_gate_command(
+    normalized_executable: str,
+    hook_args: Vec<str>,
+    cwd_str: str,
+    sanitized_env: Vec<str>,
+    timeout_ns: u64,
+) -> std.sys.Command {
+    let gate_args: Vec<str> = [
+        "-c",
+        r#"IFS= read -r _btm_go && [ "$_btm_go" = "GO" ] || exit 125; unset _btm_go PWD SHLVL _; exec "$@" </dev/null"#,
+        "btm-hook-gate",
+        normalized_executable.clone(),
+    ]
+    for a in hook_args {
+        gate_args.push(a.clone())
+    }
+    std.sys.Command {
+        program: "/bin/sh"
+        args: gate_args
+        cwd: cwd_str.clone()
+        env: .Some(sanitized_env.clone())
+        stdout: .Capture
+        stderr: .Capture
+        timeout_ns
+    }
+}
+
 /// Executes an allowlisted hook command using `std.sys.spawn_io` with `own_group: true`,
+/// synchronized pre-exec stdin gate (eliminating any unrecorded surviving-hook window),
 /// sanitized environment, bounded wall-clock timeout, and streaming stdout+stderr size cap.
-/// Kills the entire child process group (`-pgid`) on timeout, output overflow, AND after
-/// leader exit so hooks cannot leave orphan background descendants behind!
-pub fn execute_allowlisted_hook(
+/// Invokes `on_spawn(incarnation)` AFTER child creation and BEFORE releasing the pre-exec gate
+/// so callers durably journal `(pid, pgid, boot_id, starttime)` before the hook ever executes.
+/// Kills the entire child process group (`-pgid`) on timeout, output overflow, `on_spawn` error,
+/// AND after leader exit so hooks cannot leave orphan background descendants behind!
+pub fn execute_allowlisted_hook_tracked(
     cmd_spec: HookCommandSpec,
     allowlist: Vec<HookAllowlistEntry>,
     sanitized_env: Vec<str>,
+    on_spawn: |HookProcessIncarnation| -> Result<(), btm.core.AdapterError>,
 ) -> HookExecOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { btm.core.AdapterError } {
     validate_hook_command(cmd_spec, allowlist)?
+
+    let norm_exec = std.path.normalize(cmd_spec.executable)
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(norm_exec)) {
+        .Ok(st) if st.kind is .File => ()
+        _ => return HookExecOutcome.SpawnFailed {
+            reason: "allowlisted hook executable '$norm_exec' does not exist or is not a regular file"
+        }
+    }
 
     let timeout_ns: u64 = cmd_spec.timeout_ms * 1_000_000u64
     let cwd_str: str = match cmd_spec.cwd {
         .Some(c) => absolutize_fixture_path(c)?
         .None => ""
     }
-    let cmd = std.sys.Command {
-        program: std.path.normalize(cmd_spec.executable)
-        args: cmd_spec.args.clone()
-        cwd: cwd_str
-        env: .Some(sanitized_env.clone())
-        stdout: .Capture
-        stderr: .Capture
-        timeout_ns
-    }
+    let cmd = build_hook_pre_exec_gate_command(
+        norm_exec,
+        cmd_spec.args,
+        cwd_str,
+        sanitized_env,
+        timeout_ns,
+    )
     let opts = std.sys.SpawnOptions {
-        stdin: .Null
+        stdin: .Pipe
         stdout: .Capture
         stderr: .Capture
         own_group: true
@@ -543,6 +728,37 @@ pub fn execute_allowlisted_hook(
             reason: "failed spawning allowlisted hook '${cmd_spec.executable}': $err"
         }
     }
+    let child_pid = child.pid().to_u64()
+    let .Some(boot_id) = read_host_boot_id() else {
+        std.sys.IoChild.abort(move child)
+        return HookExecOutcome.SpawnFailed {
+            reason: "failed reading live host boot_id before releasing hook child pid=$child_pid"
+        }
+    }
+    let .Some(starttime) = read_process_starttime(child_pid) else {
+        std.sys.IoChild.abort(move child)
+        return HookExecOutcome.SpawnFailed {
+            reason: "failed reading live process starttime for hook child pid=$child_pid before releasing pre-exec gate"
+        }
+    }
+    let inc = HookProcessIncarnation {
+        pid: child_pid
+        pgid: child_pid
+        boot_id
+        starttime
+    }
+    if on_spawn(inc) is .Err(err) {
+        std.sys.IoChild.abort(move child)
+        fail err.clone()
+    }
+    // Durable journal now holds (pid, pgid, boot_id, starttime); release the pre-exec gate!
+    if (try child.write_all(std.bytes.of_str("GO\n").view_of())) is .Err(err) {
+        std.sys.IoChild.abort(move child)
+        return HookExecOutcome.SpawnFailed {
+            reason: "failed releasing pre-exec gate for hook '${cmd_spec.executable}': $err"
+        }
+    }
+    child.close_stdin()
 
     let deadline_ns = std.sys.Clock.now().saturating_add(timeout_ns)
     let out_buf = std.bytes.Bytes.new()
@@ -639,6 +855,15 @@ pub fn execute_allowlisted_hook(
         .Signal { number } => HookExecOutcome.Signaled { signal: number, stdout: stdout_str, stderr: stderr_str }
         .Unknown => HookExecOutcome.Exited { code: 255u8, stdout: stdout_str, stderr: stderr_str }
     }
+}
+
+/// Convenience wrapper for `execute_allowlisted_hook_tracked` when no PID persistence callback is needed.
+pub fn execute_allowlisted_hook(
+    cmd_spec: HookCommandSpec,
+    allowlist: Vec<HookAllowlistEntry>,
+    sanitized_env: Vec<str>,
+) -> HookExecOutcome needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { btm.core.AdapterError } {
+    execute_allowlisted_hook_tracked(cmd_spec, allowlist, sanitized_env, |_inc| .Ok(()))?
 }
 
 /// Attempts to parse structured JSON hook stdout (`HookStdoutReport`).

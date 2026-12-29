@@ -492,6 +492,118 @@ pub fn validate_queue_namespace_dir(
     (dir_id, meta)
 }
 
+/// Validates that `config.source_dir` is a real non-symlink queue namespace directory AND that
+/// its on-disk `meta.json` `namespace_identity` and `queue_name` strictly match `config`.
+pub fn validate_queue_namespace_for_config(
+    config: JobQueueConfig,
+) -> (BoundFileId, JobQueueMeta) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let (dir_id, meta) = validate_queue_namespace_dir(config.source_dir)?
+    if meta.namespace_identity != config.source_namespace {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "on-disk job queue namespace_identity '${meta.namespace_identity}' does not match configured source_namespace '${config.source_namespace}'"
+        }
+    }
+    if meta.queue_name != config.queue_name {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "on-disk job queue name '${meta.queue_name}' does not match configured queue_name '${config.queue_name}'"
+        }
+    }
+    (dir_id, meta)
+}
+
+/// Reconciles any interrupted `pending -> delivered` transitions in `queue_dir`:
+/// if a job exists durably in BOTH `delivered/` and `pending/` with matching `payload_digest`
+/// and no active worker holds its lease lock, safely removes the stale `pending/` copy and
+/// syncs `pending/`. Divergent `payload_digest` fails closed with `CorruptArtifact`.
+pub fn reconcile_delivered_pending_duplicates(
+    queue_dir: str,
+) -> u64 needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm = std.path.normalize(queue_dir)
+    let _ = validate_queue_namespace_dir(norm)?
+    let delivered = list_delivered_jobs(norm)?
+    let reconciled: u64 = 0
+    for d in delivered {
+        let pend_p = queue_pending_job_path(norm, d.job_id)
+        if !probe_path_exists_strict(pend_p)? {
+            continue
+        }
+        let pfid = stat_bound_file_id(pend_p)?
+        let raw = try {
+            std.sys.Fs.read_text(pend_p)?
+        } catch {
+            std.sys.IoError { .. } => fail btm.core.AdapterError.Unavailable {
+                provider: "fixtures"
+                reason: "failed reading duplicate pending job '$pend_p'"
+            }
+            std.Malformed { .. } => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: d.job_id.clone()
+                reason: "duplicate pending job '$pend_p' contains invalid UTF-8"
+            }
+        }
+        let prec = try {
+            std.json.decode<PendingJobRecord>(raw)?
+        } catch {
+            err => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: d.job_id.clone()
+                reason: "duplicate pending job '$pend_p' JSON decode failed: $err"
+            }
+        }
+        prec.validate()?
+        if prec.job_id != d.job_id || prec.payload_digest != d.payload_digest {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: d.job_id.clone()
+                reason: "source job queue corrupt: job_id '${d.job_id}' exists in both pending/ and delivered/ with mismatched payload_digest"
+            }
+        }
+        // Acquire non-blocking exclusive lock on persistent lease file so we never race an active completion.
+        let lease_p = queue_job_lease_path(norm, d.job_id)
+        let lfd = try {
+            std.sys.Fs.open(lease_p, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+        } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "job_queue.reconcile_dup.lease_open"
+                reason: "failed opening lease '$lease_p': $err"
+            }
+        }
+        match try std.sys.Fs.lock(lfd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => ()
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Fs.close_quiet(move lfd)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "job_queue.reconcile_dup.active_lease"
+                    reason: "cannot reconcile pending/delivered duplicate for '${d.job_id}' while worker holds active lease"
+                }
+            }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move lfd)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "job_queue.reconcile_dup.lease_lock"
+                    reason: "failed locking lease '$lease_p': $err"
+                }
+            }
+        }
+        let rm_res = remove_if_file_id_strict(pend_p, pfid)
+        unlock_quiet(lfd)
+        std.sys.Fs.close_quiet(move lfd)
+        match rm_res {
+            .Removed => {
+                reconciled += 1
+            }
+            .AlreadyAbsent => ()
+            .InodeMismatch { detail } | .IoFailed { detail } => {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "job_queue.reconcile_dup.remove_pending"
+                    reason: "failed removing stale pending duplicate '$pend_p': $detail"
+                }
+            }
+        }
+    }
+    if reconciled > 0 {
+        let _ = sync_dir_best_effort(queue_pending_dir(norm))
+    }
+    reconciled
+}
+
 /// Enqueues a new pending job into `queue_dir`. Refuses if the queue is frozen (cross-process
 /// `flock` on `.btm-queue-fence.lock`) or if `job.job_id` already exists in `pending/` OR `delivered/`.
 pub fn enqueue_job(
@@ -732,6 +844,13 @@ pub fn claim_job(
         }
     }
     if del_exists {
+        // If a stale pending copy exists from an interrupted completion, try to reconcile it cleanly.
+        if probe_path_exists_strict(queue_pending_job_path(norm, job_id)) ?? false {
+            match try reconcile_delivered_pending_duplicates(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
         unlock_quiet(fence_fd)
         std.sys.Fs.close_quiet(move fence_fd)
         return ClaimJobOutcome.AlreadyDelivered { job_id: job_id.clone() }
@@ -794,6 +913,23 @@ pub fn claim_job(
         }
     }
     if del_exists_after {
+        // Reconcile interrupted pending -> delivered cleanup if stale pending file remains!
+        if probe_path_exists_strict(pend_p) ?? false {
+            let del_raw_opt: Option<str> = try std.sys.Fs.read_text(del_p)
+            let pend_raw_opt: Option<str> = try std.sys.Fs.read_text(pend_p)
+            if del_raw_opt is .Some(dr) && pend_raw_opt is .Some(pr) {
+                if (try std.json.decode<DeliveredJobRecord>(dr)) is .Ok(drec)
+                    && (try std.json.decode<PendingJobRecord>(pr)) is .Ok(prec)
+                    && drec.job_id == prec.job_id
+                    && drec.payload_digest == prec.payload_digest
+                {
+                    if (try stat_bound_file_id(pend_p)) is .Ok(pfid) {
+                        let _ = try_remove_if_file_id(pend_p, pfid)
+                        let _ = sync_dir_best_effort(queue_pending_dir(norm))
+                    }
+                }
+            }
+        }
         unlock_quiet(lease_fd)
         std.sys.Fs.close_quiet(move lease_fd)
         unlock_quiet(fence_fd)
@@ -927,20 +1063,44 @@ pub fn complete_claimed_job(
     let pend_p = queue_pending_job_path(queue_dir, job.job_id)
     if probe_path_exists_strict(pend_p)? {
         let pfid = stat_bound_file_id(pend_p)?
-        let _ = try_remove_if_file_id(pend_p, pfid)
-        let _ = sync_dir_best_effort(queue_pending_dir(queue_dir))
+        match remove_if_file_id_strict(pend_p, pfid) {
+            .Removed | .AlreadyAbsent => {
+                let _ = sync_dir_best_effort(queue_pending_dir(queue_dir))
+            }
+            .InodeMismatch { detail } | .IoFailed { detail } => {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "job_queue.complete.remove_pending"
+                    reason: "delivered record persisted at '$del_p' but removing pending job '$pend_p' failed (reconcilable): $detail"
+                }
+            }
+        }
     }
-    remove_path_quiet(lease_path)
-    let _ = sync_dir_best_effort(queue_leases_dir(queue_dir))
+    // Keep persistent lease file inode intact (never unlink under flock!) — clear active metadata while locked.
+    match try {
+        std.sys.Fs.truncate(lease_fd, 0)?
+        std.sys.Fs.sync(lease_fd, std.os.SyncMode.Ordered)?
+    } {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    let _ = lease_path
     rec
 }
 
 /// Releases a claimed job lease WITHOUT marking the job delivered (leaving it pending).
+/// Keeps the per-job lease file persistent on disk (never unlinks under flock) so concurrent
+/// claimants always contend on the exact same inode.
 pub fn release_claimed_job(move lease: ActiveJobLease) needs { std.sys.Fs } {
-    let ActiveJobLease { queue_dir: _, job: _, worker_id: _, lease_path, fence_fd, lease_fd } = move lease
+    let ActiveJobLease { queue_dir: _, job: _, worker_id: _, lease_path: _, fence_fd, lease_fd } = move lease
+    match try {
+        std.sys.Fs.truncate(lease_fd, 0)?
+        std.sys.Fs.sync(lease_fd, std.os.SyncMode.Ordered)?
+    } {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
     unlock_quiet(lease_fd)
     std.sys.Fs.close_quiet(move lease_fd)
-    remove_path_quiet(lease_path)
     unlock_quiet(fence_fd)
     std.sys.Fs.close_quiet(move fence_fd)
 }
@@ -1048,10 +1208,13 @@ pub fn probe_queue_active_workers(
 
 /// Computes the deterministic `(source_dir_id, content_watermark_digest)` over `meta.json`,
 /// sorted `pending/*.json`, and sorted `delivered/*.json` (ignoring ephemeral lock/lease files).
+/// Enforces on-disk `meta.namespace_identity` & `meta.queue_name` match `config`, and reconciles
+/// verified interrupted `pending -> delivered` duplicates (failing closed if payload digests diverge).
 pub fn compute_job_queue_watermark(
     config: JobQueueConfig,
 ) -> (BoundFileId, str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let (dir_id, meta) = validate_queue_namespace_dir(config.source_dir)?
+    let (dir_id, meta) = validate_queue_namespace_for_config(config)?
+    let _ = reconcile_delivered_pending_duplicates(config.source_dir)?
     let pending = list_pending_jobs(config.source_dir)?
     let delivered = list_delivered_jobs(config.source_dir)?
     let pending_ids: Set<str> = Set.new()
@@ -1085,7 +1248,8 @@ pub fn capture_job_queue_snapshot_bytes(
     config: JobQueueConfig,
     captured_at_ms: u64,
 ) -> (JobQueueSnapshotEnvelope, Vec<u8>, str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let (dir_id, meta) = validate_queue_namespace_dir(config.source_dir)?
+    let (dir_id, meta) = validate_queue_namespace_for_config(config)?
+    let _ = reconcile_delivered_pending_duplicates(config.source_dir)?
     let pending = list_pending_jobs(config.source_dir)?
     let delivered = list_delivered_jobs(config.source_dir)?
     let total_jobs = pending.len() + delivered.len()

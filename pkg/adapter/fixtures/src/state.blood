@@ -30,14 +30,18 @@ pub struct BoundFileId {
     pub ino_high: u64 = 0
 }
 
+/// Maximum single regular file size hashed during owned-entry manifest collection (256 MiB).
+pub const MAX_OWNED_ENTRY_HASH_BYTES: u64 = 268_435_456
+
 /// Explicit record of a single Blood-created file or directory inside a staging or fork root
-/// so cleanup and reconciliation remove ONLY verified Time Machine entries and never touch
-/// unknown or human-created files.
+/// so cleanup, ownership handoff, and crash reconciliation remove ONLY verified Time Machine
+/// entries and never touch unknown, foreign, or human-modified files (even same-inode edits!).
 @derive(Eq, Show, std.Json)
 pub struct OwnedEntryRecord {
     pub relative_path: str
     pub is_dir: bool
     pub file_id: BoundFileId
+    @std.Json(omit_empty) pub content_digest: Option<str> = .None
 }
 
 pub fn OwnedEntryRecord.validate(e: OwnedEntryRecord) fails { btm.core.AdapterError } {
@@ -45,6 +49,46 @@ pub fn OwnedEntryRecord.validate(e: OwnedEntryRecord) fails { btm.core.AdapterEr
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: e.relative_path.clone()
             reason: "owned entry contains unsafe relative path '${e.relative_path}'"
+        }
+    }
+    if e.is_dir {
+        if e.content_digest.is_some() {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.relative_path.clone()
+                reason: "directory owned entry '${e.relative_path}' must not carry a content_digest"
+            }
+        }
+    } else {
+        match e.content_digest {
+            .Some(d) => {
+                if !bdev.contract.is_valid_digest(d) {
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: e.relative_path.clone()
+                        reason: "file owned entry '${e.relative_path}' has invalid content_digest '$d'"
+                    }
+                }
+            }
+            .None => fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.relative_path.clone()
+                reason: "file owned entry '${e.relative_path}' is missing required content_digest"
+            }
+        }
+    }
+}
+
+/// Identity- and SHA-256-bound record for a single temporary file written during a journaled op.
+@derive(Eq, Show, std.Json)
+pub struct RecordedTempFile {
+    pub path: str
+    pub file_id: BoundFileId
+    pub content_digest: str
+}
+
+pub fn RecordedTempFile.validate(r: RecordedTempFile) fails { btm.core.AdapterError } {
+    if r.path.is_empty() || !bdev.contract.is_valid_digest(r.content_digest) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: r.path.clone()
+            reason: "recorded temp file entry has empty path or invalid content_digest"
         }
     }
 }
@@ -174,13 +218,17 @@ pub struct OperationJournal {
     pub temp_paths: Vec<str> = []
     @std.Json(omit_empty) pub temp_dest_path: Option<str> = .None
     @std.Json(omit_empty) pub temp_dest_dir_id: Option<BoundFileId> = .None
+    pub temp_owned_entries: Vec<OwnedEntryRecord> = []
+    pub recorded_temp_files: Vec<RecordedTempFile> = []
     @std.Json(omit_empty) pub temp_marker_path: Option<str> = .None
     @std.Json(omit_empty) pub temp_marker_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub temp_marker_digest: Option<str> = .None
     @std.Json(omit_empty) pub backup_dest_path: Option<str> = .None
     @std.Json(omit_empty) pub backup_marker_path: Option<str> = .None
     @std.Json(omit_empty) pub prior_dir_id: Option<BoundFileId> = .None
     @std.Json(omit_empty) pub prior_marker_fid: Option<BoundFileId> = .None
     @std.Json(omit_empty) pub prior_ownership: Option<btm.core.OwnershipMarker> = .None
+    @std.Json(omit_empty) pub prior_sidecar: Option<OwnershipSidecar> = .None
     @std.Json(omit_empty) pub new_ownership: Option<btm.core.OwnershipMarker> = .None
 }
 
@@ -214,6 +262,21 @@ pub fn OperationJournal.validate(j: OperationJournal) fails { btm.core.AdapterEr
             artifact_id: j.journal_id.clone()
             reason: "operation journal dest_path and marker_path must be non-empty"
         }
+    }
+    for e in j.temp_owned_entries {
+        e.validate()?
+    }
+    for rf in j.recorded_temp_files {
+        rf.validate()?
+    }
+    if j.temp_marker_digest is .Some(d) && !bdev.contract.is_valid_digest(d) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.journal_id.clone()
+            reason: "operation journal has invalid temp_marker_digest '$d'"
+        }
+    }
+    if j.prior_sidecar is .Some(sc) {
+        sc.validate()?
     }
 }
 
@@ -326,12 +389,68 @@ pub fn remove_owned_tree_best_effort(path: str, source_root: str) needs { std.sy
     }
 }
 
-/// Best-effort journal removal for error-cleanup paths.
+/// Best-effort journal removal for error-cleanup paths (ONLY use when no temp paths exist!).
 pub fn remove_journal_best_effort(state_dir: str, journal_id: str) needs { std.sys.Fs } {
     match try remove_operation_journal(state_dir, journal_id) {
         .Ok(_) => ()
         .Err(_) => ()
     }
+}
+
+/// Attempts safe removal of every path in `temp_paths` and removes `journal_id` ONLY when ALL
+/// recorded temp paths are positively verified absent from disk. If any temp path remains (for
+/// example, a symlink created by an untrusted hook or an I/O refusal), preserves `journal_id`
+/// durably so `reconcile_on_startup` surfaces `NeedsManualInspection` instead of stranding files!
+pub fn cleanup_temps_and_maybe_drop_journal(
+    state_dir: str,
+    journal_id: str,
+    temp_paths: Vec<str>,
+    source_root: str,
+) -> bool needs { std.sys.Fs } {
+    let all_gone = true
+    for tp in temp_paths {
+        let norm = std.path.normalize(tp)
+        if path_present_or_dangling(norm) {
+            match try remove_owned_tree_safe(norm, source_root) {
+                .Ok(_) => ()
+                .Err(_) => {
+                    all_gone = false
+                }
+            }
+        }
+        if path_present_or_dangling(norm) {
+            all_gone = false
+        }
+    }
+    if all_gone {
+        remove_journal_best_effort(state_dir, journal_id)
+    }
+    all_gone
+}
+
+/// Resolves a fixture path to an absolute normalized path WITHOUT following symlinks inside
+/// relative path components (joins relative paths against `std.sys.Fs.resolve(".")`).
+pub fn absolutize_fixture_path(
+    path: str,
+) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if path.is_empty() {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "path"
+            reason: "fixture path cannot be empty"
+        }
+    }
+    if path.starts_with("/") {
+        return std.path.normalize(path)
+    }
+    let cwd = try {
+        std.sys.Fs.resolve(".")?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "fixtures"
+            reason: "failed resolving current working directory for relative fixture path '$path': $err"
+        }
+    }
+    std.path.normalize(std.path.join(cwd, path))
 }
 
 pub fn release_fixture_lock(move guard: FixtureLockGuard) needs { std.sys.Fs } {
@@ -1622,15 +1741,65 @@ priv fn collect_owned_entries_rec(
         let rel = if rel_prefix.is_empty() { name.clone() } else { "${rel_prefix}/${name}" }
         let full = std.path.join(cur_dir, name)
         let (is_dir, fid) = stat_bound_entry_id(full)?
+        let digest_opt: Option<str> = if is_dir {
+            .None
+        } else {
+            .Some(hash_bound_regular_file(full, fid)?)
+        }
         out.push(OwnedEntryRecord {
             relative_path: rel.clone()
             is_dir
             file_id: fid
+            content_digest: digest_opt
         })
         if is_dir {
             collect_owned_entries_rec(base_dir, rel, depth + 1, max_depth, mut out)?
         }
     }
+}
+
+/// Computes the exact SHA-256 digest of a regular non-symlink file after verifying its open FD
+/// matches `expected_fid` (`(dev, ino)`).
+pub fn hash_bound_regular_file(
+    path: str,
+    expected_fid: BoundFileId,
+) -> str needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let fd = try {
+        std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)?
+    } catch {
+        err => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "failed safe no-follow open while hashing owned entry '$path': $err"
+        }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st = try {
+        std.sys.Fs.stat_fd(fd)?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "fixtures"
+            reason: "failed stat_fd while hashing owned entry '$path': $err"
+        }
+    }
+    let .Some(sfid) = st.file_id() else {
+        fail btm.core.AdapterError.Unavailable {
+            provider: "fixtures"
+            reason: "filesystem did not report file_id while hashing owned entry '$path'"
+        }
+    }
+    let live_fid = BoundFileId { dev: sfid.dev, ino_low: sfid.low, ino_high: sfid.high }
+    if !(st.kind is .File) || live_fid != expected_fid {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "owned entry '$path' changed type or (dev, ino) while hashing"
+        }
+    }
+    let buf = try {
+        std.sys.Fs.read_regular_bounded_fd(fd, MAX_OWNED_ENTRY_HASH_BYTES)?
+    } catch {
+        err => fail btm.core.AdapterError.PreconditionFailed {
+            reason: "failed bounded read while hashing owned entry '$path': $err"
+        }
+    }
+    btm.core.sha256_hex_digest(buf.view_of())
 }
 
 // ============================================================================
@@ -1952,31 +2121,167 @@ pub fn find_blocking_journal_for_target(
     .None
 }
 
-/// Removes ONLY the exact recorded temp paths in `journal.temp_paths` (never deleting unrelated
-/// human files in the same directory!), returning the count of removed temp paths.
-priv fn clean_recorded_temp_paths(
-    temp_paths: Vec<str>,
-    source_root: str,
-) -> u64 needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let removed: u64 = 0
-    for tp in temp_paths {
-        let norm = std.path.normalize(tp)
-        if has_untrusted_symlink_component(norm) || path_conflicts_with_source(norm, source_root) {
-            fail btm.core.AdapterError.PreconditionFailed {
-                reason: "recorded temp path '$norm' traverses symlink or conflicts with source; refusing cleanup"
-            }
+priv fn is_btm_temp_basename(path: str) -> bool {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(seg) => {
+            let name = seg.to_owned()
+            name.starts_with(".btm-fix-") && name.ends_with(".tmp")
         }
-        if probe_path_exists_strict(norm)? {
-            remove_owned_tree_safe(norm, source_root)?
-            removed += 1
-        }
+        .None => false
     }
-    removed
 }
 
-/// Verifies and removes a handoff backup directory & backup marker, obeying the strict rule:
-/// NEVER remove a backup directory whose `(dev, ino)` drifted from `prior_dir_id`, and NEVER
-/// delete the journal unless backup removal actually succeeds!
+priv fn lookup_recorded_temp_file(
+    files: Vec<RecordedTempFile>,
+    norm_path: str,
+) -> Option<RecordedTempFile> {
+    for rf in files {
+        if std.path.normalize(rf.path) == norm_path {
+            return .Some(rf.clone())
+        }
+    }
+    .None
+}
+
+/// Strictly verifies and removes ONLY the exact recorded temp paths in `j.temp_paths`:
+/// - Recorded temp directories MUST match `j.temp_dest_dir_id` AND every live file/dir inside
+///   MUST match `j.temp_owned_entries` (exact relative path, `is_dir`, `(dev, ino)`, AND
+///   SHA-256 content digest!), except an empty `.btm-fix-*.tmp` dir in `Prepared` phase.
+/// - Recorded temp files MUST match recorded `(file_id, content_digest)` when present, or a
+///   `Prepared`-phase `.btm-fix-*.tmp` regular file (never symlinks, never source conflicts!).
+/// - Positively verifies EVERY path in `j.temp_paths` is absent after cleanup!
+priv fn clean_recorded_temps_verified(
+    j: OperationJournal,
+    source_root: str,
+) -> Result<u64, str> needs { std.sys.Fs } {
+    let removed: u64 = 0
+    for tp in j.temp_paths {
+        let norm = std.path.normalize(tp)
+        if has_untrusted_symlink_component(norm) || path_conflicts_with_source(norm, source_root) {
+            return .Err("recorded temp path '$norm' traverses symlink or conflicts with source; refusing cleanup")
+        }
+        let st_res = try std.sys.Fs.lstat(norm)
+        let st = match st_res {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => continue
+            .Err(err) => return .Err("failed lstat on recorded temp path '$norm': $err")
+            .Ok(s) => s
+        }
+        match st.kind {
+            .Symlink | .Other => {
+                return .Err("recorded temp path '$norm' is a symlink or special file; preserving for manual inspection")
+            }
+            .Dir => {
+                let is_recorded_dest_tmp = match j.temp_dest_path {
+                    .Some(td) => std.path.normalize(td) == norm
+                    .None => false
+                }
+                if !is_recorded_dest_tmp && !is_btm_temp_basename(norm) {
+                    return .Err("temp directory '$norm' is not a recognized Time Machine temp directory; preserving intact")
+                }
+                if j.temp_dest_dir_id is .Some(exp_dir_id) && is_recorded_dest_tmp {
+                    if !verify_dir_entries_match_recorded(norm, exp_dir_id, j.temp_owned_entries, false) {
+                        return .Err("recorded temp directory '$norm' contains foreign, modified, or unverified entries; preserving intact")
+                    }
+                } else {
+                    // Without a recorded temp_dest_dir_id + entry manifest, ONLY remove if completely empty!
+                    let entries = match try std.sys.Fs.list(norm) {
+                        .Ok(es) => es
+                        .Err(err) => return .Err("failed listing unverified temp directory '$norm': $err")
+                    }
+                    if !entries.is_empty() {
+                        return .Err("non-empty temp directory '$norm' lacks verified recorded entry manifest; preserving intact")
+                    }
+                }
+                if (try remove_owned_tree_safe(norm, source_root)) is .Err(err) {
+                    return .Err("failed removing verified temp directory '$norm': $err")
+                }
+                removed += 1
+            }
+            .File => {
+                let is_temp_marker = match j.temp_marker_path {
+                    .Some(tm) => std.path.normalize(tm) == norm
+                    .None => false
+                }
+                if is_temp_marker && j.temp_marker_fid is .Some(exp_fid) {
+                    let live_fid = match try stat_bound_file_id(norm) {
+                        .Ok(f) => f
+                        .Err(err) => return .Err("failed stating temp marker '$norm': $err")
+                    }
+                    if live_fid != exp_fid {
+                        return .Err("temp marker '$norm' (dev, ino) drifted from recorded temp_marker_fid; preserving intact")
+                    }
+                    if j.temp_marker_digest is .Some(exp_dig) {
+                        let live_dig = match try hash_bound_regular_file(norm, live_fid) {
+                            .Ok(d) => d
+                            .Err(err) => return .Err("failed hashing temp marker '$norm': $err")
+                        }
+                        if live_dig != exp_dig {
+                            return .Err("temp marker '$norm' content digest changed from recorded digest; preserving intact")
+                        }
+                    }
+                    match remove_if_file_id_strict(norm, exp_fid) {
+                        .Removed => { removed += 1 }
+                        .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Err("failed removing temp marker '$norm': $detail")
+                        }
+                    }
+                } else if lookup_recorded_temp_file(j.recorded_temp_files, norm) is .Some(rf) {
+                    let live_fid = match try stat_bound_file_id(norm) {
+                        .Ok(f) => f
+                        .Err(err) => return .Err("failed stating recorded temp file '$norm': $err")
+                    }
+                    if live_fid != rf.file_id {
+                        return .Err("recorded temp file '$norm' (dev, ino) drifted; preserving intact")
+                    }
+                    let live_dig = match try hash_bound_regular_file(norm, live_fid) {
+                        .Ok(d) => d
+                        .Err(err) => return .Err("failed hashing recorded temp file '$norm': $err")
+                    }
+                    if live_dig != rf.content_digest {
+                        return .Err("recorded temp file '$norm' content digest changed; preserving intact")
+                    }
+                    match remove_if_file_id_strict(norm, rf.file_id) {
+                        .Removed => { removed += 1 }
+                        .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Err("failed removing recorded temp file '$norm': $detail")
+                        }
+                    }
+                } else {
+                    if !is_btm_temp_basename(norm) {
+                        return .Err("unrecorded file '$norm' does not match .btm-fix-*.tmp; preserving intact")
+                    }
+                    let live_fid = match try stat_bound_file_id(norm) {
+                        .Ok(f) => f
+                        .Err(err) => return .Err("failed stating temp file '$norm': $err")
+                    }
+                    match remove_if_file_id_strict(norm, live_fid) {
+                        .Removed => { removed += 1 }
+                        .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Err("failed removing temp file '$norm': $detail")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Positively verify EVERY recorded temp path is absent before returning Ok!
+    for tp in j.temp_paths {
+        let norm = std.path.normalize(tp)
+        if path_present_or_dangling(norm) {
+            return .Err("recorded temp path '$norm' is still present after cleanup; preserving journal")
+        }
+    }
+    .Ok(removed)
+}
+
+/// Verifies and removes a handoff backup directory & backup marker, obeying the strict rules:
+/// - NEVER remove a backup directory whose `(dev, ino)` drifted OR that contains any foreign
+///   or human-modified files (checked via `verify_dir_entries_strictly_owned` including SHA-256
+///   content digests!).
+/// - NEVER delete the journal unless both backup dir AND backup marker are positively verified gone!
 priv fn remove_handoff_backup_verified(
     j: OperationJournal,
     source_root: str,
@@ -1997,8 +2302,31 @@ priv fn remove_handoff_backup_verified(
             if (try stat_bound_dir_id(bdir)) != .Ok(exp_prior_id) {
                 return .Err("backup dir '$bdir' (dev, ino) drifted from recorded prior_dir_id; preserving backup and journal")
             }
+            // Obtain verified prior sidecar (from journal or backup marker) to check exact entry digests!
+            let prior_sc_opt: Option<OwnershipSidecar> = if j.prior_sidecar is .Some(sc) {
+                .Some(sc.clone())
+            } else if j.backup_marker_path is .Some(bmark)
+                && j.prior_marker_fid is .Some(exp_mfid)
+                && (try stat_bound_file_id(bmark)) == .Ok(exp_mfid)
+            {
+                match read_active_marker(bmark) {
+                    .Some(snap) => .Some(snap.sidecar)
+                    .None => .None
+                }
+            } else {
+                .None
+            }
+            let .Some(prior_sc) = prior_sc_opt else {
+                return .Err("handoff backup '$bdir' lacks verifiable prior ownership sidecar/manifest; preserving backup and journal")
+            }
+            if !verify_dir_entries_strictly_owned(bdir, prior_sc) {
+                return .Err("handoff backup '$bdir' contains foreign or human-modified files; preserving backup and journal")
+            }
             if (try remove_owned_tree_safe(bdir, source_root)) is .Err(err) {
                 return .Err("failed removing backup dir '$bdir': $err")
+            }
+            if path_present_or_dangling(bdir) {
+                return .Err("backup dir '$bdir' still exists after removal; preserving journal")
             }
         }
     }
@@ -2018,6 +2346,9 @@ priv fn remove_handoff_backup_verified(
             } else {
                 return .Err("handoff journal '${j.journal_id}' lacks prior_marker_fid; preserving backup marker")
             }
+            if path_present_or_dangling(bmark) {
+                return .Err("backup marker '$bmark' still exists after removal; preserving journal")
+            }
         }
     }
     .Ok(())
@@ -2025,12 +2356,13 @@ priv fn remove_handoff_backup_verified(
 
 /// Reconciles all durable operation and handoff journals under `state_dir` under the exclusive
 /// cross-process advisory `flock`. Safe to run repeatedly on startup or after crashes:
-/// - Cleans ONLY explicitly recorded temp paths (`.btm-fix-*.tmp`) while leaving unknown/human
+/// - Cleans ONLY explicitly recorded, verified temp paths while leaving unknown/human/modified
 ///   files untouched.
 /// - Rolls back interrupted pre-promotion handoffs (restoring prior fork & marker via verified
 ///   `(dev, ino)`) OR rolls forward post-promotion handoffs (committing new marker & deleting
 ///   verified backups).
-/// - NEVER deletes a handoff journal until backup removal actually succeeds!
+/// - NEVER deletes a journal until temp and backup removals are positively verified complete!
+/// - Isolates per-journal probe/recovery errors so one bad journal NEVER aborts subsequent journals!
 pub fn reconcile_on_startup_with_hook(
     state_dir: str,
     source_root: str,
@@ -2065,339 +2397,18 @@ pub fn reconcile_on_startup_locked(
             preserved_journal_ids: []
         }
     }
-    let jdir = state_journals_dir(state_dir)
     let items: Vec<ReconcileEntryStatus> = []
     let preserved: Vec<str> = []
-
     for fname in files {
-        let full = std.path.join(jdir, fname)
-        let raw_opt: Option<str> = try std.sys.Fs.read_text(full)
-        let .Some(raw) = raw_opt else {
-            items.push(.NeedsManualInspection {
-                journal_id: fname.clone()
-                reason: "failed reading journal file '$full'; preserving intact"
-            })
-            preserved.push(fname.clone())
-            continue
-        }
-        let dec_res = try std.json.decode<OperationJournal>(raw)
-        let .Ok(j) = dec_res else {
-            items.push(.NeedsManualInspection {
-                journal_id: fname.clone()
-                reason: "malformed JSON in journal '$full'; preserving intact"
-            })
-            preserved.push(fname.clone())
-            continue
-        }
-        if (try j.validate()).is_err() {
-            items.push(.NeedsManualInspection {
-                journal_id: j.journal_id.clone()
-                reason: "journal '${j.journal_id}' failed structural validation; preserving intact"
-            })
-            preserved.push(j.journal_id.clone())
-            continue
-        }
-        if path_conflicts_with_source(j.dest_path, source_root) {
-            items.push(.NeedsManualInspection {
-                journal_id: j.journal_id.clone()
-                reason: "journal '${j.journal_id}' targets source-conflicting path '${j.dest_path}'; preserving intact"
-            })
-            preserved.push(j.journal_id.clone())
-            continue
-        }
-
-        match j.operation_kind {
-            .CaptureStaging | .FreshRestore => {
-                // Clean ONLY recorded temp paths (and if FreshRestore partially moved temp_dest
-                // into dest_path without finishing marker commit, remove ONLY if dest_path matches
-                // exact recorded temp_dest_dir_id!).
-                let removed = match try clean_recorded_temp_paths(j.temp_paths, source_root) {
-                    .Ok(n) => n
-                    .Err(err) => {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "failed cleaning recorded temp paths: $err"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                }
-                let partial_removed: u64 = 0
-                if j.temp_dest_dir_id is .Some(exp_dir_id)
-                    && probe_path_exists_strict(j.dest_path)?
-                    && !probe_path_exists_strict(j.marker_path)?
-                {
-                    if (try stat_bound_dir_id(j.dest_path)) == .Ok(exp_dir_id) {
-                        if (try remove_owned_tree_safe(j.dest_path, source_root)) is .Ok(_) {
-                            partial_removed += 1
-                        } else {
-                            items.push(.NeedsManualInspection {
-                                journal_id: j.journal_id.clone()
-                                reason: "failed cleaning uncommitted destination '${j.dest_path}'"
-                            })
-                            preserved.push(j.journal_id.clone())
-                            continue
-                        }
-                    }
-                }
-                remove_operation_journal(state_dir, j.journal_id)?
-                items.push(.CleanedOrphanTemps {
-                    journal_id: j.journal_id.clone()
-                    removed_count: removed + partial_removed
-                })
-            }
-            .OwnershipHandoff => {
-                let dest_exists = probe_path_exists_strict(j.dest_path)?
-                let dest_matches_new = dest_exists
-                    && j.temp_dest_dir_id is .Some(new_id)
-                    && (try stat_bound_dir_id(j.dest_path)) == .Ok(new_id)
-                let dest_matches_prior = dest_exists
-                    && j.prior_dir_id is .Some(prior_id)
-                    && (try stat_bound_dir_id(j.dest_path)) == .Ok(prior_id)
-                let backup_matches_prior = j.backup_dest_path is .Some(bdir)
-                    && probe_path_exists_strict(bdir)?
-                    && j.prior_dir_id is .Some(prior_id)
-                    && (try stat_bound_dir_id(bdir)) == .Ok(prior_id)
-
-                if dest_matches_new || j.phase is .NewPromoted {
-                    // Roll forward: new fork is at canonical dest_path!
-                    if !dest_matches_new {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "handoff journal is NewPromoted but '${j.dest_path}' does not match recorded new_temp_dir_id; preserving backup and journal"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    // Ensure new marker is in place (move temp_marker_path -> marker_path if still pending).
-                    if j.temp_marker_path is .Some(tm) && probe_path_exists_strict(tm)? {
-                        if j.temp_marker_fid is .Some(tm_fid) && (try stat_bound_file_id(tm)) == .Ok(tm_fid) {
-                            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(tm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
-                                items.push(.NeedsManualInspection {
-                                    journal_id: j.journal_id.clone()
-                                    reason: "failed promoting new marker during roll-forward: $err"
-                                })
-                                preserved.push(j.journal_id.clone())
-                                continue
-                            }
-                            if (try std.path.parent(j.marker_path)) is .Ok(mp) && !mp.is_empty() {
-                                let _ = sync_dir_best_effort(mp)
-                            }
-                        }
-                    }
-                    if !probe_path_exists_strict(j.marker_path)? {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "new fork promoted at '${j.dest_path}' but ownership marker '${j.marker_path}' is missing; preserving journal"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    // Ensure adapter_meta.json durably reflects the promoted handoff's generation.
-                    if j.new_ownership is .Some(new_own) {
-                        if read_adapter_meta(state_dir)? is .Some(meta)
-                            && meta.current_generation < new_own.generation
-                        {
-                            write_adapter_meta(
-                                state_dir,
-                                PersistedAdapterMeta {
-                                    current_generation: new_own.generation
-                                    ..meta
-                                },
-                                source_root,
-                            )?
-                        }
-                    }
-                    // Remove verified backup directory & backup marker; NEVER delete journal on failure!
-                    match remove_handoff_backup_verified(j, source_root, crash_point) {
-                        .Ok(_) => ()
-                        .Err(reason) => {
-                            let bp = j.backup_dest_path ?? j.dest_path.clone()
-                            items.push(.BackupDeletePending {
-                                journal_id: j.journal_id.clone()
-                                backup_path: bp
-                                reason
-                            })
-                            preserved.push(j.journal_id.clone())
-                            continue
-                        }
-                    }
-                    match try clean_recorded_temp_paths(j.temp_paths, source_root) {
-                        .Ok(_) => ()
-                        .Err(_) => ()
-                    }
-                    remove_operation_journal(state_dir, j.journal_id)?
-                    items.push(.RolledForwardHandoff {
-                        journal_id: j.journal_id.clone()
-                        resource_identity: j.resource_identity.clone()
-                    })
-                } else if dest_matches_prior {
-                    // Crashed BEFORE first rename: prior fork is intact at dest_path!
-                    // Restore prior marker if it had already moved to backup_marker_path.
-                    if !probe_path_exists_strict(j.marker_path)?
-                        && j.backup_marker_path is .Some(bm)
-                        && probe_path_exists_strict(bm)?
-                        && j.prior_marker_fid is .Some(pm_fid)
-                        && (try stat_bound_file_id(bm)) == .Ok(pm_fid)
-                    {
-                        if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
-                            items.push(.NeedsManualInspection {
-                                journal_id: j.journal_id.clone()
-                                reason: "failed restoring prior marker from '$bm': $err"
-                            })
-                            preserved.push(j.journal_id.clone())
-                            continue
-                        }
-                    }
-                    match try clean_recorded_temp_paths(j.temp_paths, source_root) {
-                        .Ok(_) => ()
-                        .Err(_) => ()
-                    }
-                    remove_operation_journal(state_dir, j.journal_id)?
-                    items.push(.RolledBackHandoff {
-                        journal_id: j.journal_id.clone()
-                        resource_identity: j.resource_identity.clone()
-                    })
-                } else if !dest_exists && backup_matches_prior {
-                    // Crashed AFTER first rename and BEFORE second rename: restore prior fork!
-                    let .Some(bdir) = j.backup_dest_path else {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "missing backup_dest_path during handoff rollback"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bdir), std.path.OsPath.from_str(j.dest_path))) is .Err(err) {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "failed rolling back '$bdir' -> '${j.dest_path}': $err"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    if !probe_path_exists_strict(j.marker_path)?
-                        && j.backup_marker_path is .Some(bm)
-                        && probe_path_exists_strict(bm)?
-                        && j.prior_marker_fid is .Some(pm_fid)
-                        && (try stat_bound_file_id(bm)) == .Ok(pm_fid)
-                    {
-                        if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
-                            items.push(.NeedsManualInspection {
-                                journal_id: j.journal_id.clone()
-                                reason: "rolled back dest dir but failed restoring prior marker '$bm': $err"
-                            })
-                            preserved.push(j.journal_id.clone())
-                            continue
-                        }
-                    }
-                    if (try std.path.parent(j.dest_path)) is .Ok(dp) && !dp.is_empty() {
-                        let _ = sync_dir_best_effort(dp)
-                    }
-                    if j.prior_dir_id is .Some(pid) && (try stat_bound_dir_id(j.dest_path)) != .Ok(pid) {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "post-rollback dir identity mismatch on '${j.dest_path}'"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    match try clean_recorded_temp_paths(j.temp_paths, source_root) {
-                        .Ok(_) => ()
-                        .Err(_) => ()
-                    }
-                    remove_operation_journal(state_dir, j.journal_id)?
-                    items.push(.RolledBackHandoff {
-                        journal_id: j.journal_id.clone()
-                        resource_identity: j.resource_identity.clone()
-                    })
-                } else {
-                    items.push(.NeedsManualInspection {
-                        journal_id: j.journal_id.clone()
-                        reason: "handoff destination '${j.dest_path}' and backup state are ambiguous; preserving journal and files for operator inspection"
-                    })
-                    preserved.push(j.journal_id.clone())
-                }
-            }
-            .Cleanup => {
-                // Resume interrupted cleanup ONLY if live marker still matches recorded prior_ownership
-                // and target dir matches prior_dir_id!
-                let dest_present = probe_path_exists_strict(j.dest_path)?
-                let marker_present = probe_path_exists_strict(j.marker_path)?
-                if !dest_present && !marker_present {
-                    if j.prior_ownership is .Some(po) {
-                        match try write_cleaned_tombstone(state_dir, po, source_root) {
-                            .Ok(_) => ()
-                            .Err(_) => ()
-                        }
-                    }
-                    remove_operation_journal(state_dir, j.journal_id)?
-                    items.push(.CompletedCleanup {
-                        journal_id: j.journal_id.clone()
-                        resource_identity: j.resource_identity.clone()
-                    })
-                    continue
-                }
-                let .Some(snap) = read_active_marker(j.marker_path) else {
-                    items.push(.NeedsManualInspection {
-                        journal_id: j.journal_id.clone()
-                        reason: "cleanup journal '${j.journal_id}' cannot verify active marker '${j.marker_path}'; preserving files"
-                    })
-                    preserved.push(j.journal_id.clone())
-                    continue
-                }
-                if j.prior_ownership is .Some(po) && !snap.sidecar.ownership.matches(po) {
-                    items.push(.NeedsManualInspection {
-                        journal_id: j.journal_id.clone()
-                        reason: "cleanup journal '${j.journal_id}' marker ownership changed; preserving files"
-                    })
-                    preserved.push(j.journal_id.clone())
-                    continue
-                }
-                if dest_present {
-                    if (try stat_bound_dir_id(j.dest_path)) != .Ok(snap.sidecar.dir_id) {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "cleanup journal '${j.journal_id}' directory (dev, ino) drifted; preserving files"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    if !verify_dir_entries_strictly_owned(j.dest_path, snap.sidecar) {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "unexpected foreign entry found inside '${j.dest_path}' during cleanup recovery; preserving all files"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                    if (try remove_owned_tree_safe(j.dest_path, source_root)) is .Err(err) {
-                        items.push(.NeedsManualInspection {
-                            journal_id: j.journal_id.clone()
-                            reason: "failed removing verified owned directory '${j.dest_path}': $err"
-                        })
-                        preserved.push(j.journal_id.clone())
-                        continue
-                    }
-                }
-                if !remove_matching_marker(j.marker_path, snap.fid, snap.bytes) {
-                    items.push(.NeedsManualInspection {
-                        journal_id: j.journal_id.clone()
-                        reason: "failed removing ownership marker '${j.marker_path}' during cleanup recovery"
-                    })
-                    preserved.push(j.journal_id.clone())
-                    continue
-                }
-                match try write_cleaned_tombstone(state_dir, snap.sidecar.ownership, source_root) {
-                    .Ok(_) => ()
-                    .Err(_) => ()
-                }
-                remove_operation_journal(state_dir, j.journal_id)?
-                items.push(.CompletedCleanup {
-                    journal_id: j.journal_id.clone()
-                    resource_identity: j.resource_identity.clone()
-                })
-            }
+        let (status, keep_id_opt) = reconcile_single_journal(ReconcileJournalTarget {
+            state_dir: state_dir.clone()
+            source_root: source_root.clone()
+            fname: fname.clone()
+            crash_point
+        })
+        items.push(status)
+        if keep_id_opt is .Some(jid) {
+            preserved.push(jid)
         }
     }
 
@@ -2408,43 +2419,493 @@ pub fn reconcile_on_startup_locked(
     }
 }
 
-/// Checks that EVERY live entry inside `dir_path` is strictly owned by `sidecar` so unknown or
-/// human-created files are NEVER deleted during `cleanup_owned` or `reconcile_on_startup`.
-/// - For `JobQueueNamespace` forks: allows legitimate queue mutations strictly within
-///   `meta.json`, `.btm-queue-fence.lock`, `pending/<opaque_id>.json`,
-///   `delivered/<opaque_id>.json`, `leases/<opaque_id>.lease`, and `sentinels/<safe>.json`,
-///   refusing any foreign filename or symlink!
-/// - For `UploadsDir`, `StagingDir`, and `ProjectHook`: every live file/dir MUST match an
-///   explicitly recorded `OwnedEntryRecord` `(relative_path, is_dir, file_id)` (or the recorded
-///   sentinel file under `.btm-sentinels/`).
-pub fn verify_dir_entries_strictly_owned(
+priv struct ReconcileJournalTarget {
+    state_dir: str
+    source_root: str
+    fname: str
+    crash_point: CrashPoint
+}
+
+priv fn reconcile_single_journal(
+    target: ReconcileJournalTarget,
+) -> (ReconcileEntryStatus, Option<str>) needs { std.sys.Fs } {
+    let state_dir = target.state_dir
+    let source_root = target.source_root
+    let fname = target.fname
+    let crash_point = target.crash_point
+    let full = std.path.join(state_journals_dir(state_dir), fname)
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(full)
+    let .Some(raw) = raw_opt else {
+        return (
+            .NeedsManualInspection {
+                journal_id: fname.clone()
+                reason: "failed reading journal file '$full'; preserving intact"
+            },
+            .Some(fname.clone()),
+        )
+    }
+    let dec_res = try std.json.decode<OperationJournal>(raw)
+    let .Ok(j) = dec_res else {
+        return (
+            .NeedsManualInspection {
+                journal_id: fname.clone()
+                reason: "malformed JSON in journal '$full'; preserving intact"
+            },
+            .Some(fname.clone()),
+        )
+    }
+    if (try j.validate()).is_err() {
+        return (
+            .NeedsManualInspection {
+                journal_id: j.journal_id.clone()
+                reason: "journal '${j.journal_id}' failed structural validation; preserving intact"
+            },
+            .Some(j.journal_id.clone()),
+        )
+    }
+    if path_conflicts_with_source(j.dest_path, source_root) {
+        return (
+            .NeedsManualInspection {
+                journal_id: j.journal_id.clone()
+                reason: "journal '${j.journal_id}' targets source-conflicting path '${j.dest_path}'; preserving intact"
+            },
+            .Some(j.journal_id.clone()),
+        )
+    }
+    match try reconcile_decoded_journal(state_dir, source_root, j, crash_point) {
+        .Ok(pair) => pair
+        .Err(err) => (
+            .NeedsManualInspection {
+                journal_id: j.journal_id.clone()
+                reason: "probe or recovery error while reconciling '${j.journal_id}': $err; preserving journal"
+            },
+            .Some(j.journal_id.clone()),
+        )
+    }
+}
+
+priv fn reconcile_decoded_journal(
+    state_dir: str,
+    source_root: str,
+    j: OperationJournal,
+    crash_point: CrashPoint,
+) -> (ReconcileEntryStatus, Option<str>) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    match j.operation_kind {
+        .CaptureStaging | .FreshRestore => {
+            // 1. Clean ONLY recorded, digest-verified temp paths. NEVER drop journal on failure!
+            let removed = match clean_recorded_temps_verified(j, source_root) {
+                .Ok(n) => n
+                .Err(reason) => {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+            }
+            // 2. If CaptureStaging or FreshRestore moved temp_dest into dest_path without finishing
+            //    marker commit, remove ONLY if dest_path matches exact temp_dest_dir_id AND every
+            //    entry inside matches recorded temp_owned_entries (with exact SHA-256 digests)!
+            let partial_removed: u64 = 0
+            if j.temp_dest_dir_id is .Some(exp_dir_id)
+                && probe_path_exists_strict(j.dest_path)?
+                && !probe_path_exists_strict(j.marker_path)?
+            {
+                if (try stat_bound_dir_id(j.dest_path)) == .Ok(exp_dir_id) {
+                    if !verify_dir_entries_match_recorded(j.dest_path, exp_dir_id, j.temp_owned_entries, false) {
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "uncommitted destination '${j.dest_path}' contains foreign or human-modified entries; preserving destination and journal"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                    if (try remove_owned_tree_safe(j.dest_path, source_root)) is .Err(err) {
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "failed cleaning verified uncommitted destination '${j.dest_path}': $err"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                    if path_present_or_dangling(j.dest_path) {
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "uncommitted destination '${j.dest_path}' still exists after cleanup; preserving journal"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                    partial_removed += 1
+                }
+            }
+            remove_operation_journal(state_dir, j.journal_id)?
+            (
+                .CleanedOrphanTemps {
+                    journal_id: j.journal_id.clone()
+                    removed_count: removed + partial_removed
+                },
+                .None,
+            )
+        }
+        .OwnershipHandoff => {
+            let dest_exists = probe_path_exists_strict(j.dest_path)?
+            let dest_matches_new = dest_exists
+                && j.temp_dest_dir_id is .Some(new_id)
+                && (try stat_bound_dir_id(j.dest_path)) == .Ok(new_id)
+            let dest_matches_prior = dest_exists
+                && j.prior_dir_id is .Some(prior_id)
+                && (try stat_bound_dir_id(j.dest_path)) == .Ok(prior_id)
+            let backup_matches_prior = j.backup_dest_path is .Some(bdir)
+                && probe_path_exists_strict(bdir)?
+                && j.prior_dir_id is .Some(prior_id)
+                && (try stat_bound_dir_id(bdir)) == .Ok(prior_id)
+
+            if dest_matches_new || j.phase is .NewPromoted {
+                // Roll forward: new fork is at canonical dest_path!
+                if !dest_matches_new {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "handoff journal is NewPromoted but '${j.dest_path}' does not match recorded new_temp_dir_id; preserving backup and journal"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                // Ensure new marker is in place (move temp_marker_path -> marker_path if still pending).
+                if j.temp_marker_path is .Some(tm) && probe_path_exists_strict(tm)? {
+                    if j.temp_marker_fid is .Some(tm_fid) && (try stat_bound_file_id(tm)) == .Ok(tm_fid) {
+                        if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(tm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
+                            return (
+                                .NeedsManualInspection {
+                                    journal_id: j.journal_id.clone()
+                                    reason: "failed promoting new marker during roll-forward: $err"
+                                },
+                                .Some(j.journal_id.clone()),
+                            )
+                        }
+                        if (try std.path.parent(j.marker_path)) is .Ok(mp) && !mp.is_empty() {
+                            let _ = sync_dir_best_effort(mp)
+                        }
+                    }
+                }
+                if !probe_path_exists_strict(j.marker_path)? {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "new fork promoted at '${j.dest_path}' but ownership marker '${j.marker_path}' is missing; preserving journal"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                // Ensure adapter_meta.json durably reflects the promoted handoff's generation.
+                if j.new_ownership is .Some(new_own) {
+                    if read_adapter_meta(state_dir)? is .Some(meta)
+                        && meta.current_generation < new_own.generation
+                    {
+                        write_adapter_meta(
+                            state_dir,
+                            PersistedAdapterMeta {
+                                current_generation: new_own.generation
+                                ..meta
+                            },
+                            source_root,
+                        )?
+                    }
+                }
+                // Remove verified backup directory & backup marker; NEVER delete journal on failure!
+                match remove_handoff_backup_verified(j, source_root, crash_point) {
+                    .Ok(_) => ()
+                    .Err(reason) => {
+                        let bp = match j.backup_dest_path {
+                            .Some(p) => p.clone()
+                            .None => j.dest_path.clone()
+                        }
+                        return (
+                            .BackupDeletePending {
+                                journal_id: j.journal_id.clone()
+                                backup_path: bp
+                                reason
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                }
+                // Clean any remaining recorded temp files; NEVER delete journal on temp-cleanup failure!
+                if clean_recorded_temps_verified(j, source_root) is .Err(reason) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                remove_operation_journal(state_dir, j.journal_id)?
+                (
+                    .RolledForwardHandoff {
+                        journal_id: j.journal_id.clone()
+                        resource_identity: j.resource_identity.clone()
+                    },
+                    .None,
+                )
+            } else if dest_matches_prior {
+                // Crashed BEFORE first rename: prior fork is intact at dest_path!
+                if !probe_path_exists_strict(j.marker_path)?
+                    && j.backup_marker_path is .Some(bm)
+                    && probe_path_exists_strict(bm)?
+                    && j.prior_marker_fid is .Some(pm_fid)
+                    && (try stat_bound_file_id(bm)) == .Ok(pm_fid)
+                {
+                    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "failed restoring prior marker from '$bm': $err"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                }
+                if clean_recorded_temps_verified(j, source_root) is .Err(reason) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                remove_operation_journal(state_dir, j.journal_id)?
+                (
+                    .RolledBackHandoff {
+                        journal_id: j.journal_id.clone()
+                        resource_identity: j.resource_identity.clone()
+                    },
+                    .None,
+                )
+            } else if !dest_exists && backup_matches_prior {
+                // Crashed AFTER first rename and BEFORE second rename: restore prior fork!
+                let .Some(bdir) = j.backup_dest_path else {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "missing backup_dest_path during handoff rollback"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bdir), std.path.OsPath.from_str(j.dest_path))) is .Err(err) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "failed rolling back '$bdir' -> '${j.dest_path}': $err"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                if !probe_path_exists_strict(j.marker_path)?
+                    && j.backup_marker_path is .Some(bm)
+                    && probe_path_exists_strict(bm)?
+                    && j.prior_marker_fid is .Some(pm_fid)
+                    && (try stat_bound_file_id(bm)) == .Ok(pm_fid)
+                {
+                    if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(bm), std.path.OsPath.from_str(j.marker_path))) is .Err(err) {
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "rolled back dest dir but failed restoring prior marker '$bm': $err"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                }
+                if (try std.path.parent(j.dest_path)) is .Ok(dp) && !dp.is_empty() {
+                    let _ = sync_dir_best_effort(dp)
+                }
+                if j.prior_dir_id is .Some(pid) && (try stat_bound_dir_id(j.dest_path)) != .Ok(pid) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "post-rollback dir identity mismatch on '${j.dest_path}'"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                if clean_recorded_temps_verified(j, source_root) is .Err(reason) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                remove_operation_journal(state_dir, j.journal_id)?
+                (
+                    .RolledBackHandoff {
+                        journal_id: j.journal_id.clone()
+                        resource_identity: j.resource_identity.clone()
+                    },
+                    .None,
+                )
+            } else {
+                (
+                    .NeedsManualInspection {
+                        journal_id: j.journal_id.clone()
+                        reason: "handoff destination '${j.dest_path}' and backup state are ambiguous; preserving journal and files for operator inspection"
+                    },
+                    .Some(j.journal_id.clone()),
+                )
+            }
+        }
+        .Cleanup => {
+            // Resume interrupted cleanup ONLY if live marker still matches recorded prior_ownership,
+            // target dir matches prior_dir_id, AND every entry inside matches recorded digests!
+            let dest_present = probe_path_exists_strict(j.dest_path)?
+            let marker_present = probe_path_exists_strict(j.marker_path)?
+            if !dest_present && !marker_present {
+                if j.prior_ownership is .Some(po) {
+                    match try write_cleaned_tombstone(state_dir, po, source_root) {
+                        .Ok(_) => ()
+                        .Err(_) => ()
+                    }
+                }
+                remove_operation_journal(state_dir, j.journal_id)?
+                return (
+                    .CompletedCleanup {
+                        journal_id: j.journal_id.clone()
+                        resource_identity: j.resource_identity.clone()
+                    },
+                    .None,
+                )
+            }
+            let .Some(snap) = read_active_marker(j.marker_path) else {
+                return (
+                    .NeedsManualInspection {
+                        journal_id: j.journal_id.clone()
+                        reason: "cleanup journal '${j.journal_id}' cannot verify active marker '${j.marker_path}'; preserving files"
+                    },
+                    .Some(j.journal_id.clone()),
+                )
+            }
+            if j.prior_ownership is .Some(po) && !snap.sidecar.ownership.matches(po) {
+                return (
+                    .NeedsManualInspection {
+                        journal_id: j.journal_id.clone()
+                        reason: "cleanup journal '${j.journal_id}' marker ownership changed; preserving files"
+                    },
+                    .Some(j.journal_id.clone()),
+                )
+            }
+            if dest_present {
+                if (try stat_bound_dir_id(j.dest_path)) != .Ok(snap.sidecar.dir_id) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "cleanup journal '${j.journal_id}' directory (dev, ino) drifted; preserving files"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                if !verify_dir_entries_strictly_owned(j.dest_path, snap.sidecar) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "unexpected or human-modified entry found inside '${j.dest_path}' during cleanup recovery; preserving all files"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+                if (try remove_owned_tree_safe(j.dest_path, source_root)) is .Err(err) {
+                    return (
+                        .NeedsManualInspection {
+                            journal_id: j.journal_id.clone()
+                            reason: "failed removing verified owned directory '${j.dest_path}': $err"
+                        },
+                        .Some(j.journal_id.clone()),
+                    )
+                }
+            }
+            if !remove_matching_marker(j.marker_path, snap.fid, snap.bytes) {
+                return (
+                    .NeedsManualInspection {
+                        journal_id: j.journal_id.clone()
+                        reason: "failed removing ownership marker '${j.marker_path}' during cleanup recovery"
+                    },
+                    .Some(j.journal_id.clone()),
+                )
+            }
+            match try write_cleaned_tombstone(state_dir, snap.sidecar.ownership, source_root) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+            remove_operation_journal(state_dir, j.journal_id)?
+            (
+                .CompletedCleanup {
+                    journal_id: j.journal_id.clone()
+                    resource_identity: j.resource_identity.clone()
+                },
+                .None,
+            )
+        }
+    }
+}
+
+/// Strictly verifies EVERY live entry inside `dir_path` against `expected_dir_id` and
+/// `recorded_entries` (including exact `(dev, ino)` AND per-file SHA-256 content digest so
+/// even same-inode in-place human edits are refused!).
+pub fn verify_dir_entries_match_recorded(
     dir_path: str,
-    sidecar: OwnershipSidecar,
+    expected_dir_id: BoundFileId,
+    recorded_entries: Vec<OwnedEntryRecord>,
+    is_job_queue: bool,
 ) -> bool needs { std.sys.Fs } {
     if has_untrusted_symlink_component(dir_path) {
         return false
     }
-    if (try stat_bound_dir_id(dir_path)) != .Ok(sidecar.dir_id) {
+    if (try stat_bound_dir_id(dir_path)) != .Ok(expected_dir_id) {
         return false
     }
     let .Ok(live_entries) = try collect_owned_entries(dir_path, 64) else {
         return false
     }
-    if sidecar.ownership.resource_kind is .JobQueueNamespace {
+    let allowed: Map<str, OwnedEntryRecord> = Map.new()
+    for rec in recorded_entries {
+        allowed.insert(rec.relative_path.clone(), rec.clone())
+    }
+    if is_job_queue {
         for e in live_entries {
             if !is_allowed_job_queue_entry(e.relative_path, e.is_dir) {
                 return false
             }
+            // Immutable queue control files (meta.json and sentinels/*.json) must NEVER be altered!
+            if !e.is_dir && (e.relative_path == "meta.json" || e.relative_path.starts_with("sentinels/")) {
+                if allowed.lookup(e.relative_path) is .Some(rec) {
+                    if rec.is_dir != e.is_dir
+                        || rec.file_id != e.file_id
+                        || rec.content_digest != e.content_digest
+                    {
+                        return false
+                    }
+                } else {
+                    return false
+                }
+            }
         }
         return true
     }
-    let allowed: Map<str, OwnedEntryRecord> = Map.new()
-    for rec in sidecar.owned_entries {
-        allowed.insert(rec.relative_path.clone(), rec.clone())
-    }
     for e in live_entries {
         if allowed.lookup(e.relative_path) is .Some(rec) {
-            if rec.is_dir != e.is_dir || rec.file_id != e.file_id {
+            if rec.is_dir != e.is_dir
+                || rec.file_id != e.file_id
+                || rec.content_digest != e.content_digest
+            {
                 return false
             }
         } else {
@@ -2452,6 +2913,21 @@ pub fn verify_dir_entries_strictly_owned(
         }
     }
     true
+}
+
+/// Checks that EVERY live entry inside `dir_path` is strictly owned by `sidecar` (matching exact
+/// `(dev, ino)` AND per-file SHA-256 content digest) so unknown, foreign, or human-modified files
+/// are NEVER deleted during `cleanup_owned`, `OwnershipHandoff`, or `reconcile_on_startup`.
+pub fn verify_dir_entries_strictly_owned(
+    dir_path: str,
+    sidecar: OwnershipSidecar,
+) -> bool needs { std.sys.Fs } {
+    verify_dir_entries_match_recorded(
+        dir_path,
+        sidecar.dir_id,
+        sidecar.owned_entries,
+        sidecar.ownership.resource_kind is .JobQueueNamespace,
+    )
 }
 
 priv fn is_allowed_job_queue_entry(rel_path: str, is_dir: bool) -> bool {

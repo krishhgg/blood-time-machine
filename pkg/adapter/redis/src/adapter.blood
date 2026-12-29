@@ -79,7 +79,6 @@ pub struct AdapterState {
     pub restore_fault_inject: RestoreFaultInjection
     pub capture_fault_inject: CaptureFaultInjection
     pub cleanup_fault_inject: CleanupFaultInjection
-    pub source_write_count: u64
     pub next_art_seq: u64
     pub resources: Map<str, ManagedNamespaceMeta>
     pub cleaned_history: Map<str, btm.core.OwnershipMarker>
@@ -140,7 +139,6 @@ pub fn AdapterState.new(config: AdapterConfig) -> AdapterState fails { btm.core.
         restore_fault_inject: .None
         capture_fault_inject: .None
         cleanup_fault_inject: .None
-        source_write_count: 0
         next_art_seq: 1
         resources: Map.new()
         cleaned_history: Map.new()
@@ -695,10 +693,16 @@ priv enum RestoreApplyResult {
 }
 
 /// Applies snapshot records, writes and verifies any isolation sentinel, and finalizes
-/// `<dest_ns>:__btm_owner__` with `pending_commit: false`, guarding EVERY Redis mutation
-/// server-side via atomic Lua `EVAL` against `expected_guard_bytes`.
+/// `<dest_ns>:__btm_owner__` with `pending_commit: false` and integrity-protected
+/// `PersistedSourceBinding`, guarding EVERY Redis mutation server-side via atomic Lua `EVAL`
+/// against `expected_guard_bytes`.
 priv fn apply_restore_and_commit_marker(
     mut client: redis.Client,
+    source_namespace: str,
+    redis_db: u32,
+    unsupported_types: [str],
+    expected_server_run_id: str,
+    expected_source_instance_id: Option<str>,
     src_prefix: [u8],
     dest_prefix: [u8],
     expected_guard_bytes: [u8],
@@ -795,9 +799,9 @@ priv fn apply_restore_and_commit_marker(
         }
         let src_s_full = prefixed_str_key(src_prefix, s.sentinel_key)
         let fork_val = redis_get_bytes(mut client, s_full.view_of())?
-        let src_val = redis_get_bytes(mut client, src_s_full.view_of())?
+        let src_has_sentinel = redis_exists(mut client, src_s_full.view_of())?
         let fork_matches = if fork_val is .Some(fb) { bytes_eq(fb.view_of(), s_val_bs) } else { false }
-        let src_clean = src_val is .None
+        let src_clean = !src_has_sentinel
         if !fork_matches || !src_clean {
             return .SentinelMismatch {
                 sentinel_key: s.sentinel_key.clone()
@@ -814,9 +818,39 @@ priv fn apply_restore_and_commit_marker(
         }
     }
 
-    // Finalize `<dest_ns>:__btm_owner__` with `pending_commit: false` atomically via Lua EVAL
-    // ONLY after all keys and sentinel verification succeed.
-    let committed_bytes = encode_live_ownership_bytes(dest_ownership, false)?
+    // Re-verify live physical source identity and compute the restore-time source content
+    // baseline right before finalizing `<dest_ns>:__btm_owner__` so post-restore drift starts at `.No`.
+    let commit_run_id = redis_server_run_id(mut client)?
+    let commit_src_inst = match read_source_instance_id(mut client, src_prefix)? {
+        .Ok(opt) => opt
+        .Err(reason) => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: source_namespace.clone()
+            reason
+        }
+    }
+    if commit_run_id != expected_server_run_id || commit_src_inst != expected_source_instance_id {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "physical source Redis identity changed during restore before commit"
+        }
+    }
+    let baseline_fp = compute_namespace_content_watermark(mut client, src_prefix, unsupported_types)?
+    let source_binding = PersistedSourceBinding.build(
+        dest_ownership,
+        source_namespace,
+        commit_run_id,
+        redis_db,
+        commit_src_inst,
+        baseline_fp,
+    )?
+
+    // Finalize `<dest_ns>:__btm_owner__` with `pending_commit: false` and `source_binding`
+    // atomically via Lua EVAL ONLY after all keys and sentinel verification succeed.
+    let committed_bytes = encode_live_ownership_bytes_full(
+        dest_ownership,
+        false,
+        .None,
+        .Some(source_binding),
+    )?
     match eval_transition_owner_marker(
         mut client,
         dest_prefix,
@@ -1488,6 +1522,17 @@ pub layer RedisServiceAdapter(
             let client = connect_redis(st.connection)?
             defer client.close()
 
+            // Read physical source identity (server run_id + optional read-only source instance
+            // marker) upfront BEFORE mutating Redis so malformed source markers fail closed.
+            let initial_server_run_id = redis_server_run_id(mut client)?
+            let initial_source_instance_id = match read_source_instance_id(mut client, src_prefix.view_of())? {
+                .Ok(opt) => opt
+                .Err(reason) => fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: st.source_namespace.clone()
+                    reason
+                }
+            }
+
             let existing_keys = redis_scan_prefix(mut client, dest_prefix.view_of())?
             let live_snap_opt = read_live_ownership_snapshot(mut client, dest_prefix.view_of())?
             let tracked_lost = if st.resources.lookup(dest_id) is .Some(m) { m.ownership_lost } else { false }
@@ -1510,7 +1555,7 @@ pub layer RedisServiceAdapter(
             let committed_handoff_journal: Option<HandoffJournalRecord> = .None
 
             if is_occupied {
-                let (live_raw_bytes, live_marker) = match live_snap_opt {
+                let (live_raw_bytes, live_marker, prior_source_binding) = match live_snap_opt {
                     .None => {
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
@@ -1562,7 +1607,11 @@ pub layer RedisServiceAdapter(
                                 actual: handoff.new_ownership.generation
                             }
                         }
-                        (live_snap.raw_bytes, lm)
+                        let psb: Option<PersistedSourceBinding> = match live_snap.record.source_binding {
+                            .Some(b) => if (try b.validate_for_ownership(lm)).is_ok() { .Some(b) } else { .None }
+                            .None => .None
+                        }
+                        (live_snap.raw_bytes, lm, psb)
                     }
                 }
 
@@ -1577,7 +1626,7 @@ pub layer RedisServiceAdapter(
                     dest_prefix.view_of(),
                     backup_wall_ms,
                 )?
-                let journal = HandoffJournalRecord.from_backup_snapshot(
+                let journal = HandoffJournalRecord.from_backup_snapshot_with_binding(
                     operation_id,
                     dest_id,
                     st.source_namespace,
@@ -1585,6 +1634,7 @@ pub layer RedisServiceAdapter(
                     req.destination.ownership,
                     backup_snap,
                     backup_wall_ms,
+                    prior_source_binding,
                 )?
                 preflight_validate_handoff_journal_phases(journal, st.max_handoff_journal_bytes)?
                 match create_handoff_journal_with_lock(
@@ -1652,6 +1702,11 @@ pub layer RedisServiceAdapter(
                     )? {
                         .Ok { .. } => .Ok(apply_restore_and_commit_marker(
                             mut client,
+                            st.source_namespace,
+                            st.connection.db,
+                            st.unsupported_types.view_of(),
+                            initial_server_run_id,
+                            initial_source_instance_id,
                             src_prefix.view_of(),
                             dest_prefix.view_of(),
                             new_pending_bytes.view_of(),
@@ -1829,6 +1884,11 @@ pub layer RedisServiceAdapter(
                 let fresh_apply_res: Result<RestoreApplyResult, btm.core.AdapterError> = try {
                     .Ok(apply_restore_and_commit_marker(
                         mut client,
+                        st.source_namespace,
+                        st.connection.db,
+                        st.unsupported_types.view_of(),
+                        initial_server_run_id,
+                        initial_source_instance_id,
                         src_prefix.view_of(),
                         dest_prefix.view_of(),
                         new_pending_bytes.view_of(),
@@ -2058,8 +2118,20 @@ pub layer RedisServiceAdapter(
                     sentinel_key: sentinel.sentinel_key.clone()
                     verified: false
                     observed_fork_identity: sentinel.fork_identity.clone()
-                    source_untouched: st.source_write_count == 0
-                    reason: "sentinel source_identity does not match adapter source namespace"
+                    source_untouched: false
+                    reason: "sentinel source_identity '${sentinel.source_identity}' does not match adapter source namespace '${st.source_namespace}'"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+            let s_key_bs: [u8] = sentinel.sentinel_key
+            if is_disallowed_application_logical_key(s_key_bs) {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "sentinel_key '${sentinel.sentinel_key}' uses a reserved Time Machine internal marker name"
+                    source_changed_since_restore: .Unknown
                 }
             }
             let src_prefix = namespace_key_prefix(st.source_namespace)
@@ -2073,41 +2145,191 @@ pub layer RedisServiceAdapter(
                     observed_fork_identity: sentinel.fork_identity.clone()
                     source_untouched: false
                     reason: "fork namespace prefix is reserved or overlaps source namespace prefix"
+                    source_changed_since_restore: .Unknown
                 }
             }
 
             let client = connect_redis(st.connection)?
             defer client.close()
 
-            let live_owner_ok = match read_live_ownership_record(mut client, fork_prefix.view_of())? {
-                .Some(.Ok(rec)) => {
-                    !rec.pending_commit && rec.disposable && rec.resource_identity == sentinel.fork_identity
+            // Condition 4: Verify live fork is owned, non-revoked, registered, distinct from
+            // source, and matches recorded ownership metadata identically live and after restart.
+            let tracked_meta = st.resources.lookup(sentinel.fork_identity)
+            let tracked_lost = if tracked_meta is .Some(m) { m.ownership_lost } else { false }
+            if tracked_lost || has_live_ownership_lost_marker(mut client, fork_prefix.view_of())? {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable Redis fork '${sentinel.fork_identity}' has ownership_lost=true; failing closed"
+                    source_changed_since_restore: .Unknown
                 }
-                _ => false
             }
-            let fork_s_key = prefixed_str_key(fork_prefix.view_of(), sentinel.sentinel_key)
-            let src_s_key = prefixed_str_key(src_prefix.view_of(), sentinel.sentinel_key)
-            let fork_val = redis_get_bytes(mut client, fork_s_key.view_of())?
-            let src_val = redis_get_bytes(mut client, src_s_key.view_of())?
+            let .Some(.Ok(live_snap)) = read_live_ownership_snapshot(mut client, fork_prefix.view_of())? else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "fork namespace missing valid live ownership marker"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+            let live_rec = live_snap.record
+            let live_marker = live_rec.to_ownership_marker()
+            let tracked_matches = match tracked_meta {
+                .Some(m) => live_marker.matches(m.ownership)
+                .None => true
+            }
+            if live_rec.pending_commit
+                || !live_rec.disposable
+                || !(live_rec.resource_kind is .RedisNamespace)
+                || live_rec.resource_identity != sentinel.fork_identity
+                || live_rec.generation > fencing.generation
+                || !tracked_matches
+                || !registry_is_member(mut client, fork_prefix.view_of())?
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "fork namespace ownership marker is uncommitted, unregistered, mismatched, or from a future generation"
+                    source_changed_since_restore: .Unknown
+                }
+            }
 
+            // Condition 1: Verify persisted source identity metadata exists, is readable, and
+            // passes cryptographic integrity verification bound to this fork's ownership marker.
+            let .Some(binding) = live_rec.source_binding else {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "missing saved source identity metadata on disposable Redis fork '${sentinel.fork_identity}'; failing closed"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+            if binding.source_namespace != sentinel.source_identity
+                || (try binding.validate_for_ownership(live_marker)).is_err()
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "saved source identity metadata on fork '${sentinel.fork_identity}' failed integrity verification or source_namespace check"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+
+            // Condition 2: Verify live Redis physical source identity (`INFO server` run_id,
+            // logical DB index, and optional durable `<src_ns>:__btm_source_instance__`) matches
+            // the saved restore-time physical source identity.
+            let live_run_id = redis_server_run_id(mut client)?
+            let live_src_inst_res = read_source_instance_id(mut client, src_prefix.view_of())?
+            if live_run_id != binding.server_run_id
+                || st.connection.db != binding.redis_db
+                || live_src_inst_res != .Ok(binding.source_instance_id.clone())
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "live Redis source diverged from saved physical source identity (server run_id, db, or source instance marker mismatch)"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+
+            // Condition 3: Verify isolation sentinel key is absent from the live source namespace,
+            // and compute purely informational post-restore content drift (`No` / `Yes` / `Unknown`).
+            // Normal later writes to unrelated keys on the SAME physical source NEVER fail
+            // `verified` or `source_untouched`.
+            let src_s_key = prefixed_str_key(src_prefix.view_of(), sentinel.sentinel_key)
+            let source_has_sentinel = redis_exists(mut client, src_s_key.view_of())?
+            let drift = match try compute_namespace_content_watermark(
+                mut client,
+                src_prefix.view_of(),
+                st.unsupported_types.view_of(),
+            ) {
+                .Ok(now_wm) => if now_wm == binding.source_baseline_fingerprint {
+                    btm.core.SourceDriftStatus.No
+                } else {
+                    btm.core.SourceDriftStatus.Yes
+                }
+                .Err(_) => btm.core.SourceDriftStatus.Unknown
+            }
+
+            // TOCTOU re-verify physical source identity after reading source state.
+            let recheck_run_id = redis_server_run_id(mut client)?
+            let recheck_src_inst_res = read_source_instance_id(mut client, src_prefix.view_of())?
+            if recheck_run_id != binding.server_run_id
+                || recheck_src_inst_res != .Ok(binding.source_instance_id.clone())
+            {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "live Redis source physical identity changed during sentinel verification; failing closed"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+
+            let source_untouched = !source_has_sentinel
+
+            let fork_s_key = prefixed_str_key(fork_prefix.view_of(), sentinel.sentinel_key)
+            let fork_s_type = redis_type(mut client, fork_s_key.view_of())?
             let expected_bs: [u8] = sentinel.expected_value
-            let fork_matches = if fork_val is .Some(fb) { bytes_eq(fb.view_of(), expected_bs) } else { false }
-            let source_untouched = st.source_write_count == 0 && (src_val is .None)
-            let verified = live_owner_ok && fork_matches && source_untouched
+            let fork_matches = if fork_s_type == "string" {
+                match redis_get_bytes(mut client, fork_s_key.view_of())? {
+                    .Some(fb) => bytes_eq(fb.view_of(), expected_bs)
+                    .None => false
+                }
+            } else {
+                false
+            }
+
+            // TOCTOU re-verify fork ownership marker, non-revocation, and registry membership
+            // after reading sentinel so concurrent takeover or revocation fails closed.
+            let recheck_fork_ok = !has_live_ownership_lost_marker(mut client, fork_prefix.view_of())?
+                && registry_is_member(mut client, fork_prefix.view_of())?
+                && match read_live_ownership_snapshot(mut client, fork_prefix.view_of())? {
+                    .Some(.Ok(cur_snap)) => bytes_eq(cur_snap.raw_bytes.view_of(), live_snap.raw_bytes.view_of())
+                    _ => false
+                }
+            if !recheck_fork_ok {
+                return btm.core.SentinelVerification {
+                    sentinel_key: sentinel.sentinel_key.clone()
+                    verified: false
+                    observed_fork_identity: sentinel.fork_identity.clone()
+                    source_untouched: false
+                    reason: "disposable Redis fork ownership or registry state changed during sentinel verification; failing closed"
+                    source_changed_since_restore: .Unknown
+                }
+            }
+
+            let verified = fork_matches && source_untouched
             btm.core.SentinelVerification {
                 sentinel_key: sentinel.sentinel_key.clone()
                 verified
                 observed_fork_identity: sentinel.fork_identity.clone()
                 source_untouched
                 reason: if verified {
-                    "live Redis sentinel verified in owned fork namespace and source stayed untouched"
-                } else if !live_owner_ok {
-                    "fork namespace missing valid committed live ownership marker"
-                } else if !fork_matches {
-                    "live Redis sentinel key missing or value mismatch in fork namespace"
+                    if drift == .Yes {
+                        "live Redis sentinel verified in owned fork on same physical source (normal post-restore source edits observed)"
+                    } else {
+                        "live Redis sentinel verified in owned fork namespace and source stayed untouched"
+                    }
+                } else if !source_untouched {
+                    "isolation sentinel key leaked into live source namespace"
                 } else {
-                    "source namespace contained sentinel key or was modified"
+                    "live Redis sentinel key missing or value mismatch in fork namespace"
                 }
+                source_changed_since_restore: drift
             }
         }
     }

@@ -9993,3 +9993,372 @@ test "redis7: clone-guard probe fails closed on timeout, BUSY, NOAUTH/WRONGPASS,
         }
     }
 }
+
+// ============================================================================
+// Phase 4 Cleanup: Redis StagingDir cleanup_owned + Durable Intent + Real SIGKILL
+// ============================================================================
+
+test "redis: P4-cleanup cleanup_owned(StagingDir) cleans completed save staging with 0600 mode, enforces fencing/idempotency, and refuses unmarked foreign dirs, (dev, ino) drift, wrong owner, and intruder files" {
+    provide { std.sys.Host } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "btm_test:p4_stg_cln:$nonce:src"
+        defer cleanup_test_prefix(cfg, src_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-rd-p4-cln-")?
+        defer {
+            match try std.r#test.TempDir.close(move tmp) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+
+        // Seed real Redis 7 source namespace.
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "session:1").view_of(), std.bytes.of_str("payload-secret-1").view_of())?
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "session:2").view_of(), std.bytes.of_str("payload-secret-2").view_of())?
+        }
+
+        let owner_a = mk_owner("owner_p4_rd_a", "run_p4_rd_1", .Some("fk_p4rd_001"))
+        let owner_b = mk_owner("owner_p4_rd_b", "run_p4_rd_2", .Some("fk_p4rd_002"))
+        let fence_2 = mk_fence(src_ns, 2, "holder_p4_rd")
+        let stale_fence_1 = mk_fence(src_ns, 1, "holder_p4_rd")
+        let cp_id = bdev.contract.CheckpointId { value: "cp_rd_p4_cln_01" }
+        let stage_id = "stage:rd:p4cln:$nonce"
+        let stage_dest = mk_dest(.StagingDir, stage_id, src_ns, owner_a, 2)
+
+        // Create an unmarked foreign directory at a different staging_root_id.
+        let foreign_stage_id = "stage:rd:p4foreign:$nonce"
+        let foreign_root = staging_root_dir(tmp.path(), foreign_stage_id)
+        std.sys.Fs.make_dir_all(foreign_root)?
+        std.sys.Fs.write("${foreign_root}/human_notes.txt", std.bytes.of_str("keep-unmarked-foreign"))?
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-p4-cln"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        let al = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move al) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id
+                service_name: "redis-p4-cln"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: stage_dest.clone()
+                fencing: fence_2.clone()
+                captured_at_ms: 1735400001000
+                required: true
+            })? else { std.test.fail_msg("expected Captured for Redis staging cleanup test"); return }
+            assert btm.core.ServiceAdapter.validate_fixture(artifact)?.valid
+
+            let root_dir = staging_root_dir(tmp.path(), stage_id)
+            let marker_path = staging_ownership_marker_path(tmp.path(), stage_id)
+            let intent_path = staging_intent_path(tmp.path(), stage_id)
+            let art_path = staged_artifact_path(tmp.path(), stage_id, artifact.relative_path)?
+            assert std.sys.Fs.exists(root_dir)?
+            assert std.sys.Fs.exists(marker_path)?
+            assert !std.sys.Fs.exists(intent_path)?
+            // Confirm staged snapshot payload file is owner-only 0600!
+            let art_st = std.sys.Fs.lstat(art_path)?
+            assert (art_st.mode & 0o777u16) == 0o600u16
+
+            // 1. Unmarked foreign staging dir MUST be refused and preserved 100% untouched!
+            let foreign_own = mk_dest(.StagingDir, foreign_stage_id, src_ns, owner_a, 2).ownership
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: foreign_own
+                fencing: fence_2.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            assert std.sys.Fs.read_text("${foreign_root}/human_notes.txt")? == "keep-unmarked-foreign"
+
+            // 2. Stale fencing generation MUST fail StaleGeneration and leave staging dir untouched!
+            assert (try btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: stale_fence_1
+            })) is .Err(.StaleGeneration { .. })
+            assert std.sys.Fs.exists(art_path)?
+
+            // 3. Wrong owner MUST return RefusedForeignOrUnowned and leave staging dir untouched!
+            let wrong_own = btm.core.OwnershipMarker {
+                owner: owner_b
+                ..stage_dest.ownership.clone()
+            }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: wrong_own
+                fencing: fence_2.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            assert std.sys.Fs.exists(art_path)?
+
+            // 4. Intruder file planted inside owned staging dir -> MUST refuse & preserve!
+            let intruder = "${root_dir}/services/intruder.txt"
+            std.sys.Fs.write(intruder, std.bytes.of_str("do-not-delete"))?
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: fence_2.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            assert std.sys.Fs.read_text(intruder)? == "do-not-delete"
+            std.sys.Fs.remove(intruder)?
+
+            // 5. (dev, ino) drift on staging root -> MUST refuse & preserve foreign replacement!
+            let saved_root = "${tmp.path()}/saved_owned_root"
+            std.sys.Fs.rename(root_dir, saved_root)?
+            std.sys.Fs.make_dir_all(root_dir)?
+            std.sys.Fs.write("${root_dir}/precious.txt", std.bytes.of_str("foreign-inode"))?
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: fence_2.clone()
+            })? is .RefusedForeignOrUnowned { .. }
+            assert std.sys.Fs.read_text("${root_dir}/precious.txt")? == "foreign-inode"
+            std.sys.Fs.remove_tree(root_dir)?
+            std.sys.Fs.rename(saved_root, root_dir)?
+
+            // 6. Matching owner + fencing + verified (dev, ino) + digest -> Cleaned!
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership.clone()
+                fencing: fence_2.clone()
+            })? is .Cleaned { .. }
+            assert !std.sys.Fs.exists(root_dir)?
+            assert !std.sys.Fs.exists(marker_path)?
+            assert !std.sys.Fs.exists(intent_path)?
+
+            // 7. Second cleanup_owned with matching ownership -> AlreadyCleaned (idempotent)!
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership
+                fencing: fence_2
+            })? is .AlreadyCleaned { .. }
+        }
+
+        // Source Redis namespace stayed untouched; foreign dir stayed untouched.
+        assert std.sys.Fs.read_text("${foreign_root}/human_notes.txt")? == "keep-unmarked-foreign"
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            assert redis_get_bytes(mut c, prefixed_str_key(sp.view_of(), "session:1").view_of())? == .Some(std.bytes.of_str("payload-secret-1"))
+        }
+    }
+}
+
+test "redis: P4-cleanup real OS SIGKILL mid-capture staging dir is cleaned cleanly by startup reconcile, preserves foreign/source data, permits clean retry+restore, and leaves zero leftovers" {
+    provide { std.sys.Host } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "btm_test:p4_stg_sk:$nonce:src"
+        let fork_ns = "btm_test:p4_stg_sk:$nonce:fork"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_ns)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-rd-p4-sk-")?
+        defer {
+            match try std.r#test.TempDir.close(move tmp) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+
+        // Seed real Redis 7 source namespace with multiple keys.
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "alpha").view_of(), std.bytes.of_str("v-alpha-1").view_of())?
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "beta").view_of(), std.bytes.of_str("v-beta-2").view_of())?
+        }
+
+        // Unmarked foreign directory under staging_base_dir that MUST survive reconcile untouched!
+        let foreign_id = "stage:rd:p4sk_foreign:$nonce"
+        let foreign_root = staging_root_dir(tmp.path(), foreign_id)
+        std.sys.Fs.make_dir_all(foreign_root)?
+        std.sys.Fs.write("${foreign_root}/keep.txt", std.bytes.of_str("foreign-must-survive"))?
+
+        let owner_a = mk_owner("owner_p4_sk_a", "run_p4_sk_1", .Some("fk_p4sk_001"))
+        let fence_2 = mk_fence(src_ns, 2, "holder_p4_sk")
+        let cp1 = bdev.contract.CheckpointId { value: "cp_rd_p4_sk_01" }
+        let stage_id = "stage:rd:p4sk:$nonce"
+        let stage_dest = mk_dest(.StagingDir, stage_id, src_ns, owner_a, 2)
+        let root_dir = staging_root_dir(tmp.path(), stage_id)
+        let marker_path = staging_ownership_marker_path(tmp.path(), stage_id)
+        let intent_path = staging_intent_path(tmp.path(), stage_id)
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-p4-sk"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        // Part A: Trigger real adapter mid-capture crash leaving durable staging_intent + pending marker.
+        let al1 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move al1) } {
+            std.sync.Shared.with_mutex(adapter_h) { mut st =>
+                st.capture_fault_inject = .SimulateCrashAfterStagingWrite
+            }
+            assert (try btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp1.clone()
+                service_name: "redis-p4-sk"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: stage_dest.clone()
+                fencing: fence_2.clone()
+                captured_at_ms: 1735400010000
+                required: true
+            })) is .Err(.TransientFailure { .. })
+        }
+        assert std.sys.Fs.exists(root_dir)?
+        assert std.sys.Fs.exists(marker_path)?
+        assert std.sys.Fs.exists(intent_path)?
+
+        // Prepare real OS SIGKILL mid-write scenario: clear recorded artifact_file_id (just as if
+        // SIGKILL landed while streaming bytes into `services/redis_1.json`), remove the completed
+        // file, and spawn a real OS child process streaming partial Redis snapshot chunks to disk,
+        // then send OS SIGKILL (signal 9) mid-write!
+        let irec = read_staging_intent_file(intent_path)?
+        let target_art_path = staged_artifact_path(tmp.path(), stage_id, irec.relative_path)?
+        std.sys.Fs.remove(target_art_path)?
+        let mid_intent = StagingCaptureIntentRecord { artifact_file_id: .None, ..irec.clone() }
+        std.sys.Fs.write(intent_path, std.bytes.of_str(std.json.encode(mid_intent)))?
+        let mid_sc = read_staging_ownership_marker_file(marker_path)?
+        let mid_sc_pending = StagingOwnershipSidecar { artifact_file_id: .None, ..mid_sc }
+        std.sys.Fs.write(marker_path, std.bytes.of_str(std.json.encode(mid_sc_pending)))?
+
+        let writer_py = "import os, sys, time\np = sys.argv[1]\nfd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)\nchunk = b'{\"partial_redis_snapshot\":\"' + (b'A' * 65536)\nos.write(fd, chunk)\nos.fsync(fd)\nsys.stdout.write('WRITING\\n')\nsys.stdout.flush()\nwhile True:\n    os.write(fd, b'B' * 4096)\n    time.sleep(0.02)\n"
+        let wcmd = std.sys.Command {
+            program: "/usr/bin/python3"
+            args: ["-c", writer_py, target_art_path.clone()]
+            cwd: ""
+            env: .None
+            stdout: .Capture
+            stderr: .Capture
+            timeout_ns: 0u64
+        }
+        {
+            let wchild = std.sys.spawn_io(wcmd, std.sys.SpawnOptions {
+                stdin: .Null
+                stdout: .Capture
+                stderr: .Capture
+                own_group: true
+                reset_sigpipe: false
+                detached: false
+            })?
+            let wpid = wchild.pid().to_u64()
+            let rbuf = std.bytes.Bytes.new()
+            let rdead = std.sys.Clock.now().saturating_add(5_000_000_000u64)
+            let got_writing = false
+            while std.sys.Clock.now() < rdead {
+                let ch = std.bytes.Bytes.new()
+                match try wchild.read_stdout_within(mut ch, 200_000_000u64) {
+                    .Ok(0) => break
+                    .Ok(_) => {
+                        rbuf.push_bytes(ch.view_of())
+                        if (rbuf.to_str() ?? "").contains("WRITING") {
+                            got_writing = true
+                            break
+                        }
+                    }
+                    .Err(std.sys.IoError { kind: .TimedOut, .. }) => ()
+                    .Err(_) => break
+                }
+            }
+            let k_res = try std.sys.Process.kill(wpid, 9i32)
+            let w_res = try wchild.wait_within(5_000_000_000u64)
+            std.sys.IoChild.abort(move wchild)
+            assert got_writing && k_res.is_ok()
+            assert w_res is .Ok(.Some(.Signal { number: 9u8 }))
+        }
+        assert std.sys.Fs.exists(target_art_path)?
+        assert std.sys.Fs.lstat(target_art_path)?.len >= 65536
+
+        // Guard check: if an intruder file is present inside the interrupted staging dir,
+        // startup reconcile MUST fail closed (RefusedStagingConflict) and preserve everything!
+        let intruder = "${root_dir}/foreign_file.txt"
+        std.sys.Fs.write(intruder, std.bytes.of_str("hands-off"))?
+        let guard_acts = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_on_startup()? }
+        assert guard_acts.len() == 1 && (guard_acts[0] is .RefusedStagingConflict { .. })
+        assert std.sys.Fs.read_text(intruder)? == "hands-off"
+        std.sys.Fs.remove(intruder)?
+
+        // Startup reconcile MUST cleanly remove the SIGKILL-interrupted staging dir, partial file,
+        // pending marker, and staging intent on PASS 1!
+        let rec_acts = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_on_startup()? }
+        assert rec_acts == [.CleanedInterruptedStaging { staging_root_id: stage_id.clone() }]
+        assert !std.sys.Fs.exists(root_dir)?
+        assert !std.sys.Fs.exists(marker_path)?
+        assert !std.sys.Fs.exists(intent_path)?
+        // Pass 2 is completely clean!
+        let rec_acts2 = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_on_startup()? }
+        assert rec_acts2.is_empty()
+        // Foreign dir untouched!
+        assert std.sys.Fs.read_text("${foreign_root}/keep.txt")? == "foreign-must-survive"
+
+        // Part B: Subsequent clean capture (reusing the EXACT same stage_id!), restore to disposable
+        // fork, sentinel verify, cleanup_owned(RedisNamespace), AND cleanup_owned(StagingDir)!
+        let fork_dest = mk_dest(.RedisNamespace, fork_ns, src_ns, owner_a, 2)
+        let al2 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move al2) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp1.clone()
+                service_name: "redis-p4-sk"
+                kind: .Redis
+                source_namespace: src_ns.clone()
+                staging_destination: stage_dest.clone()
+                fencing: fence_2.clone()
+                captured_at_ms: 1735400020000
+                required: true
+            })? else { std.test.fail_msg("expected clean Captured after SIGKILL reconcile"); return }
+            assert btm.core.ServiceAdapter.validate_fixture(artifact)?.valid
+
+            let mat = materialize_staged(tmp.path(), cp1, artifact, "lease_p4_sk", 2)?
+            let sent = btm.core.IsolationSentinel {
+                sentinel_key: "p4_sk_sentinel"
+                expected_value: "ok-isolated"
+                source_identity: src_ns.clone()
+                fork_identity: fork_ns.clone()
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp1
+                service_name: "redis-p4-sk"
+                kind: .Redis
+                materialized: mat
+                destination: fork_dest.clone()
+                fencing: fence_2.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: 1735400021000
+                sentinel: .Some(sent.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+
+            let sv = btm.core.ServiceAdapter.verify_isolation(sent, fence_2)?
+            assert sv.verified && sv.source_untouched
+
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_dest.ownership
+                fencing: fence_2.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: stage_dest.ownership
+                fencing: fence_2
+            })? is .Cleaned { .. }
+            assert !std.sys.Fs.exists(root_dir)?
+            assert !std.sys.Fs.exists(marker_path)?
+            assert !std.sys.Fs.exists(intent_path)?
+        }
+
+        // Remove our test source namespace and confirm zero residue for src_ns & fork_ns in Redis!
+        cleanup_test_prefix(cfg, src_ns)
+        cleanup_test_prefix(cfg, fork_ns)
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(src_ns).view_of())?.is_empty()
+            assert redis_scan_prefix(mut c, namespace_key_prefix(fork_ns).view_of())?.is_empty()
+        }
+    }
+}

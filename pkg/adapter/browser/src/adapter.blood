@@ -25,16 +25,21 @@ pub enum HandoffFaultPoint {
     CrashDuringPendingFirstRestoreWithTmp
     /// Simulates source profile becoming unreadable right before capture's final verification read.
     CaptureFinalReadFailure
+    /// Simulates abrupt crash (NO in-process rollback!) mid-capture leaving pre-recorded pending staging temp file.
+    CrashDuringPendingCaptureWithTmp
+    /// Simulates abrupt crash (NO in-process rollback!) mid-capture after writing staged blob, before marker commit.
+    CrashDuringPendingCaptureAfterBlob
 }
 
 /// Typed outcome emitted by `AdapterState.reconcile_on_startup` when scanning for interrupted
-/// handoff journals or uncommitted first-time restores after a restart.
+/// handoff journals, uncommitted first-time restores, or interrupted capture staging dirs after a restart.
 @derive(Eq, Show, std.Json)
 pub enum StartupReconcileAction {
     Clean
     HandoffRolledBack { destination_identity: str }
     HandoffRolledForward { destination_identity: str }
     PendingRestoreCleaned { destination_identity: str }
+    PendingCaptureCleaned { destination_identity: str }
     NeedsManualInspection { destination_identity: str, reason: str }
 }
 
@@ -969,7 +974,10 @@ priv fn reconcile_pending_first_restore(
     if !sc.pending_commit || sc.ownership_lost {
         return .None
     }
-    let rid = sc.ownership.resource_identity
+    if sc.ownership.resource_kind is .StagingDir {
+        return reconcile_pending_capture_staging(st, snap, marker_path, dest_dir, parent_dir)
+    }
+    let rid = sc.ownership.resource_identity.clone()
     if has_untrusted_symlink_component(dest_dir)
         || path_aliases_or_overlaps(dest_dir, st.source_profile_path)
     {
@@ -1124,10 +1132,216 @@ priv fn reconcile_pending_first_restore(
     .Some(StartupReconcileAction.PendingRestoreCleaned { destination_identity: rid })
 }
 
-/// Scans `forks_root_dir` (and parent directories of any registered explicit fork paths) to
-/// cleanly recover interrupted higher-generation `OwnershipHandoff` journals (rolling back
-/// pre-commit crashes or rolling forward post-commit crashes) and interrupted first-time
-/// restores (`pending_commit == true`). Enforces live fencing generation.
+/// Reconciles an interrupted capture staging directory (`pending_commit == true` and
+/// `resource_kind == .StagingDir`), strictly verifying `(dev, ino)` of both `stage_dir` and
+/// `stage_dir/browser`, canonical path, source profile identity binding, and exact planned
+/// staging filenames so unmarked/foreign directories or user files are NEVER touched.
+priv fn reconcile_pending_capture_staging(
+    st: AdapterState,
+    snap: MarkerSnapshot,
+    marker_path: str,
+    stage_dir: str,
+    parent_dir: str,
+) -> Option<StartupReconcileAction> needs { std.sys.Fs } {
+    let sc = snap.sidecar
+    let rid = sc.ownership.resource_identity.clone()
+    if sc.source_profile_identity is .Some(src_id) && src_id != st.source_profile_identity {
+        // Belongs to a different source browser profile sharing the parent directory; leave untouched.
+        return .None
+    }
+    if has_untrusted_symlink_component(stage_dir)
+        || has_untrusted_symlink_component(marker_path)
+        || path_aliases_or_overlaps(stage_dir, st.source_profile_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending capture staging dir '$stage_dir' traverses a symlink or overlaps source profile"
+        })
+    }
+    if sc.canonical_path != canonicalize_with_existing_ancestor(stage_dir) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending capture staging canonical_path mismatches '$stage_dir'"
+        })
+    }
+
+    if path_present_or_dangling(stage_dir) {
+        let .Some(expected_dfid) = sc.dir_id else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending capture staging sidecar missing bound dir_id; preserving directory"
+            })
+        }
+        if (try stat_bound_dir_id(stage_dir)) != .Ok(expected_dfid) {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending capture staging dir '$stage_dir' (dev, ino) drifted from bound dir_id; preserving foreign directory"
+            })
+        }
+        let .Some(rel) = sc.pending_staging_rel_path else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending capture staging sidecar missing pending_staging_rel_path; preserving directory"
+            })
+        }
+        let rel_segs = rel.split("/")
+        if rel_segs.len() != 2 || rel_segs[0] != "browser" || rel_segs[1].is_empty() {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending capture staging sidecar has unexpected pending_staging_rel_path '$rel'"
+            })
+        }
+        let planned_blob_name = rel_segs[1]
+        let .Ok(top_entries) = try std.sys.Fs.list(stage_dir) else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "cannot list pending capture staging dir '$stage_dir'"
+            })
+        }
+        let has_browser_sub = false
+        for ent in top_entries {
+            if ent.name != "browser" {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "unexpected foreign entry '${ent.name}' inside pending capture staging dir '$stage_dir'; preserving intact"
+                })
+            }
+            has_browser_sub = true
+        }
+        let sub_dir = std.path.normalize("${stage_dir}/browser")
+        if has_browser_sub {
+            if has_untrusted_symlink_component(sub_dir) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "pending capture subdir '$sub_dir' is a symlink; preserving intact"
+                })
+            }
+            let .Ok(live_sub_fid) = try stat_bound_dir_id(sub_dir) else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "pending capture subdir '$sub_dir' is not a real directory; preserving intact"
+                })
+            }
+            if sc.pending_staging_sub_dir_id is .Some(exp_sfid) && live_sub_fid != exp_sfid {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "pending capture subdir '$sub_dir' (dev, ino) drifted; preserving intact"
+                })
+            }
+            let .Ok(sub_entries) = try std.sys.Fs.list(sub_dir) else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "cannot list pending capture subdir '$sub_dir'"
+                })
+            }
+            let recorded_blob_fid: Option<BoundFileId> = if !sc.owned_files.is_empty() && sc.owned_files[0].relative_path == rel {
+                .Some(sc.owned_files[0].file_id)
+            } else {
+                .None
+            }
+            let verified_files: Vec<(str, BoundFileId)> = []
+            for sent in sub_entries {
+                let full = std.path.normalize("${sub_dir}/${sent.name}")
+                let .Ok(cst) = try std.sys.Fs.lstat(full) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "failed lstat on pending capture entry '$full'"
+                    })
+                }
+                if !(cst.kind is .File) || cst.nlink > 1 {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "pending capture entry '$full' is non-regular or multi-linked (nlink=${cst.nlink}); preserving intact"
+                    })
+                }
+                let .Ok(live_fid) = try stat_bound_file_id(full) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "cannot read file_id of pending capture entry '$full'"
+                    })
+                }
+                let is_planned_blob = sent.name == planned_blob_name
+                let is_planned_tmp = match sc.pending_staging_tmp_name {
+                    .Some(tn) => sent.name == tn
+                    .None => false
+                }
+                if is_planned_blob {
+                    if recorded_blob_fid is .Some(exp_bfid) && live_fid != exp_bfid {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            destination_identity: rid
+                            reason: "pending capture blob '$full' (dev, ino) drifted; preserving intact"
+                        })
+                    }
+                    if sc.expected_artifact_digest is .Some(exp_d) {
+                        let bytes_opt: Option<Vec<u8>> = try std.sys.Fs.read(full)
+                        let .Some(b) = bytes_opt else {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                destination_identity: rid
+                                reason: "failed reading pending capture blob '$full' for digest check"
+                            })
+                        }
+                        if btm.core.sha256_hex_digest(b) != exp_d {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                destination_identity: rid
+                                reason: "pending capture blob '$full' digest mismatches expected capture payload; preserving intact"
+                            })
+                        }
+                    }
+                    verified_files.push((full, live_fid))
+                } else if is_planned_tmp {
+                    // Pre-recorded `.btm-br-excl-stage-*.tmp` inside our `(dev, ino)`-verified
+                    // staging subdir: may be partial bytes if SIGKILL landed mid-write!
+                    verified_files.push((full, live_fid))
+                } else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "unexpected foreign file '${sent.name}' inside pending capture subdir '$sub_dir'; preserving intact"
+                    })
+                }
+            }
+            for (full, expected_fid) in verified_files {
+                match remove_if_file_id_strict(full, expected_fid) {
+                    .Removed | .AlreadyAbsent => ()
+                    .InodeMismatch { detail } | .ContentMismatch { detail } | .IoFailed { detail } => {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            destination_identity: rid
+                            reason: "failed verified removal of pending capture file '$full': $detail"
+                        })
+                    }
+                }
+            }
+            if (try stat_bound_dir_id(sub_dir)) != .Ok(live_sub_fid) || !try_remove_empty_dir(sub_dir) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "failed removing pending capture subdir '$sub_dir'"
+                })
+            }
+        }
+        let dir_existed_before = sc.pending_staging_dir_existed ?? false
+        if !dir_existed_before {
+            if (try stat_bound_dir_id(stage_dir)) != .Ok(expected_dfid) || !try_remove_empty_dir(stage_dir) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "failed removing pending capture staging dir '$stage_dir'"
+                })
+            }
+        }
+    }
+    if !remove_matching_marker(marker_path, snap.fid, snap.bytes) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending capture ownership marker changed before removal"
+        })
+    }
+    let _ = sync_dir_best_effort(parent_dir)
+    .Some(StartupReconcileAction.PendingCaptureCleaned { destination_identity: rid })
+}
+
+/// Scans `forks_root_dir`, `staging_root_dir`, and parent directories of any registered explicit
+/// fork or staging paths to cleanly recover interrupted higher-generation `OwnershipHandoff`
+/// journals (rolling back pre-commit crashes or rolling forward post-commit crashes), interrupted
+/// first-time restores (`pending_commit == true`), AND interrupted captures (`pending_commit == true`
+/// on `StagingDir`). Enforces live fencing generation.
 pub fn AdapterState.reconcile_on_startup(
     mut st: AdapterState,
     fencing: btm.core.FencingToken,
@@ -1137,6 +1351,9 @@ pub fn AdapterState.reconcile_on_startup(
     let seen_dirs: Set<str> = Set.new()
     if seen_dirs.insert(st.forks_root_dir.clone()) {
         scan_dirs.push(st.forks_root_dir.clone())
+    }
+    if seen_dirs.insert(st.staging_root_dir.clone()) {
+        scan_dirs.push(st.staging_root_dir.clone())
     }
     for k in st.explicit_paths.keys_view() {
         if st.explicit_paths.lookup(k) is .Some(p) {
@@ -1350,6 +1567,15 @@ pub layer BrowserAdapter.Playwright(
 
             let digest = btm.core.sha256_hex_digest(bytes)
             let staging_dir_existed = path_exists_safe(staging_dir)
+            let stage_parent_dir = match try std.path.parent(staging_dir) {
+                .Ok(p) if !p.is_empty() => p
+                _ => "."
+            }
+            if has_untrusted_symlink_component(stage_parent_dir) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging parent directory '$stage_parent_dir' traverses a symbolic link"
+                }
+            }
             try {
                 std.sys.Fs.make_dir_all(sub_dir)?
             } catch {
@@ -1358,13 +1584,102 @@ pub layer BrowserAdapter.Playwright(
                     reason: "failed creating staging dir '$sub_dir': $err"
                 }
             }
-            let blob_fid = match try create_exclusive_file_bytes_bound(blob_path, bytes) {
+            let stage_dir_fid = match try stat_bound_dir_id(staging_dir) {
+                .Ok(fid) => fid
+                .Err(err) => {
+                    let _ = try_remove_empty_dir(sub_dir)
+                    if !staging_dir_existed {
+                        let _ = try_remove_empty_dir(staging_dir)
+                    }
+                    fail err.clone()
+                }
+            }
+            let sub_dir_fid = match try stat_bound_dir_id(sub_dir) {
+                .Ok(fid) => fid
+                .Err(err) => {
+                    let _ = try_remove_empty_dir(sub_dir)
+                    if !staging_dir_existed {
+                        let _ = try_remove_empty_dir(staging_dir)
+                    }
+                    fail err.clone()
+                }
+            }
+            let canon_stage = canonicalize_with_existing_ancestor(staging_dir)
+            let tmp_salt = st.next_tmp_seq
+            st.next_tmp_seq = tmp_salt + 1
+            let stage_tmp_name = ".btm-br-excl-stage-${tmp_salt}.tmp"
+            let stage_tmp_path = std.path.normalize("${sub_dir}/${stage_tmp_name}")
+
+            // Persist durable pending staging-intent ownership sidecar (`pending_commit: true`,
+            // mode `0600`) bound to `(stage_dir_fid, sub_dir_fid)` BEFORE writing ANY staged
+            // capture bytes so `SIGKILL` mid-capture is cleanly recovered by `reconcile_on_startup`!
+            let pending_sidecar = OwnershipSidecar {
+                version: BROWSER_OWNERSHIP_SIDECAR_VERSION
+                ownership: req.staging_destination.ownership.clone()
+                ownership_lost: false
+                cleanup_attempts: 0
+                pending_commit: true
+                dir_id: .Some(stage_dir_fid)
+                canonical_path: canon_stage.clone()
+                source_profile_identity: .Some(st.source_profile_identity.clone())
+                expected_artifact_digest: .Some(digest.clone())
+                expected_redacted: .Some(bundle.redacted)
+                owned_files: []
+                pending_staging_rel_path: .Some(rel.clone())
+                pending_staging_sub_dir_id: .Some(sub_dir_fid)
+                pending_staging_tmp_name: .Some(stage_tmp_name.clone())
+                pending_staging_dir_existed: .Some(staging_dir_existed)
+            }
+            let pending_marker_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
+            let cur_marker_fid = match try create_exclusive_file_bytes_bound(
+                stage_marker_path,
+                pending_marker_bytes,
+            ) {
                 .Ok(.Some(fid)) => fid
                 .Ok(.None) => {
                     let _ = try_remove_empty_dir(sub_dir)
                     if !staging_dir_existed {
                         let _ = try_remove_empty_dir(staging_dir)
                     }
+                    return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                        destination_identity: staging_id.clone()
+                        current_owner_id: "unowned_foreign"
+                        reason: "staging ownership marker '$stage_marker_path' became occupied"
+                    }
+                }
+                .Err(err) => {
+                    let _ = try_remove_empty_dir(sub_dir)
+                    if !staging_dir_existed {
+                        let _ = try_remove_empty_dir(staging_dir)
+                    }
+                    fail err.clone()
+                }
+            }
+            let cur_marker_bytes = pending_marker_bytes
+            let _ = sync_dir_best_effort(stage_parent_dir)
+
+            // Simulated hard-kill mid-capture leaving pre-recorded pending staging temp file on disk!
+            if st.handoff_fault is .CrashDuringPendingCaptureWithTmp {
+                st.handoff_fault = .None
+                let _ = create_exclusive_pending_tmp_only(stage_tmp_path, bytes)?
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_capture.simulated_crash_pending_tmp"
+                    reason: "simulated abrupt crash leaving recorded pending capture temp file '$stage_tmp_name' inside staging dir"
+                }
+            }
+
+            let blob_fid = match try create_exclusive_file_bytes_bound_with_tmp(
+                blob_path,
+                stage_tmp_path,
+                bytes,
+            ) {
+                .Ok(.Some(fid)) => fid
+                .Ok(.None) => {
+                    let _ = try_remove_empty_dir(sub_dir)
+                    if !staging_dir_existed {
+                        let _ = try_remove_empty_dir(staging_dir)
+                    }
+                    let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "unowned_foreign"
@@ -1376,20 +1691,50 @@ pub layer BrowserAdapter.Playwright(
                     if !staging_dir_existed {
                         let _ = try_remove_empty_dir(staging_dir)
                     }
+                    let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
                     fail err.clone()
                 }
             }
-            let stage_dir_fid = match try stat_bound_dir_id(staging_dir) {
-                .Ok(fid) => fid
+
+            // Immediately bind `blob_fid` into the pending ownership sidecar before final read check!
+            let pending_with_blob = OwnershipSidecar {
+                owned_files: [OwnedProfileFile {
+                    relative_path: rel.clone()
+                    file_id: blob_fid
+                    content_digest: digest.clone()
+                }]
+                ..pending_sidecar
+            }
+            let pwb_bytes = std.bytes.of_str(std.json.encode(pending_with_blob))
+            match try replace_bound_file_atomic(
+                stage_marker_path,
+                st.source_profile_path,
+                cur_marker_fid,
+                cur_marker_bytes,
+                pwb_bytes,
+            ) {
+                .Ok(next_fid) => {
+                    cur_marker_fid = next_fid
+                    cur_marker_bytes = pwb_bytes
+                }
                 .Err(err) => {
                     cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                    let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
                     fail err.clone()
                 }
             }
-            let canon_stage = canonicalize_with_existing_ancestor(staging_dir)
+
+            // Simulated hard-kill after writing staged blob, before committing ownership marker!
+            if st.handoff_fault is .CrashDuringPendingCaptureAfterBlob {
+                st.handoff_fault = .None
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_capture.simulated_crash_after_blob"
+                    reason: "simulated abrupt crash after writing staged blob before marker commit"
+                }
+            }
 
             // Confirm source profile stayed readable and unchanged during staging capture;
-            // roll back the staged blob cleanly on ANY final read error OR digest drift!
+            // roll back the staged blob AND pending marker cleanly on ANY final read error OR digest drift!
             let final_read_fault = st.handoff_fault is .CaptureFinalReadFailure
             if final_read_fault {
                 st.handoff_fault = .None
@@ -1407,17 +1752,20 @@ pub layer BrowserAdapter.Playwright(
                 .Ok((_, _, d)) => d
                 .Err(err) => {
                     cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                    let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
                     fail err.clone()
                 }
             }
             if raw_digest_after != raw_digest_before {
                 cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
                     reason: "source browser profile mutated concurrently during capture"
                 }
             }
 
+            // Atomically commit final ownership sidecar (`pending_commit: false`)!
             let sidecar = OwnershipSidecar {
                 version: BROWSER_OWNERSHIP_SIDECAR_VERSION
                 ownership: req.staging_destination.ownership.clone()
@@ -1436,23 +1784,20 @@ pub layer BrowserAdapter.Playwright(
                 }]
             }
             let marker_bytes = std.bytes.of_str(std.json.encode(sidecar))
-            match try create_exclusive_file_bytes_bound(stage_marker_path, marker_bytes) {
-                .Ok(.Some(_)) => ()
-                .Ok(.None) => {
-                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
-                    return btm.core.CaptureOutcome.RefusedStagingOccupied {
-                        destination_identity: staging_id.clone()
-                        current_owner_id: "unowned_foreign"
-                        reason: "staging ownership marker '$stage_marker_path' became occupied"
-                    }
-                }
-                .Err(err) => {
-                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
-                    fail err.clone()
-                }
+            if (try replace_bound_file_atomic(
+                stage_marker_path,
+                st.source_profile_path,
+                cur_marker_fid,
+                cur_marker_bytes,
+                marker_bytes,
+            )) is .Err(err) {
+                cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                let _ = remove_matching_marker(stage_marker_path, cur_marker_fid, cur_marker_bytes)
+                fail err.clone()
             }
             let _ = sync_dir_best_effort(sub_dir)
             let _ = sync_dir_best_effort(staging_dir)
+            let _ = sync_dir_best_effort(stage_parent_dir)
 
             st.next_art_seq = seq + 1
             st.staged_dirs.insert(staging_id.clone(), staging_dir)

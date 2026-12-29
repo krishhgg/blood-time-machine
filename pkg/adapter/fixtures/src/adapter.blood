@@ -1994,6 +1994,13 @@ pub layer ServiceAdapter.Fixtures(
                         reason: "disposable destination '$dest_dir' was modified before handoff rename; preserving human edits"
                     }
                 }
+                // Record verified in-fork JobQueue job IDs (under held dest_q_fence!) so interrupted
+                // backup deletion recognizes any legitimately enqueued/delivered in-fork leases!
+                let prior_q_jobs: Vec<str> = if prior_sc.ownership.resource_kind is .JobQueueNamespace {
+                    collect_verified_queue_job_ids(dest_dir)
+                } else {
+                    []
+                }
 
                 // First rename: dest_dir -> bak_dir, marker_path -> bak_marker (journal already durable!)
                 try {
@@ -2014,6 +2021,7 @@ pub layer ServiceAdapter.Fixtures(
                 let _ = sync_dir_best_effort(dest_parent)
                 let moved_journal = OperationJournal {
                     phase: .PriorMovedToBackup
+                    prior_queue_job_ids: prior_q_jobs.clone()
                     ..populated_journal
                 }
                 write_operation_journal(st.state_dir, moved_journal, st.source_root_dir)?
@@ -2072,7 +2080,7 @@ pub layer ServiceAdapter.Fixtures(
                 }
                 if prior_dir_id_opt is .Some(pid)
                     && (try stat_bound_dir_id(bak_dir)) == .Ok(pid)
-                    && verify_dir_entries_strictly_owned(bak_dir, prior_sc)
+                    && verify_dir_entries_strictly_owned_with_extra_jobs(bak_dir, prior_sc, prior_q_jobs)
                 {
                     remove_owned_tree_safe(bak_dir, st.source_root_dir)?
                 } else {
@@ -2283,22 +2291,82 @@ pub layer ServiceAdapter.Fixtures(
                 }
             }
 
-            // For JobQueueNamespace forks, refuse cleanup while any fork worker holds an active lock!
-            if sidecar.ownership.resource_kind is .JobQueueNamespace {
-                let probe = probe_queue_active_workers(target_path, true)?
-                if probe.fence_locked_by_worker || probe.active_job_lease_count > 0 {
+            // For JobQueueNamespace forks, acquire AND HOLD the exclusive queue fence lock across
+            // the active-worker lease probe, ownership verification, journal write, AND full
+            // directory removal so NO concurrent worker can claim or complete a job mid-cleanup!
+            let cleanup_q_fence: OptionalFenceFd = if sidecar.ownership.resource_kind is .JobQueueNamespace {
+                let qfp = queue_fence_lock_path(target_path)
+                let qfd = match try std.sys.Fs.open(qfp, std.sys.OpenHow.ReadWriteCreateNoFollow) {
+                    .Ok(f) => move f
+                    .Err(err) => {
+                        return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: sidecar.ownership.resource_kind
+                                resource_identity: rid.clone()
+                                owner: sidecar.ownership.owner.clone()
+                                generation: sidecar.ownership.generation
+                                reason: "failed opening job queue fence '$qfp' during cleanup: $err"
+                                cause: .TransientFailure { retryable: true, retry_count: req.attempt_number }
+                            }
+                        }
+                    }
+                }
+                match try std.sys.Fs.lock(qfd, std.os.FlockMode.ExclusiveNonBlocking) {
+                    .Ok(_) => ()
+                    .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                        std.sys.Fs.close_quiet(move qfd)
+                        return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: sidecar.ownership.resource_kind
+                                resource_identity: rid.clone()
+                                owner: sidecar.ownership.owner.clone()
+                                generation: sidecar.ownership.generation
+                                reason: "disposable job queue fork '$rid' has an active worker holding queue fence; retry after workers exit"
+                                cause: .TransientFailure { retryable: true, retry_count: req.attempt_number }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        std.sys.Fs.close_quiet(move qfd)
+                        return btm.core.CleanupOutcome.TransientFailure {
+                            record: btm.core.UnresolvedCleanupRecord {
+                                resource_kind: sidecar.ownership.resource_kind
+                                resource_identity: rid.clone()
+                                owner: sidecar.ownership.owner.clone()
+                                generation: sidecar.ownership.generation
+                                reason: "failed locking job queue fence '$qfp' during cleanup: $err"
+                                cause: .TransientFailure { retryable: true, retry_count: req.attempt_number }
+                            }
+                        }
+                    }
+                }
+                let probe = match try probe_queue_active_workers(target_path, false) {
+                    .Ok(p) => p
+                    .Err(err) => {
+                        unlock_quiet(qfd)
+                        std.sys.Fs.close_quiet(move qfd)
+                        fail err.clone()
+                    }
+                }
+                if probe.active_job_lease_count > 0 {
+                    unlock_quiet(qfd)
+                    std.sys.Fs.close_quiet(move qfd)
                     return btm.core.CleanupOutcome.TransientFailure {
                         record: btm.core.UnresolvedCleanupRecord {
                             resource_kind: sidecar.ownership.resource_kind
                             resource_identity: rid.clone()
                             owner: sidecar.ownership.owner.clone()
                             generation: sidecar.ownership.generation
-                            reason: "disposable job queue fork '$rid' has active worker lock(s); retry after workers exit"
+                            reason: "disposable job queue fork '$rid' has ${probe.active_job_lease_count} active worker lease lock(s); retry after workers exit"
                             cause: .TransientFailure { retryable: true, retry_count: req.attempt_number }
                         }
                     }
                 }
+                OptionalFenceFd { fd: .Some(move qfd) }
+            } else {
+                OptionalFenceFd { fd: .None }
             }
+            defer release_optional_fence_fd(move cleanup_q_fence)
 
             // Strictly verify NO foreign/human files exist inside target_path before deleting!
             if !verify_dir_entries_strictly_owned(target_path, sidecar) {
@@ -2306,6 +2374,12 @@ pub layer ServiceAdapter.Fixtures(
                     resource_identity: rid.clone()
                     reason: "unexpected or modified foreign entry inside '$target_path'; preserving all files"
                 }
+            }
+
+            let prior_q_jobs: Vec<str> = if sidecar.ownership.resource_kind is .JobQueueNamespace {
+                collect_verified_queue_job_ids(target_path)
+            } else {
+                []
             }
 
             let op_seq = st.next_op_seq
@@ -2326,6 +2400,7 @@ pub layer ServiceAdapter.Fixtures(
                 prior_dir_id: .Some(sidecar.dir_id)
                 prior_marker_fid: .Some(snap.fid)
                 prior_ownership: .Some(sidecar.ownership.clone())
+                prior_queue_job_ids: prior_q_jobs
             }
             write_operation_journal(st.state_dir, cln_journal, st.source_root_dir)?
 

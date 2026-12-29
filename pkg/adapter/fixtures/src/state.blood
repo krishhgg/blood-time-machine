@@ -266,6 +266,7 @@ pub struct OperationJournal {
     @std.Json(omit_empty) pub prior_marker_fid: Option<BoundFileId> = .None
     @std.Json(omit_empty) pub prior_ownership: Option<btm.core.OwnershipMarker> = .None
     @std.Json(omit_empty) pub prior_sidecar: Option<OwnershipSidecar> = .None
+    pub prior_queue_job_ids: Vec<str> = []
     @std.Json(omit_empty) pub new_ownership: Option<btm.core.OwnershipMarker> = .None
 }
 
@@ -317,6 +318,14 @@ pub fn OperationJournal.validate(j: OperationJournal) fails { btm.core.AdapterEr
     }
     if j.prior_sidecar is .Some(sc) {
         sc.validate()?
+    }
+    for qid in j.prior_queue_job_ids {
+        if !bdev.contract.is_valid_opaque_id(qid) {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: j.journal_id.clone()
+                reason: "operation journal has invalid prior_queue_job_id '$qid'"
+            }
+        }
     }
 }
 
@@ -1282,15 +1291,11 @@ pub fn write_durable_atomic_bytes(
     fid
 }
 
-/// Atomically creates a brand-new regular file at `dest_path` without clobbering any existing
-/// file (`O_CREAT | O_EXCL` temp inside `temp_dir` + `fsync` + `hard_link(2)` + unlink temp +
-/// `sync_dir`). Keeping `temp_dir` on the same filesystem (for example `<queue>/.tmp/`) prevents
-/// transient `.btm-fix-excl-*.tmp` files from ever appearing inside `pending/` or `delivered/`.
-/// Returns `Some(fid)` on commit, or `None` if `dest_path` already existed.
-pub fn create_exclusive_file_bytes_in_temp_dir(
+priv fn create_exclusive_file_bytes_impl(
     dest_path: str,
     temp_dir: str,
     bytes: [u8],
+    create_dirs: bool,
 ) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if has_untrusted_symlink_component(dest_path) || has_untrusted_symlink_component(temp_dir) {
         fail btm.core.AdapterError.PreconditionFailed {
@@ -1306,8 +1311,18 @@ pub fn create_exclusive_file_bytes_in_temp_dir(
         _ => "."
     }
     let norm_tmp_dir = std.path.normalize(temp_dir)
-    ensure_real_dir_all(parent_dir)?
-    ensure_real_dir_all(norm_tmp_dir)?
+    if create_dirs {
+        ensure_real_dir_all(parent_dir)?
+        ensure_real_dir_all(norm_tmp_dir)?
+    } else {
+        if !probe_path_exists_strict(parent_dir)? || !probe_path_exists_strict(norm_tmp_dir)? {
+            fail btm.core.AdapterError.NotFound {
+                resource: norm_dest.clone()
+            }
+        }
+        let _ = stat_bound_dir_id(parent_dir)?
+        let _ = stat_bound_dir_id(norm_tmp_dir)?
+    }
     let allocated: Option<(str, BoundFileId)> = .None
     for attempt in 0u64..32u64 {
         let (pid, seed) = std.sys.Fs.temp_seed("btm-fix-excl")
@@ -1402,6 +1417,29 @@ pub fn create_exclusive_file_bytes_in_temp_dir(
             fail err.clone()
         }
     }
+}
+
+/// Atomically creates a brand-new regular file at `dest_path` without clobbering any existing
+/// file (`O_CREAT | O_EXCL` temp inside `temp_dir` + `fsync` + `hard_link(2)` + unlink temp +
+/// `sync_dir`). Keeping `temp_dir` on the same filesystem (for example `<queue>/.tmp/`) prevents
+/// transient `.btm-fix-excl-*.tmp` files from ever appearing inside `pending/` or `delivered/`.
+/// Returns `Some(fid)` on commit, or `None` if `dest_path` already existed.
+pub fn create_exclusive_file_bytes_in_temp_dir(
+    dest_path: str,
+    temp_dir: str,
+    bytes: [u8],
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    create_exclusive_file_bytes_impl(dest_path, temp_dir, bytes, true)?
+}
+
+/// Like `create_exclusive_file_bytes_in_temp_dir`, but NEVER creates missing parent or temp
+/// directories (`NotFound` if absent) so worker operations never recreate a cleaned fork dir!
+pub fn create_exclusive_file_bytes_in_existing_temp_dir(
+    dest_path: str,
+    temp_dir: str,
+    bytes: [u8],
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    create_exclusive_file_bytes_impl(dest_path, temp_dir, bytes, false)?
 }
 
 /// Atomically creates a brand-new regular file at `dest_path` using `parent(dest_path)` for the
@@ -1681,6 +1719,7 @@ pub fn create_planned_file_atomic_via_buf(
     }
     fid
 }
+/// Exclusively creates a brand-new real directory at pre-planned `path`, syncs its parent, and
 /// returns its `(dev, ino)` `BoundFileId`.
 pub fn create_planned_dir_exact(
     path: str,
@@ -1709,10 +1748,30 @@ pub fn create_planned_dir_exact(
     stat_bound_dir_id(norm)?
 }
 
+priv fn removal_priority(name: str) -> u32 {
+    if name == "leases" { return 0u32 }
+    if name == ".tmp" { return 1u32 }
+    if name == "pending" { return 2u32 }
+    if name == "delivered" { return 3u32 }
+    if name == "sentinels" || name == ".btm-sentinels" { return 4u32 }
+    if name == "meta.json" { return 5u32 }
+    if name == ".btm-queue-fence.lock" { return 7u32 }
+    6u32
+}
+
+priv fn cmp_removal_order(a: str, b: str) -> std.Ordering {
+    let pa = removal_priority(a)
+    let pb = removal_priority(b)
+    if pa < pb { return .Less }
+    if pa > pb { return .Greater }
+    a.cmp(b)
+}
+
 /// Safely removes a directory tree ONLY when `root_path` is a real non-symlink directory
 /// that does NOT conflict with `source_root` and contains ZERO symlinks or special files
-/// (recursing strictly through verified real subdirectories). Used only for our own recorded
-/// temp directories and verified backup directories!
+/// (recursing strictly through verified real subdirectories). Removes `leases/` strictly
+/// BEFORE `pending/` and `delivered/` (and `.btm-queue-fence.lock` last) so an interrupted
+/// deletion never strands an unreferenced in-fork lease file!
 pub fn remove_owned_tree_safe(
     root_path: str,
     source_root: str,
@@ -1759,13 +1818,18 @@ pub fn remove_owned_tree_safe(
             reason: "failed listing owned directory '$norm': $err"
         }
     }
+    let names: Vec<str> = []
     for ent in entries {
         if !is_safe_single_segment(ent.name) {
             fail btm.core.AdapterError.PreconditionFailed {
                 reason: "unsafe entry name '${ent.name}' inside '$norm'; aborting removal"
             }
         }
-        let child = std.path.join(norm, ent.name)
+        names.push(ent.name.clone())
+    }
+    names.sort_by { a, b => cmp_removal_order(a, b) }
+    for name in names {
+        let child = std.path.join(norm, name)
         let cst = try {
             std.sys.Fs.lstat(child)?
         } catch {
@@ -2443,7 +2507,7 @@ priv fn remove_handoff_backup_verified(
             let .Some(prior_sc) = prior_sc_opt else {
                 return .Err("handoff backup '$bdir' lacks verifiable prior ownership sidecar/manifest; preserving backup and journal")
             }
-            if !verify_dir_entries_strictly_owned(bdir, prior_sc) {
+            if !verify_dir_entries_strictly_owned_with_extra_jobs(bdir, prior_sc, j.prior_queue_job_ids) {
                 return .Err("handoff backup '$bdir' contains foreign or human-modified files; preserving backup and journal")
             }
             if (try remove_owned_tree_safe(bdir, source_root)) is .Err(err) {
@@ -2513,9 +2577,18 @@ pub fn reconcile_on_startup_locked(
     source_root: str,
     crash_point: CrashPoint,
 ) -> FixtureReconcileReport needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    // If source_root is a JobQueue namespace with a `.tmp/` subdir, sweep stale crashed
-    // `.btm-fix-excl-*.tmp` files safely when no active queue writers hold the fence!
-    if path_exists_safe(queue_meta_path(source_root)) && path_exists_safe(queue_temp_dir(source_root)) {
+    // ONLY sweep `<source_root>/.tmp/` when this is a `JobQueue` adapter:
+    // - If `adapter_meta.json` exists, require `meta.fixture_kind is .JobQueue` (NEVER touch
+    //   `UploadsDir` or `ProjectHook` sources even if they contain `meta.json` and `.tmp/`!).
+    // - If `adapter_meta.json` does not exist yet, require `validate_queue_namespace_dir(source_root)`
+    //   to positively prove `source_root` is a valid JobQueue namespace (`pending/`, `delivered/`,
+    //   `leases/`, and valid `JobQueueMeta`).
+    let is_job_queue_adapter = match try read_adapter_meta(state_dir) {
+        .Ok(.Some(meta)) => meta.fixture_kind is .JobQueue
+        .Ok(.None) => (try validate_queue_namespace_dir(source_root)).is_ok()
+        .Err(_) => false
+    }
+    if is_job_queue_adapter && path_exists_safe(queue_temp_dir(source_root)) {
         match try clean_stale_queue_temp_files(source_root, false) {
             .Ok(_) => ()
             .Err(_) => ()
@@ -3016,7 +3089,7 @@ priv fn reconcile_decoded_journal(
                 }
                 defer release_optional_fence_fd(move cleanup_q_fence)
 
-                if !verify_dir_entries_strictly_owned(j.dest_path, snap.sidecar) {
+                if !verify_dir_entries_strictly_owned_with_extra_jobs(j.dest_path, snap.sidecar, j.prior_queue_job_ids) {
                     return (
                         .NeedsManualInspection {
                             journal_id: j.journal_id.clone()
@@ -3160,6 +3233,22 @@ pub fn verify_dir_entries_match_recorded(
     recorded_entries: Vec<OwnedEntryRecord>,
     is_job_queue: bool,
 ) -> bool needs { std.sys.Fs } {
+    verify_dir_entries_match_recorded_with_extra_jobs(
+        dir_path,
+        expected_dir_id,
+        recorded_entries,
+        is_job_queue,
+        [],
+    )
+}
+
+pub fn verify_dir_entries_match_recorded_with_extra_jobs(
+    dir_path: str,
+    expected_dir_id: BoundFileId,
+    recorded_entries: Vec<OwnedEntryRecord>,
+    is_job_queue: bool,
+    extra_known_job_ids: Vec<str>,
+) -> bool needs { std.sys.Fs } {
     if has_untrusted_symlink_component(dir_path) {
         return false
     }
@@ -3176,6 +3265,9 @@ pub fn verify_dir_entries_match_recorded(
     if is_job_queue {
         let norm_dir = std.path.normalize(dir_path)
         let known_job_ids: Set<str> = Set.new()
+        for qid in extra_known_job_ids {
+            let _ = known_job_ids.insert(qid.clone())
+        }
         for rec in recorded_entries {
             if !rec.is_dir && rec.relative_path.starts_with("pending/") && rec.relative_path.ends_with(".json") && rec.relative_path.len() > 13 {
                 let _ = known_job_ids.insert(rec.relative_path[8..(rec.relative_path.len() - 5)].clone())
@@ -3289,11 +3381,20 @@ pub fn verify_dir_entries_strictly_owned(
     dir_path: str,
     sidecar: OwnershipSidecar,
 ) -> bool needs { std.sys.Fs } {
-    verify_dir_entries_match_recorded(
+    verify_dir_entries_strictly_owned_with_extra_jobs(dir_path, sidecar, [])
+}
+
+pub fn verify_dir_entries_strictly_owned_with_extra_jobs(
+    dir_path: str,
+    sidecar: OwnershipSidecar,
+    extra_known_job_ids: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    verify_dir_entries_match_recorded_with_extra_jobs(
         dir_path,
         sidecar.dir_id,
         sidecar.owned_entries,
         sidecar.ownership.resource_kind is .JobQueueNamespace,
+        extra_known_job_ids,
     )
 }
 

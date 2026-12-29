@@ -31,6 +31,12 @@ priv enum ClaimCheckState {
     Corrupt { reason: str }
 }
 
+priv enum StagingIntentState {
+    Absent
+    Valid { intent: StagingIntentRecord }
+    Corrupt { reason: str }
+}
+
 priv enum CheckpointCollision {
     None
     CleanExactPublished
@@ -950,6 +956,7 @@ priv enum TempFileScope {
     CheckpointMarker
     PublishClaim
     AbortedRecord
+    StagingIntent
 }
 
 priv fn matches_owned_tmp_name(scope: TempFileScope, name: str) -> bool {
@@ -960,6 +967,7 @@ priv fn matches_owned_tmp_name(scope: TempFileScope, name: str) -> bool {
         .CheckpointMarker => is_cp_marker_blood_tmp_name(name)
         .PublishClaim => is_claim_blood_tmp_name(name)
         .AbortedRecord => is_aborted_record_blood_tmp_name(name)
+        .StagingIntent => is_staging_intent_blood_tmp_name(name)
     }
 }
 
@@ -968,6 +976,150 @@ priv fn is_regular_file_entry(parent_dir: str, name: str) -> bool needs { std.sy
     match try std.sys.Fs.stat(full) {
         .Ok(st) => st.kind is .File
         .Err(_) => false
+    }
+}
+
+priv fn is_single_linked_regular_file_entry(parent_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    let full = join_path(parent_dir, name)
+    match try std.sys.Fs.stat(full) {
+        .Ok(st) => (st.kind is .File) && st.nlink == 1
+        .Err(_) => false
+    }
+}
+
+priv fn inspect_staging_intent(
+    root: str,
+    staging_id: str,
+) -> StagingIntentState needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if !is_safe_path_segment(staging_id) {
+        return .Corrupt { reason: "unsafe staging_id '$staging_id' for staging intent lookup" }
+    }
+    let rel = staging_intent_filename(staging_id)
+    let full = staging_intent_file(root, staging_id)
+    match try std.sys.Fs.stat(full) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Absent
+        .Err(err) => fail io_transient("inspect_staging_intent", err)
+        .Ok(st) => {
+            if !(st.kind is .File) || st.nlink != 1 {
+                return .Corrupt {
+                    reason: "staging intent '$rel' is symlinked, non-regular, or multi-linked (nlink=${st.nlink})"
+                }
+            }
+        }
+    }
+    let raw = try {
+        read_confined_regular_text(staging_dir(root), rel)?
+    } catch {
+        std.sys.IoError { kind, path: err_path } => {
+            if kind is .NotFound {
+                return .Absent
+            }
+            return .Corrupt { reason: "unreadable or confinement-violation staging intent '$err_path': $kind" }
+        }
+        std.Malformed { .. } => {
+            return .Corrupt { reason: "staging intent '$rel' is not valid UTF-8" }
+        }
+    }
+    let intent = try {
+        std.json.decode<StagingIntentRecord>(raw)?
+    } catch {
+        err => return .Corrupt { reason: "malformed staging intent '$rel': $err" }
+    }
+    if intent.intent_version != STAGING_INTENT_VERSION {
+        return .Corrupt {
+            reason: "unsupported staging intent version ${intent.intent_version} in '$rel'"
+        }
+    }
+    if intent.staging_id != staging_id {
+        return .Corrupt {
+            reason: "staging intent '$rel' staging_id '${intent.staging_id}' does not match '$staging_id'"
+        }
+    }
+    if !bdev.contract.is_valid_prefixed_id(intent.checkpoint_id.value, "cp_") {
+        return .Corrupt { reason: "staging intent '$rel' has invalid checkpoint_id" }
+    }
+    if !bdev.contract.is_valid_target_identity(intent.target_identity) {
+        return .Corrupt { reason: "staging intent '$rel' has invalid target_identity" }
+    }
+    if intent.staging_generation == 0 {
+        return .Corrupt { reason: "staging intent '$rel' has staging_generation 0" }
+    }
+    if !is_valid_planned_blob_ids(intent.planned_blob_ids) {
+        return .Corrupt { reason: "staging intent '$rel' has invalid or unsorted planned_blob_ids" }
+    }
+    .Valid { intent }
+}
+
+/// Strictly verifies that an interrupted pre-`entry.json` staging directory (`staging/<staging_id>`)
+/// is a real non-symlink directory containing ONLY:
+/// - optional real non-symlink `blobs/` subdirectory whose entries are strictly regular
+///   single-linked non-symlink files matching `<id>.blob` or exact `.<id>.blob.blood-tmp-<pid>-<nonce>`
+///   for `id` in `planned_blob_ids`, and
+/// - optional regular single-linked non-symlink `.entry.json.blood-tmp-<pid>-<nonce>` file (if
+///   interrupted mid-`save_staged_entry` before atomic rename).
+/// Returns `false` if ANY unexpected file, undeclared blob, subdirectory, symlink, or multi-linked
+/// file exists inside `dir_path`.
+priv fn staging_dir_matches_intent(
+    dir_path: str,
+    planned_blob_ids: Vec<str>,
+) -> bool needs { std.sys.Fs } {
+    if !is_valid_planned_blob_ids(planned_blob_ids) {
+        return false
+    }
+    if (try verify_real_dir(dir_path)).is_err() {
+        return false
+    }
+    let expected_blobs: Set<str> = Set.new()
+    for id in planned_blob_ids {
+        let _ = expected_blobs.insert("${id}.blob")
+    }
+    let entries = match try std.sys.Fs.list(dir_path) {
+        .Ok(es) => es
+        .Err(_) => return false
+    }
+    for e in entries {
+        if e.name == "blobs" {
+            let blobs_path = join_path(dir_path, "blobs")
+            if (try verify_real_dir(blobs_path)).is_err() {
+                return false
+            }
+            let blob_entries = match try std.sys.Fs.list(blobs_path) {
+                .Ok(bes) => bes
+                .Err(_) => return false
+            }
+            for be in blob_entries {
+                if !is_single_linked_regular_file_entry(blobs_path, be.name) {
+                    return false
+                }
+                if expected_blobs.contains(be.name) {
+                    continue
+                }
+                if parse_atomic_blood_tmp_leaf(be.name) is .Some(leaf) && expected_blobs.contains(leaf) {
+                    continue
+                }
+                return false
+            }
+        } else if is_staging_entry_blood_tmp_name(e.name) {
+            if !is_single_linked_regular_file_entry(dir_path, e.name) {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn remove_matching_staging_intent_best_effort(
+    root: str,
+    staging_id: str,
+    expected_target_identity: str,
+) needs { std.sys.Fs } {
+    if (try inspect_staging_intent(root, staging_id)) is .Ok(.Valid { intent })
+        && intent.staging_id == staging_id
+        && intent.target_identity == expected_target_identity
+    {
+        let _ = remove_file_best_effort(staging_dir(root), staging_intent_file(root, staging_id))
     }
 }
 
@@ -1854,18 +2006,24 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         )?
 
         // Reject staging destination collision across active staged handles on disk, AND
-        // verify the next staging_id path is NOT already occupied by any pre-existing file,
-        // symlink, or directory before mutating metadata or touching `staging/<staging_id>`.
+        // verify the next staging_id path and its durable intent path are NOT already occupied
+        // by any pre-existing file, symlink, or directory before mutating metadata or touching
+        // `staging/<staging_id>`.
         let seq = meta.next_staging_seq
         let staging_id = "stg_disk_$seq"
         let want_stg_lower = ascii_to_lower(staging_id)
+        let want_intent_lower = ascii_to_lower(staging_intent_filename(staging_id))
         let want_dest_lower = ascii_to_lower(req.staging_destination.destination_identity)
         let existing_staging = list_sorted_names(staging_dir(store.root_dir), "stage")?
         for name in existing_staging {
-            if ascii_to_lower(name) == want_stg_lower {
+            let name_lower = ascii_to_lower(name)
+            if name_lower == want_stg_lower || name_lower == want_intent_lower {
                 fail btm.core.AdapterError.PreconditionFailed {
                     reason: "staging path '$staging_id' is already occupied by an existing filesystem entry"
                 }
+            }
+            if parse_staging_intent_filename(name).is_some() {
+                continue
             }
             if (try load_staged_entry(store.root_dir, name)) is .Ok(existing) {
                 if ascii_to_lower(existing.handle.staging_destination_identity) == want_dest_lower {
@@ -1923,6 +2081,26 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         save_store_meta(store.root_dir, next_meta, "stage")?
 
         let stage_dir = staging_entry_dir(store.root_dir, staging_id)
+        let intent_path = staging_intent_file(store.root_dir, staging_id)
+        let planned_blob_ids = planned_blob_ids_from_transfers(req.artifact_transfers)
+
+        // Persist durable pre-blob staging intent BEFORE creating `staging/<staging_id>` so a
+        // crash or `SIGKILL` after `mkdir` or mid-blob-copy (before `entry.json` exists) can be
+        // cleanly deleted by startup reconciliation instead of moving partial blobs to `quarantine/`.
+        let intent_record = StagingIntentRecord {
+            intent_version: STAGING_INTENT_VERSION
+            staging_id: staging_id.clone()
+            checkpoint_id: req.manifest.checkpoint_id.clone()
+            target_identity: next_meta.target_identity.clone()
+            staging_generation: req.fencing.generation
+            planned_blob_ids
+        }
+        try {
+            verify_real_dir(staging_dir(store.root_dir))?
+            atomic_write_durable_text(intent_path, std.json.encode(intent_record))?
+        } catch {
+            err => fail io_transient("stage", err)
+        }
 
         // Exclusively create `staging/<staging_id>` via `mkdir` (never reusing an existing
         // file, symlink, or directory) and track `created_staging_dir` so rollback ONLY
@@ -1936,6 +2114,7 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             err => Result.Err(err)
         }
         if mkdir_res is .Err(err) {
+            let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
             if err.kind is .Exists {
                 fail btm.core.AdapterError.PreconditionFailed {
                     reason: "staging path '$staging_id' already exists; refusing to overwrite or remove pre-existing entry"
@@ -1961,7 +2140,11 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         }
         if write_res is .Err(err) {
             if created_staging_dir {
-                let _ = remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest)
+                if remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest) {
+                    let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
+                }
+            } else {
+                let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
             }
             fail io_transient("stage", err)
         }
@@ -1992,10 +2175,16 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         }
         if save_res is .Err(err) {
             if created_staging_dir {
-                let _ = remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest)
+                if remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest) {
+                    let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
+                }
+            } else {
+                let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
             }
             fail err
         }
+        // `entry.json` is now durably persisted and `stage_dir` is synced; retire the pre-blob intent.
+        let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
         handle
     }
 
@@ -2391,7 +2580,9 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
             // Post-rename `SyncDir` failure (`commit_err.is_published() == true`):
             // canonical file IS visible on disk, marker remains, durable ack is absent.
-            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
+                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
+            }
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2413,7 +2604,9 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                 err => Result.Err(err)
             }
             if parent_res is .Err(err) {
-                let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+                if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
+                    remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
+                }
                 return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                     checkpoint_id: cp_id.clone()
                     manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2448,7 +2641,9 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             err => Result.Err(err)
         }
         if ack_res is .Err(ack_err) {
-            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
+                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
+            }
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2483,7 +2678,9 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
         }
         if unlink_res is .Err(err) {
-            let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
+                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
+            }
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2497,7 +2694,9 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         let _ = sync_dir_best_effort(uncertain_dir(store.root_dir))
 
         // Best-effort cleanup of consumed staging directory (ONLY if strictly BTM-owned).
-        let _ = remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest)
+        if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
+            remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
+        }
 
         btm.core.PublicationOutcome.DurableAcknowledged {
             checkpoint_id: cp_id.clone()
@@ -2549,6 +2748,7 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             } catch {
                 err => fail io_transient("abort_staged", err)
             }
+            remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
             return btm.core.CleanupOutcome.Cleaned {
                 resource_identity: entry.handle.staging_destination_identity
             }
@@ -2615,8 +2815,7 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
 
         // Clean ONLY demonstrably BTM-owned regular `AtomicFile` sibling temp files
         // matching `.<known-store-file>.blood-tmp-<pid>-<nonce>` in directories where
-        // `AtomicFile` actually writes (NEVER touching `claims/`, `checkpoints/blobs/`,
-        // `staging/` top level, or any foreign `*.blood-tmp-*` backup!).
+        // `AtomicFile` actually writes (NEVER touching foreign `*.blood-tmp-*` backups!).
         clean_owned_tmp_files_in_dir(meta_dir(store.root_dir), .StoreMeta)
         clean_owned_tmp_files_in_dir(checkpoints_dir(store.root_dir), .CheckpointRecord)
         clean_owned_tmp_files_in_dir(durable_dir(store.root_dir), .DurableAck)
@@ -2624,6 +2823,7 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         clean_owned_tmp_files_in_dir(pending_deletes_dir(store.root_dir), .CheckpointMarker)
         clean_owned_tmp_files_in_dir(claims_dir(store.root_dir), .PublishClaim)
         clean_owned_tmp_files_in_dir(aborted_dir(store.root_dir), .AbortedRecord)
+        clean_owned_tmp_files_in_dir(staging_dir(store.root_dir), .StagingIntent)
 
         let synced_ids: Vec<bdev.contract.CheckpointId> = []
         let synced_seen: Set<str> = Set.new()
@@ -3740,20 +3940,37 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
         }
 
-        // B.5 Reconcile `staging/` (P1.6 + complete directory-content ownership verification):
-        //     - Preserve any non-directory, non-`stg_`-prefixed entry, OR ANY staging directory
-        //       containing foreign/non-owned files, unexpected subdirs, or symlinks completely
+        // B.5 Reconcile `staging/` (P1.6 + durable pre-blob staging intent + complete ownership):
+        //     - Preserve any unrecognized top-level entry in `staging/`, OR any `entry.json`-backed
+        //       staging directory containing foreign/non-owned files, unexpected subdirs, or symlinks
         //       untouched in place and report `NeedsManualInspection`!
-        //     - Quarantine strictly BTM-owned corrupt/malformed/colliding/future-gen `stg_*` dirs.
-        //     - Clean ONLY strictly BTM-owned valid staging dirs from fenced older generations.
-        //     - PRESERVE live current-generation valid staging dirs (`staging_generation == current`) untouched!
+        //     - When `staging/<staging_id>` has NO `entry.json`, inspect `staging/.<staging_id>.intent.json`:
+        //       * If valid matching intent has `staging_generation >= current_generation`: skip untouched (P1.6).
+        //       * If valid matching intent has `staging_generation < current_generation` AND directory
+        //         strictly matches `planned_blob_ids` (only optional `blobs/` dir with single-linked
+        //         regular planned blobs / atomic-write temp files, plus optional `.entry.json.blood-tmp-*`):
+        //         delete `staging/<staging_id>` and its `.intent.json` cleanly -> `OrphanStagingCleaned`
+        //         (NEVER moving interrupted staging to `quarantine/`!).
+        //       * If NO valid matching intent exists, OR `entry.json` exists and is corrupt, OR an
+        //         intent-backed pre-`entry.json` directory contains unexpected foreign/symlink/multi-linked
+        //         entries: fail closed and quarantine (`CorruptStagingQuarantined`), NEVER deleting foreign files!
+        //     - Clean stale orphaned `.stg_*.intent.json` files whose `staging/<staging_id>` directory
+        //       was never created when `staging_generation < current_generation` and `target_identity` matches.
         let orphan_ids: Vec<str> = []
         let corrupt_ids: Vec<str> = []
         let seen_lower_staging: Set<str> = Set.new()
         let stg_dir = staging_dir(store.root_dir)
         let staging_names = list_sorted_names(stg_dir, "reconcile_staging")?
         let cur_meta = meta
+
+        let stg_dirs: Vec<str> = []
+        let intent_entries: Vec<(str, str)> = []
+        let dir_lower_to_exact: Map<str, str> = Map.new()
         for sname in staging_names {
+            if parse_staging_intent_filename(sname) is .Some(intent_stg_id) {
+                intent_entries.push((intent_stg_id, sname.clone()))
+                continue
+            }
             let sdir_path = staging_entry_dir(store.root_dir, sname)
             let is_stg_dir = sname.starts_with("stg_")
                 && (try verify_real_dir(sdir_path)).is_ok()
@@ -3763,45 +3980,190 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                 inspect_reasons.push("unrecognized entry '$sname' in staging directory")
                 continue
             }
-            if !is_strict_btm_staging_dir(sdir_path) {
-                ambiguous_records = true
-                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
-                inspect_reasons.push("staging directory '$sname' contains unexpected, symlinked, or non-owned entries")
-                continue
+            let sl = ascii_to_lower(sname)
+            if dir_lower_to_exact.lookup(sl) is .None {
+                dir_lower_to_exact.insert(sl, sname.clone())
             }
-            // If `entry.json` decodes, also verify `blobs/` contains NO stray foreign `.blob` files!
-            if (try load_staged_entry(store.root_dir, sname)) is .Ok(decoded_stg) {
-                if !staging_blobs_match_manifest(sdir_path, decoded_stg.manifest) {
+            stg_dirs.push(sname.clone())
+        }
+
+        let handled_intents: Set<str> = Set.new()
+        for sname in stg_dirs {
+            let sdir_path = staging_entry_dir(store.root_dir, sname)
+            let entry_path = staging_entry_file(store.root_dir, sname)
+            let entry_exists = match try std.sys.Fs.stat(entry_path) {
+                .Ok(_) => true
+                .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+                .Err(err) => fail io_transient("reconcile_staging_entry_stat", err)
+            }
+
+            if entry_exists {
+                if !is_strict_btm_staging_dir(sdir_path) {
                     ambiguous_records = true
                     add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
-                    inspect_reasons.push("staging directory '$sname' contains undeclared files inside blobs/")
+                    inspect_reasons.push("staging directory '$sname' contains unexpected, symlinked, or non-owned entries")
                     continue
                 }
-            }
-            let lower_ok = seen_lower_staging.insert(ascii_to_lower(sname))
-            if !lower_ok {
-                quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
-                corrupt_ids.push(sname.clone())
-                continue
-            }
-            match validate_staging_dir_for_reconcile(store.root_dir, sname, cur_meta.target_identity) {
-                .None => {
+                // If `entry.json` decodes, also verify `blobs/` contains NO stray foreign `.blob` files!
+                if (try load_staged_entry(store.root_dir, sname)) is .Ok(decoded_stg) {
+                    if !staging_blobs_match_manifest(sdir_path, decoded_stg.manifest) {
+                        ambiguous_records = true
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                        inspect_reasons.push("staging directory '$sname' contains undeclared files inside blobs/")
+                        continue
+                    }
+                }
+                let lower_ok = seen_lower_staging.insert(ascii_to_lower(sname))
+                if !lower_ok {
                     quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
                     corrupt_ids.push(sname.clone())
+                    continue
                 }
-                .Some(entry) => {
-                    if entry.handle.staging_generation < cur_meta.current_generation {
-                        try {
-                            remove_confined_child_tree(staging_dir(store.root_dir), sname)?
-                        } catch {
-                            err => fail io_transient("reconcile_clean_staging", err)
+                match validate_staging_dir_for_reconcile(store.root_dir, sname, cur_meta.target_identity) {
+                    .None => {
+                        quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                        if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                            && intent.staging_id == sname
+                            && intent.target_identity == cur_meta.target_identity
+                        {
+                            let _ = remove_file_best_effort(stg_dir, staging_intent_file(store.root_dir, sname))
+                            let _ = handled_intents.insert(sname.clone())
                         }
-                        orphan_ids.push(sname.clone())
-                    } else if entry.handle.staging_generation > cur_meta.current_generation {
+                        corrupt_ids.push(sname.clone())
+                    }
+                    .Some(entry) => {
+                        if entry.handle.staging_generation < cur_meta.current_generation {
+                            try {
+                                remove_confined_child_tree(staging_dir(store.root_dir), sname)?
+                            } catch {
+                                err => fail io_transient("reconcile_clean_staging", err)
+                            }
+                            if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                                && intent.staging_id == sname
+                                && intent.target_identity == cur_meta.target_identity
+                                && intent.staging_generation == entry.handle.staging_generation
+                            {
+                                try {
+                                    remove_file_durable(stg_dir, staging_intent_file(store.root_dir, sname))?
+                                } catch {
+                                    err => fail io_transient("reconcile_clean_staging_intent", err)
+                                }
+                                let _ = handled_intents.insert(sname.clone())
+                            }
+                            orphan_ids.push(sname.clone())
+                        } else if entry.handle.staging_generation > cur_meta.current_generation {
+                            quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                            if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                                && intent.staging_id == sname
+                                && intent.target_identity == cur_meta.target_identity
+                            {
+                                let _ = remove_file_best_effort(stg_dir, staging_intent_file(store.root_dir, sname))
+                                let _ = handled_intents.insert(sname.clone())
+                            }
+                            corrupt_ids.push(sname.clone())
+                        } else {
+                            // Current-generation live staging entry (`== cur_meta.current_generation`): preserve untouched!
+                            if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                                && intent.staging_id == sname
+                                && intent.target_identity == cur_meta.target_identity
+                                && intent.staging_generation == entry.handle.staging_generation
+                            {
+                                let _ = handled_intents.insert(sname.clone())
+                            }
+                        }
+                    }
+                }
+            } else {
+                // No `entry.json` inside `staging/<sname>`: inspect matching durable `StagingIntentRecord`.
+                match inspect_staging_intent(store.root_dir, sname)? {
+                    .Valid { intent } if intent.staging_id == sname && intent.target_identity == cur_meta.target_identity => {
+                        let _ = handled_intents.insert(sname.clone())
+                        let lower_ok = seen_lower_staging.insert(ascii_to_lower(sname))
+                        if !lower_ok {
+                            quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                            let _ = remove_file_best_effort(stg_dir, staging_intent_file(store.root_dir, sname))
+                            corrupt_ids.push(sname.clone())
+                            continue
+                        }
+                        if intent.staging_generation >= cur_meta.current_generation {
+                            // P1.6 live / same-or-higher-generation staging intent: skip untouched!
+                            continue
+                        }
+                        if staging_dir_matches_intent(sdir_path, intent.planned_blob_ids) {
+                            // Delete staging directory FIRST (and sync `staging/`), ONLY THEN delete intent file!
+                            try {
+                                remove_confined_child_tree(staging_dir(store.root_dir), sname)?
+                                remove_file_durable(stg_dir, staging_intent_file(store.root_dir, sname))?
+                            } catch {
+                                err => fail io_transient("reconcile_clean_intent_staging", err)
+                            }
+                            orphan_ids.push(sname.clone())
+                        } else {
+                            // Unexpected foreign file, undeclared blob, symlink, or multi-linked entry inside
+                            // an intent-backed staging dir: quarantine intact (NEVER delete)!
+                            quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
+                            let _ = remove_file_best_effort(stg_dir, staging_intent_file(store.root_dir, sname))
+                            corrupt_ids.push(sname.clone())
+                        }
+                    }
+                    .Valid { .. } | .Corrupt { .. } | .Absent => {
+                        if !is_strict_btm_staging_dir(sdir_path) {
+                            ambiguous_records = true
+                            add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                            inspect_reasons.push("staging directory '$sname' contains unexpected, symlinked, or non-owned entries")
+                            continue
+                        }
+                        let _ = seen_lower_staging.insert(ascii_to_lower(sname))
                         quarantine_staging_entry(store.root_dir, mut cur_meta, sname)?
                         corrupt_ids.push(sname.clone())
                     }
-                    // Current-generation live staging entry (`== cur_meta.current_generation`): preserve untouched!
+                }
+            }
+        }
+
+        // Clean stale orphaned `.stg_*.intent.json` files whose `staging/<staging_id>` directory
+        // was never created (or flag corrupt/mismatched/colliding intents for manual inspection).
+        let seen_lower_intents: Set<str> = Set.new()
+        for item in intent_entries {
+            let (stg_id, iname) = item
+            if handled_intents.contains(stg_id) {
+                let _ = seen_lower_intents.insert(ascii_to_lower(stg_id))
+                continue
+            }
+            let stg_lower = ascii_to_lower(stg_id)
+            if !seen_lower_intents.insert(stg_lower.clone()) {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                inspect_reasons.push("case-insensitive staging intent collision on '$iname'")
+                continue
+            }
+            if dir_lower_to_exact.lookup(stg_lower) is .Some(exact_dir) && exact_dir != stg_id {
+                ambiguous_records = true
+                add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                inspect_reasons.push("staging intent '$iname' differs in ASCII case from staging directory '$exact_dir'")
+                continue
+            }
+            match inspect_staging_intent(store.root_dir, stg_id)? {
+                .Absent => ()
+                .Corrupt { reason } => {
+                    ambiguous_records = true
+                    add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                    inspect_reasons.push("corrupt staging intent '$iname': $reason")
+                }
+                .Valid { intent } => {
+                    if intent.target_identity != cur_meta.target_identity {
+                        ambiguous_records = true
+                        add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
+                        inspect_reasons.push("staging intent '$iname' target_identity '${intent.target_identity}' does not match store target_identity '${cur_meta.target_identity}'")
+                    } else if intent.staging_generation < cur_meta.current_generation {
+                        try {
+                            remove_file_durable(stg_dir, staging_intent_file(store.root_dir, stg_id))?
+                        } catch {
+                            err => fail io_transient("reconcile_clean_orphan_intent", err)
+                        }
+                        orphan_ids.push(stg_id.clone())
+                    }
+                    // Same-or-higher generation live intent (`>= cur_meta.current_generation`): preserve untouched!
                 }
             }
         }

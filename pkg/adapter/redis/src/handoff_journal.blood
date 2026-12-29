@@ -104,8 +104,10 @@ pub fn StagingOwnershipSidecar.validate(
 }
 
 /// Durable staging-intent journal persisted under `redis_handoff_journal/staging_intent_<hash>.json`
-/// BEFORE writing staged Redis snapshot bytes so `SIGKILL` mid-capture is cleanly reconciled on
-/// startup (or via `cleanup_owned(StagingDir)`) without touching unmarked/foreign directories.
+/// BEFORE creating `root_dir` (`root_dir_id: .None`, `created_root: true`) and updated with
+/// `root_dir_id: .Some(fid)` right after `mkdir(root_dir)` so `SIGKILL` anywhere from `mkdir`
+/// through snapshot write is cleanly reconciled on startup (or via `cleanup_owned(StagingDir)`)
+/// without touching unmarked/foreign directories.
 @derive(Eq, Show, std.Json)
 pub struct StagingCaptureIntentRecord {
     pub format_version: u32 = HANDOFF_JOURNAL_FORMAT_VERSION
@@ -115,7 +117,7 @@ pub struct StagingCaptureIntentRecord {
     pub source_namespace: str
     pub ownership: btm.core.OwnershipMarker
     pub fencing_generation: u64
-    pub root_dir_id: BoundFileId
+    @std.Json(omit_empty) pub root_dir_id: Option<BoundFileId> = .None
     pub created_root: bool
     pub relative_path: str
     @std.Json(omit_empty) pub sub_dir_id: Option<BoundFileId> = .None
@@ -177,6 +179,20 @@ pub fn StagingCaptureIntentRecord.validate(
         fail btm.core.AdapterError.CorruptArtifact {
             artifact_id: "redis_staging_intent"
             reason: "staging intent relative_path '${rec.relative_path}' is unsafe"
+        }
+    }
+    if rec.root_dir_id.is_none() {
+        if !rec.created_root {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_staging_intent"
+                reason: "staging intent with root_dir_id=None requires created_root=true"
+            }
+        }
+        if rec.sub_dir_id.is_some() || rec.artifact_file_id.is_some() {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_staging_intent"
+                reason: "staging intent with root_dir_id=None cannot bind sub_dir_id or artifact_file_id"
+            }
         }
     }
 }
@@ -1060,6 +1076,55 @@ priv fn remove_verified_staging_tree(
     .Ok(())
 }
 
+/// Strictly verifies and removes an empty `root_dir` left by a `SIGKILL` between persisting a
+/// pre-mkdir `StagingCaptureIntentRecord` (`root_dir_id: .None`, `created_root: true`) and
+/// recording `root_dir`'s bound `(dev, ino)`.
+/// - If `root_dir` does not exist on disk -> `.Ok(())`.
+/// - If `base_dir` or `root_dir` is a symlink or non-directory, or if `root_dir` contains ANY
+///   entry -> returns `.Err(...)` without touching anything.
+/// - Otherwise removes the strictly empty `root_dir` via non-recursive `Fs.remove` (rmdir)
+///   with TOCTOU `(dev, ino)` recheck and syncs `base_dir`.
+priv fn remove_verified_empty_pre_mkdir_staging_root(
+    base_dir: str,
+    root_dir: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    let base_st = match try std.sys.Fs.lstat(base_dir) {
+        .Ok(s) => s
+        .Err(err) => return .Err("failed lstat on staging_base_dir: $err")
+    }
+    if base_st.kind is .Symlink || !(base_st.kind is .Dir) {
+        return .Err("staging_base_dir is a symlink or non-directory")
+    }
+    match try std.sys.Fs.lstat(root_dir) {
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(())
+        .Err(err) => return .Err("failed lstat on pre-mkdir staging root '$root_dir': $err")
+        .Ok(rst) => {
+            if rst.kind is .Symlink || !(rst.kind is .Dir) {
+                return .Err("pre-mkdir staging root '$root_dir' is a symlink or non-directory; preserving intact")
+            }
+        }
+    }
+    let live_root_fid = stat_bound_dir_id(root_dir)?
+    let entries = match try std.sys.Fs.list(root_dir) {
+        .Ok(es) => es
+        .Err(err) => return .Err("failed listing pre-mkdir staging root '$root_dir': $err")
+    }
+    if !entries.is_empty() {
+        return .Err("pre-mkdir staging root '$root_dir' is non-empty (contains foreign files); preserving intact")
+    }
+    if stat_bound_dir_id(root_dir)? != live_root_fid {
+        return .Err("pre-mkdir staging root '$root_dir' (dev, ino) changed before rmdir; preserving intact")
+    }
+    if (try std.sys.Fs.remove(root_dir)) is .Err(err) {
+        return .Err("failed removing empty pre-mkdir staging root '$root_dir': $err")
+    }
+    match try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(base_dir)) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    .Ok(())
+}
+
 /// Cleans an owned Redis capture `StagingDir` under `guard` for BOTH completed captures
 /// (committed ownership marker) AND interrupted captures (pending marker or staging intent),
 /// strictly verifying `(dev, ino)`, ownership marker, fencing binding, and single-linked
@@ -1157,7 +1222,7 @@ pub fn cleanup_owned_staging_dir_with_lock(
                 }
             }
             if irec.staging_root_id != rid
-                || irec.root_dir_id != sc.root_dir_id
+                || irec.root_dir_id != .Some(sc.root_dir_id)
                 || !irec.ownership.matches(ownership)
             {
                 return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
@@ -1207,20 +1272,33 @@ pub fn cleanup_owned_staging_dir_with_lock(
             reason: "staging intent identity, source_namespace, service_name, or owner/generation mismatch; refusing cleanup"
         }
     }
-    match remove_verified_staging_tree(
-        base_dir,
-        root_dir,
-        irec.root_dir_id,
-        irec.relative_path,
-        irec.sub_dir_id,
-        irec.artifact_file_id,
-        .None,
-        false,
-    ) {
-        .Ok(()) => ()
-        .Err(reason) => return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
-            resource_identity: rid.clone()
-            reason
+    match irec.root_dir_id {
+        .Some(expected_root_id) => {
+            match remove_verified_staging_tree(
+                base_dir,
+                root_dir,
+                expected_root_id,
+                irec.relative_path,
+                irec.sub_dir_id,
+                irec.artifact_file_id,
+                .None,
+                false,
+            ) {
+                .Ok(()) => ()
+                .Err(reason) => return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                    resource_identity: rid.clone()
+                    reason
+                }
+            }
+        }
+        .None => {
+            match remove_verified_empty_pre_mkdir_staging_root(base_dir, root_dir) {
+                .Ok(()) => ()
+                .Err(reason) => return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                    resource_identity: rid.clone()
+                    reason
+                }
+            }
         }
     }
     remove_staging_intent_with_lock(guard)?
@@ -3282,6 +3360,27 @@ priv fn reconcile_single_staging_intent(
             reason: "failed lstat on staging ownership marker '$mpath': $err"
         })
     }
+    let .Some(expected_root_id) = irec.root_dir_id else {
+        // Pre-mkdir / pre-bind staging intent (`root_dir_id: .None`, `created_root: true`):
+        // an ownership marker is never written before `root_dir_id` is durably bound; fail closed
+        // if a marker exists, or if `root_dir` is a symlink, non-dir, or non-empty!
+        if marker_present {
+            return .Some(.RefusedStagingConflict {
+                staging_root_id: staging_id.clone()
+                reason: "pre-mkdir staging intent (root_dir_id=None) unexpectedly has an ownership marker; preserving directory"
+            })
+        }
+        match remove_verified_empty_pre_mkdir_staging_root(staging_base_dir, root_dir) {
+            .Ok(()) => ()
+            .Err(reason) => return .Some(.RefusedStagingConflict {
+                staging_root_id: staging_id.clone()
+                reason
+            })
+        }
+        remove_journal_file_locked(jdir, ipath)?
+        return .Some(.CleanedInterruptedStaging { staging_root_id: staging_id.clone() })
+    }
+
     let effective_sub_dir_id = irec.sub_dir_id
     let effective_art_fid = irec.artifact_file_id
     if marker_present {
@@ -3301,7 +3400,7 @@ priv fn reconcile_single_staging_intent(
         if sc.staging_root_id != staging_id
             || sc.source_namespace != irec.source_namespace
             || sc.service_name != irec.service_name
-            || sc.root_dir_id != irec.root_dir_id
+            || sc.root_dir_id != expected_root_id
             || sc.relative_path != irec.relative_path
             || !sc.ownership.matches(irec.ownership)
         {
@@ -3321,7 +3420,7 @@ priv fn reconcile_single_staging_intent(
     match remove_verified_staging_tree(
         staging_base_dir,
         root_dir,
-        irec.root_dir_id,
+        expected_root_id,
         irec.relative_path,
         effective_sub_dir_id,
         effective_art_fid,

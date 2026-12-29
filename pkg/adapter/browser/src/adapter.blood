@@ -1,11 +1,37 @@
 namespace btm.adapter.browser
 
-/// Deterministic fault-injection hook for verifying atomic `OwnershipHandoff` rollback boundaries.
+/// Deterministic fault/crash-injection hook for verifying atomic `OwnershipHandoff` rollback,
+/// durable handoff journal recovery across restarts, and interrupted first-time restore recovery.
 @derive(Copy, Eq, Show)
 pub enum HandoffFaultPoint {
     None
+    /// Triggers in-process rollback after moving prior dir aside and before promoting new dir.
     AfterBackupBeforePromote
+    /// Triggers in-process rollback after promoting new dir and before committing new marker.
     AfterPromoteBeforeMarkerCommit
+    /// Simulates abrupt crash (NO in-process rollback!) right after writing durable journal.
+    CrashAfterJournalBeforeBackup
+    /// Simulates abrupt crash (NO in-process rollback!) after moving prior dir -> rbk_path.
+    CrashAfterBackupBeforePromote
+    /// Simulates abrupt crash (NO in-process rollback!) after promoting stage_dir -> dest_dir.
+    CrashAfterPromoteBeforeMarkerCommit
+    /// Simulates abrupt crash (NO in-process rollback!) after committing new marker, before removing rbk_path/journal.
+    CrashAfterMarkerCommitBeforeCleanup
+    /// Simulates abrupt crash (NO in-process rollback!) during first-time restore with pending_commit=true.
+    CrashDuringPendingFirstRestore
+    /// Simulates source profile becoming unreadable right before capture's final verification read.
+    CaptureFinalReadFailure
+}
+
+/// Typed outcome emitted by `AdapterState.reconcile_on_startup` when scanning for interrupted
+/// handoff journals or uncommitted first-time restores after a restart.
+@derive(Eq, Show, std.Json)
+pub enum StartupReconcileAction {
+    Clean
+    HandoffRolledBack { destination_identity: str }
+    HandoffRolledForward { destination_identity: str }
+    PendingRestoreCleaned { destination_identity: str }
+    NeedsManualInspection { destination_identity: str, reason: str }
 }
 
 /// Configuration binding a logical browser profile identity to real on-disk paths.
@@ -19,6 +45,7 @@ pub struct AdapterConfig {
     pub quiescence_state_path: Option<str> = .None
     pub quiescence_participant_id: Option<str> = .None
     pub require_freeze_digest_match_when_frozen: bool = true
+    pub max_json_bytes: u64 = MAX_BROWSER_JSON_BYTES
 }
 
 /// Mutable runtime state behind `BrowserAdapter.Playwright` (always guarded by `Shared<Mutex<...>>`).
@@ -31,6 +58,7 @@ pub struct AdapterState {
     pub quiescence_state_path: Option<str>
     pub quiescence_participant_id: Option<str>
     pub require_freeze_digest_match_when_frozen: bool
+    pub max_json_bytes: u64
     pub next_art_seq: u64
     pub next_tmp_seq: u64
     pub explicit_paths: Map<str, str>
@@ -42,7 +70,7 @@ pub struct AdapterState {
     pub handoff_fault: HandoffFaultPoint
 }
 
-/// Validates and initializes a new `BrowserAdapterState`.
+/// Validates and initializes a new `AdapterState`.
 pub fn AdapterState.new(
     config: AdapterConfig,
 ) -> AdapterState needs { std.sys.Fs } fails { btm.core.AdapterError } {
@@ -74,6 +102,12 @@ pub fn AdapterState.new(
         fail btm.core.AdapterError.InvalidInput {
             field: "browser_config.current_generation"
             reason: "current_generation must be >= 1"
+        }
+    }
+    if config.max_json_bytes == 0 || config.max_json_bytes > MAX_BROWSER_JSON_BYTES {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "browser_config.max_json_bytes"
+            reason: "max_json_bytes must be within 1..=$MAX_BROWSER_JSON_BYTES"
         }
     }
     if has_untrusted_symlink_component(config.source_profile_path) {
@@ -124,6 +158,7 @@ pub fn AdapterState.new(
         quiescence_state_path: norm_q
         quiescence_participant_id: config.quiescence_participant_id.clone()
         require_freeze_digest_match_when_frozen: config.require_freeze_digest_match_when_frozen
+        max_json_bytes: config.max_json_bytes
         next_art_seq: 1
         next_tmp_seq: 1
         explicit_paths: Map.new()
@@ -321,64 +356,15 @@ priv fn check_staging_dir_unowned(
     .None
 }
 
-/// Verifies that a restored profile directory contains ONLY the exact `OwnedProfileFile`
-/// entries recorded in its sidecar and that every entry's live `(dev, ino)` matches.
+/// Strictly verifies that `dir_path` contains EVERY `OwnedProfileFile` recorded in its sidecar
+/// with exact matching `(dev, ino)` and ZERO extra/foreign entries (used for `verify_restored_record`
+/// and pre-handoff verification).
 priv fn verify_dir_entries_match_owned_files(
     dir_path: str,
     owned_files: Vec<OwnedProfileFile>,
 ) -> bool needs { std.sys.Fs } {
-    if owned_files.is_empty() || has_untrusted_symlink_component(dir_path) {
+    if !verify_dir_entries_subset_of_owned_files(dir_path, owned_files) {
         return false
-    }
-    let expected_top: Set<str> = Set.new()
-    let expected_sub: Map<str, Set<str>> = Map.new()
-    for f in owned_files {
-        if !btm.core.is_safe_relative_artifact_path(f.relative_path) {
-            return false
-        }
-        let segs = f.relative_path.split("/")
-        if segs.len() == 1 {
-            let _ = expected_top.insert(segs[0].clone())
-        } else if segs.len() == 2 {
-            let _ = expected_top.insert(segs[0].clone())
-            let sub = expected_sub.lookup(segs[0]) ?? Set.new()
-            let _ = sub.insert(segs[1].clone())
-            expected_sub.insert(segs[0].clone(), sub)
-        } else {
-            return false
-        }
-    }
-    let .Ok(top_entries) = try std.sys.Fs.list(dir_path) else {
-        return false
-    }
-    if top_entries.len() != expected_top.len() {
-        return false
-    }
-    for ent in top_entries {
-        if !expected_top.contains(ent.name) {
-            return false
-        }
-        let child = std.path.normalize("${dir_path}/${ent.name}")
-        if is_symlink_path(child) {
-            return false
-        }
-        if expected_sub.lookup(ent.name) is .Some(sub_set) {
-            let .Ok(sub_entries) = try std.sys.Fs.list(child) else {
-                return false
-            }
-            if sub_entries.len() != sub_set.len() {
-                return false
-            }
-            for se in sub_entries {
-                if !sub_set.contains(se.name) {
-                    return false
-                }
-                let sub_child = std.path.normalize("${child}/${se.name}")
-                if is_symlink_path(sub_child) {
-                    return false
-                }
-            }
-        }
     }
     for f in owned_files {
         let full = std.path.normalize("${dir_path}/${f.relative_path}")
@@ -387,6 +373,100 @@ priv fn verify_dir_entries_match_owned_files(
         }
     }
     true
+}
+
+/// Resumable ownership subset check for `cleanup_owned` and startup recovery:
+/// verifies that EVERY entry still remaining inside `dir_path` belongs to `owned_files` with
+/// its exact recorded `(dev, ino)` and ZERO unexpected foreign files or symlinks exist, while
+/// allowing already-deleted owned files (from an interrupted prior cleanup attempt) to be absent!
+priv fn verify_dir_entries_subset_of_owned_files(
+    dir_path: str,
+    owned_files: Vec<OwnedProfileFile>,
+) -> bool needs { std.sys.Fs } {
+    if owned_files.is_empty() || has_untrusted_symlink_component(dir_path) {
+        return false
+    }
+    let expected_top_files: Map<str, BoundFileId> = Map.new()
+    let expected_sub_files: Map<str, Map<str, BoundFileId>> = Map.new()
+    for f in owned_files {
+        if !btm.core.is_safe_relative_artifact_path(f.relative_path) {
+            return false
+        }
+        let segs = f.relative_path.split("/")
+        if segs.len() == 1 {
+            expected_top_files.insert(segs[0].clone(), f.file_id)
+        } else if segs.len() == 2 {
+            let sub = expected_sub_files.lookup(segs[0]) ?? Map.new()
+            sub.insert(segs[1].clone(), f.file_id)
+            expected_sub_files.insert(segs[0].clone(), sub)
+        } else {
+            return false
+        }
+    }
+    let .Ok(top_entries) = try std.sys.Fs.list(dir_path) else {
+        return false
+    }
+    for ent in top_entries {
+        let child = std.path.normalize("${dir_path}/${ent.name}")
+        let .Ok(st) = try std.sys.Fs.lstat(child) else {
+            return false
+        }
+        if st.kind is .Symlink {
+            return false
+        }
+        if expected_top_files.lookup(ent.name) is .Some(expected_fid) {
+            if !(st.kind is .File) || (try stat_bound_file_id(child)) != .Ok(expected_fid) {
+                return false
+            }
+        } else if expected_sub_files.lookup(ent.name) is .Some(sub_map) {
+            if !(st.kind is .Dir) {
+                return false
+            }
+            let .Ok(sub_entries) = try std.sys.Fs.list(child) else {
+                return false
+            }
+            for se in sub_entries {
+                let sub_child = std.path.normalize("${child}/${se.name}")
+                let .Ok(sub_st) = try std.sys.Fs.lstat(sub_child) else {
+                    return false
+                }
+                if !(sub_st.kind is .File) {
+                    return false
+                }
+                let .Some(expected_sub_fid) = sub_map.lookup(se.name) else {
+                    return false
+                }
+                if (try stat_bound_file_id(sub_child)) != .Ok(expected_sub_fid) {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+/// Cleans up an owned directory whose remaining entries are a verified subset of `owned_files`.
+priv fn remove_verified_owned_dir(
+    dir_path: str,
+    expected_dir_fid: BoundFileId,
+    owned_files: Vec<OwnedProfileFile>,
+) -> bool needs { std.sys.Fs } {
+    if (try stat_bound_dir_id(dir_path)) != .Ok(expected_dir_fid) {
+        return false
+    }
+    if !verify_dir_entries_subset_of_owned_files(dir_path, owned_files) {
+        return false
+    }
+    for pf in owned_files {
+        let full = std.path.normalize("${dir_path}/${pf.relative_path}")
+        match remove_if_file_id_strict(full, pf.file_id) {
+            .Removed | .AlreadyAbsent => ()
+            .InodeMismatch { .. } | .IoFailed { .. } => return false
+        }
+    }
+    try_remove_empty_dir(dir_path)
 }
 
 /// Cleans up a newly staged profile directory (removing ONLY our verified files and empty dir).
@@ -404,7 +484,22 @@ priv fn cleanup_staged_profile_dir(
     let _ = try_remove_empty_dir(dir_path)
 }
 
-/// Builds the restored `BrowserProfileMetadata` and `PlaywrightStorageState` bytes to persist
+/// Identity-bound rollback helper for failed or drifted capture staging writes.
+priv fn cleanup_failed_capture_blob(
+    blob_path: str,
+    blob_fid: BoundFileId,
+    sub_dir: str,
+    staging_dir: str,
+    staging_dir_existed: bool,
+) needs { std.sys.Fs } {
+    let _ = try_remove_if_file_id(blob_path, blob_fid)
+    let _ = try_remove_empty_dir(sub_dir)
+    if !staging_dir_existed {
+        let _ = try_remove_empty_dir(staging_dir)
+    }
+}
+
+/// Builds the restored `ProfileMetadata` and `PlaywrightStorageState` bytes to persist
 /// inside a disposable fork directory, applying optional registered `OriginRebindingRule`s.
 priv fn prepare_fork_profile_payload(
     bundle: ContextBundle,
@@ -429,6 +524,7 @@ priv fn prepare_fork_profile_payload(
         allowed_origins: bundle.allowed_origins.clone()
         account_label: bundle.account_label.clone()
         redacted: bundle.redacted
+        live_state_observed: bundle.live_state_observed
         source_profile_identity: .Some(bundle.source_profile_identity.clone())
         redaction_report: .Some(bundle.redaction_report.clone())
         exclusions: bundle.exclusions.clone()
@@ -446,10 +542,10 @@ priv fn prepare_fork_profile_payload(
     (storage_bytes, meta_bytes, disk_url)
 }
 
-/// Reconstructs a `BrowserContextBundle` directly from on-disk `storage_state.json` +
+/// Reconstructs a `ContextBundle` directly from on-disk `storage_state.json` +
 /// `profile_meta.json` inside `profile_dir`, verifies all cookies/localStorage/IndexedDB
-/// structures, origin-rebinding (or exact logical origins), and redaction invariants, and
-/// returns `(reconstructed_bundle, recomputed_bundle_digest)`.
+/// structures, origin-rebinding (or exact logical origins), and full-bundle redaction
+/// invariants, returning `(reconstructed_bundle, recomputed_bundle_digest)`.
 priv fn reconstruct_and_verify_profile_dir(
     profile_dir: str,
     expected_artifact: btm.core.ArtifactEntry,
@@ -479,8 +575,6 @@ priv fn reconstruct_and_verify_profile_dir(
             .None => (canonicalize_storage_state(disk_storage)?, disk_meta.current_url.clone())
         }
 
-    // If redacted is expected, actively scan BOTH raw on-disk storage and logical storage
-    // to prove zero unredacted sensitive cookies, localStorage, or IndexedDB records exist!
     if expected_artifact.redacted {
         if !disk_meta.redacted {
             fail btm.core.AdapterError.CorruptArtifact {
@@ -494,15 +588,15 @@ priv fn reconstruct_and_verify_profile_dir(
                 reason: "restored on-disk profile contains unredacted sensitive data: $v"
             }
         }
-        if find_unredacted_sensitive_entry(logical_storage) is .Some(v) {
-            fail btm.core.AdapterError.CorruptArtifact {
-                artifact_id: profile_dir.clone()
-                reason: "restored logical profile contains unredacted sensitive data: $v"
-            }
-        }
     }
 
+    let live_obs = if disk_meta.live_state_observed {
+        LiveStateObservation.Observed
+    } else {
+        LiveStateObservation.Unobserved
+    }
     let compat = evaluate_replay_compatibility(
+        live_obs,
         disk_meta.live_state_diagnostics,
         disk_meta.actions_opted_in,
         disk_meta.recorded_actions.len(),
@@ -526,6 +620,7 @@ priv fn reconstruct_and_verify_profile_dir(
         allowed_origins: allowed
         storage_state: logical_storage
         redacted: disk_meta.redacted
+        live_state_observed: disk_meta.live_state_observed
         redaction_report: red_report
         exclusions: disk_meta.exclusions.clone()
         actions_opted_in: disk_meta.actions_opted_in
@@ -575,10 +670,351 @@ priv fn cleanup_ownership_lost(
     }
 }
 
+// ============================================================================
+// Startup Reconciliation (Durable Handoff Journal & Interrupted Pending Restores)
+// ============================================================================
+
+priv fn reconcile_single_handoff_journal(
+    mut st: AdapterState,
+    journal_path: str,
+    parent_dir: str,
+) -> StartupReconcileAction needs { std.sys.Fs } {
+    if has_untrusted_symlink_component(journal_path)
+        || path_aliases_or_overlaps(journal_path, st.source_profile_path)
+    {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal path traverses a symlink or overlaps source profile"
+        }
+    }
+    let .Ok(j_fid) = try stat_bound_file_id(journal_path) else {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal is not a regular file or cannot be stated"
+        }
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(journal_path)
+    let .Some(raw) = raw_opt else {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal is unreadable or invalid UTF-8"
+        }
+    }
+    let j_bytes = std.bytes.of_str(raw)
+    if !file_matches_bound(journal_path, j_fid, j_bytes) {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal changed during read"
+        }
+    }
+    let .Ok(j) = try std.json.decode<HandoffJournalRecord>(raw) else {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal JSON decode failed; preserving all directories"
+        }
+    }
+    if (try j.validate()).is_err() {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: journal_path.clone()
+            reason: "handoff journal failed validation; preserving all directories"
+        }
+    }
+    if has_untrusted_symlink_component(j.dest_dir)
+        || has_untrusted_symlink_component(j.marker_path)
+        || has_untrusted_symlink_component(j.stage_dir)
+        || has_untrusted_symlink_component(j.rbk_path)
+        || path_aliases_or_overlaps(j.dest_dir, st.source_profile_path)
+        || path_aliases_or_overlaps(j.stage_dir, st.source_profile_path)
+        || path_aliases_or_overlaps(j.rbk_path, st.source_profile_path)
+    {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: j.destination_identity.clone()
+            reason: "handoff journal paths traverse a symlink or overlap source profile"
+        }
+    }
+    let marker_raw_opt: Option<str> = try std.sys.Fs.read_text(j.marker_path)
+    let .Some(live_marker_raw) = marker_raw_opt else {
+        return StartupReconcileAction.NeedsManualInspection {
+            destination_identity: j.destination_identity.clone()
+            reason: "ownership marker missing or unreadable during handoff recovery; preserving backup"
+        }
+    }
+
+    // Case A: New ownership marker ALREADY committed -> ROLL FORWARD!
+    if live_marker_raw == j.new_marker_json {
+        if (try stat_bound_dir_id(j.dest_dir)) != .Ok(j.new_dir_fid)
+            || !verify_dir_entries_match_owned_files(j.dest_dir, j.new_owned_files)
+        {
+            return StartupReconcileAction.NeedsManualInspection {
+                destination_identity: j.destination_identity.clone()
+                reason: "new ownership marker committed but promoted directory failed identity check; preserving backup"
+            }
+        }
+        if path_present_or_dangling(j.rbk_path) {
+            if !remove_verified_owned_dir(j.rbk_path, j.prior_dir_fid, j.prior_owned_files) {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "failed verified removal of backup dir '${j.rbk_path}' during handoff roll-forward"
+                }
+            }
+        }
+        let _ = remove_matching_marker(journal_path, j_fid, j_bytes)
+        let _ = sync_dir_best_effort(parent_dir)
+        if j.new_generation > st.current_generation {
+            st.current_generation = j.new_generation
+        }
+        return StartupReconcileAction.HandoffRolledForward {
+            destination_identity: j.destination_identity
+        }
+    }
+
+    // Case B: Prior ownership marker still active -> ROLL BACK intact!
+    if live_marker_raw == j.prior_marker_json {
+        let dest_exists = path_present_or_dangling(j.dest_dir)
+        let rbk_exists = path_present_or_dangling(j.rbk_path)
+        let stage_exists = path_present_or_dangling(j.stage_dir)
+
+        // Subcase B1 (Crash Point 3): dest_dir has new_dir_fid, rbk_path has prior_dir_fid.
+        if dest_exists
+            && rbk_exists
+            && !stage_exists
+            && (try stat_bound_dir_id(j.dest_dir)) == .Ok(j.new_dir_fid)
+            && (try stat_bound_dir_id(j.rbk_path)) == .Ok(j.prior_dir_fid)
+        {
+            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(j.dest_dir), std.path.OsPath.from_str(j.stage_dir))).is_err() {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "failed moving uncommited promoted dir aside during rollback"
+                }
+            }
+            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(j.rbk_path), std.path.OsPath.from_str(j.dest_dir))).is_err() {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "failed restoring backup dir '${j.rbk_path}' to '${j.dest_dir}' during rollback"
+                }
+            }
+            if (try stat_bound_dir_id(j.dest_dir)) != .Ok(j.prior_dir_fid) {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "restored prior dir failed identity verification during rollback"
+                }
+            }
+            let _ = remove_verified_owned_dir(j.stage_dir, j.new_dir_fid, j.new_owned_files)
+            let _ = remove_matching_marker(journal_path, j_fid, j_bytes)
+            let _ = sync_dir_best_effort(parent_dir)
+            return StartupReconcileAction.HandoffRolledBack {
+                destination_identity: j.destination_identity
+            }
+        }
+
+        // Subcase B2 (Crash Point 2): dest_dir absent, rbk_path has prior_dir_fid.
+        if !dest_exists
+            && rbk_exists
+            && (try stat_bound_dir_id(j.rbk_path)) == .Ok(j.prior_dir_fid)
+        {
+            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(j.rbk_path), std.path.OsPath.from_str(j.dest_dir))).is_err() {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "failed restoring backup dir '${j.rbk_path}' to '${j.dest_dir}' during rollback"
+                }
+            }
+            if (try stat_bound_dir_id(j.dest_dir)) != .Ok(j.prior_dir_fid) {
+                return StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: j.destination_identity.clone()
+                    reason: "restored prior dir failed identity check"
+                }
+            }
+            if stage_exists {
+                let _ = remove_verified_owned_dir(j.stage_dir, j.new_dir_fid, j.new_owned_files)
+            }
+            let _ = remove_matching_marker(journal_path, j_fid, j_bytes)
+            let _ = sync_dir_best_effort(parent_dir)
+            return StartupReconcileAction.HandoffRolledBack {
+                destination_identity: j.destination_identity
+            }
+        }
+
+        // Subcase B3 (Crash Point 1): dest_dir still has prior_dir_fid, rbk_path absent.
+        if dest_exists
+            && !rbk_exists
+            && (try stat_bound_dir_id(j.dest_dir)) == .Ok(j.prior_dir_fid)
+        {
+            if stage_exists {
+                let _ = remove_verified_owned_dir(j.stage_dir, j.new_dir_fid, j.new_owned_files)
+            }
+            let _ = remove_matching_marker(journal_path, j_fid, j_bytes)
+            let _ = sync_dir_best_effort(parent_dir)
+            return StartupReconcileAction.HandoffRolledBack {
+                destination_identity: j.destination_identity
+            }
+        }
+    }
+
+    StartupReconcileAction.NeedsManualInspection {
+        destination_identity: j.destination_identity
+        reason: "handoff journal state did not match a safe roll-forward or rollback snapshot; preserving all directories"
+    }
+}
+
+priv fn reconcile_pending_first_restore(
+    st: AdapterState,
+    marker_path: str,
+    dest_dir: str,
+    parent_dir: str,
+) -> Option<StartupReconcileAction> needs { std.sys.Fs } {
+    if path_present_or_dangling(handoff_journal_path(dest_dir)) {
+        return .None
+    }
+    let .Some(snap) = read_any_marker(marker_path) else {
+        return .None
+    }
+    let sc = snap.sidecar
+    if !sc.pending_commit || sc.ownership_lost {
+        return .None
+    }
+    let rid = sc.ownership.resource_identity
+    if has_untrusted_symlink_component(dest_dir)
+        || path_aliases_or_overlaps(dest_dir, st.source_profile_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending restore dir '$dest_dir' traverses a symlink or overlaps source profile"
+        })
+    }
+    if sc.canonical_path != canonicalize_with_existing_ancestor(dest_dir) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending restore canonical_path mismatches '$dest_dir'"
+        })
+    }
+    if path_present_or_dangling(dest_dir) {
+        if sc.dir_id is .Some(expected_dfid) && (try stat_bound_dir_id(dest_dir)) != .Ok(expected_dfid) {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "pending restore directory (dev, ino) drifted; refusing deletion"
+            })
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dest_dir) else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "cannot list pending restore directory '$dest_dir'"
+            })
+        }
+        // Only remove regular profile files (`storage_state.json`, `profile_meta.json`); never touch foreign files!
+        for ent in entries {
+            if ent.name != STORAGE_STATE_FILENAME && ent.name != PROFILE_META_FILENAME {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "unexpected entry '${ent.name}' inside pending restore dir '$dest_dir'; preserving directory"
+                })
+            }
+            let full = std.path.normalize("${dest_dir}/${ent.name}")
+            if (try stat_bound_file_id(full)).is_err() {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    destination_identity: rid
+                    reason: "entry '${ent.name}' inside pending restore dir is not a regular file"
+                })
+            }
+        }
+        for ent in entries {
+            let full = std.path.normalize("${dest_dir}/${ent.name}")
+            match try std.sys.Fs.remove(full) {
+                .Ok(_) | .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+                .Err(io_err) => {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        destination_identity: rid
+                        reason: "failed removing pending restore file '$full': $io_err"
+                    })
+                }
+            }
+        }
+        if !try_remove_empty_dir(dest_dir) {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                destination_identity: rid
+                reason: "failed removing pending restore directory '$dest_dir'"
+            })
+        }
+    }
+    if !remove_matching_marker(marker_path, snap.fid, snap.bytes) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            destination_identity: rid
+            reason: "pending restore ownership marker changed before removal"
+        })
+    }
+    let _ = sync_dir_best_effort(parent_dir)
+    .Some(StartupReconcileAction.PendingRestoreCleaned { destination_identity: rid })
+}
+
+/// Scans `forks_root_dir` (and parent directories of any registered explicit fork paths) to
+/// cleanly recover interrupted higher-generation `OwnershipHandoff` journals (rolling back
+/// pre-commit crashes or rolling forward post-commit crashes) and interrupted first-time
+/// restores (`pending_commit == true`). Enforces live fencing generation.
+pub fn AdapterState.reconcile_on_startup(
+    mut st: AdapterState,
+    fencing: btm.core.FencingToken,
+) -> Vec<StartupReconcileAction> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    fencing.verify_against(st.source_profile_identity, st.current_generation)?
+    let scan_dirs: Vec<str> = []
+    let seen_dirs: Set<str> = Set.new()
+    if seen_dirs.insert(st.forks_root_dir.clone()) {
+        scan_dirs.push(st.forks_root_dir.clone())
+    }
+    for k in st.explicit_paths.keys_view() {
+        if st.explicit_paths.lookup(k) is .Some(p) {
+            if (try std.path.parent(p)) is .Ok(par) && !par.is_empty() {
+                let np = std.path.normalize(par)
+                if seen_dirs.insert(np.clone()) {
+                    scan_dirs.push(np)
+                }
+            }
+        }
+    }
+
+    let actions: Vec<StartupReconcileAction> = []
+    let handoff_suffix = ".btm-handoff.json"
+    let owner_suffix = ".btm-owner.json"
+
+    for dir in scan_dirs {
+        if !path_exists_safe(dir) || is_symlink_path(dir) {
+            continue
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else {
+            continue
+        }
+        // Pass 1: Handoff journals first so backups and markers converge cleanly.
+        for ent in entries {
+            if ent.name.ends_with(handoff_suffix) && ent.name.len() > handoff_suffix.len() {
+                let j_path = std.path.normalize("${dir}/${ent.name}")
+                actions.push(reconcile_single_handoff_journal(mut st, j_path, dir))
+            }
+        }
+        // Pass 2: Interrupted first-time restore pending markers.
+        let .Ok(entries_after) = try std.sys.Fs.list(dir) else {
+            continue
+        }
+        for ent in entries_after {
+            if ent.name.ends_with(owner_suffix) && ent.name.len() > owner_suffix.len() {
+                let base_name = ent.name[0..(ent.name.len() - owner_suffix.len())].clone()
+                let m_path = std.path.normalize("${dir}/${ent.name}")
+                let d_path = std.path.normalize("${dir}/${base_name}")
+                if reconcile_pending_first_restore(st, m_path, d_path, dir) is .Some(act) {
+                    actions.push(act)
+                }
+            }
+        }
+    }
+
+    if actions.is_empty() {
+        return [StartupReconcileAction.Clean]
+    }
+    actions
+}
+
 /// Real Playwright-compatible on-disk implementation of `btm.core.BrowserAdapter`.
 /// Zero FFI; all state persists durably via `std.sys.Fs` with strict symlink confinement,
-/// origin allowlist enforcement, default sensitive-storage redaction, IndexedDB verification,
-/// atomic higher-generation ownership handoff with rollback, and ownership-bound cleanup.
+/// origin allowlist enforcement, default full-bundle sensitive-data redaction, IndexedDB
+/// verification, durable journaled higher-generation ownership handoff with startup recovery,
+/// and resumable ownership-bound cleanup.
 pub layer BrowserAdapter.Playwright(
     move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
 ): btm.core.BrowserAdapter needs { std.sys.Fs } {
@@ -595,7 +1031,6 @@ pub layer BrowserAdapter.Playwright(
         }
         std.sync.Shared.with_mutex(state) { st =>
             let (raw_storage, meta, _) = read_managed_profile_from_disk(st.source_profile_path)?
-            // Describe defaults to sensitive-storage redaction (`redacted: true`), never mutating source!
             let bundle = build_context_bundle(
                 profile_name,
                 st.source_profile_identity,
@@ -666,7 +1101,6 @@ pub layer BrowserAdapter.Playwright(
                 return refusal
             }
 
-            // Read & validate source browser profile strictly confined on disk (zero source mutation).
             let (raw_storage, meta, raw_digest_before) =
                 match try read_managed_profile_from_disk(st.source_profile_path) {
                     .Ok(res) => res
@@ -679,7 +1113,6 @@ pub layer BrowserAdapter.Playwright(
                     .Err(err) => fail err.clone()
                 }
 
-            // Optional quiescence freeze-to-capture drift check if bound to a quiescence state file.
             if st.require_freeze_digest_match_when_frozen
                 && st.quiescence_state_path is .Some(qp)
                 && st.quiescence_participant_id is .Some(qid)
@@ -696,8 +1129,6 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // Filter to allowlisted origins & redact sensitive cookies/localStorage/IndexedDB
-            // IN MEMORY BEFORE writing a single byte to staging disk!
             let bundle = match try build_context_bundle(
                 req.profile_name,
                 st.source_profile_identity,
@@ -721,10 +1152,24 @@ pub layer BrowserAdapter.Playwright(
 
             let encoded = std.json.encode(bundle)
             let bytes = std.bytes.of_str(encoded)
-            let digest = btm.core.sha256_hex_digest(bytes)
             let size_bytes = bytes.len()
 
-            // Create staging dirs and commit staged blob atomically (temp + fsync + no-clobber link).
+            // Verify generated bundle, restored storage_state.json, AND restored profile_meta.json
+            // all stay within `st.max_json_bytes` (`<= MAX_BROWSER_JSON_BYTES`) BEFORE staging so
+            // capture never accepts an artifact whose expanded redaction metadata cannot be restored!
+            let (restored_ss_bytes, restored_meta_bytes, _) = prepare_fork_profile_payload(bundle, .None)?
+            if size_bytes > st.max_json_bytes
+                || restored_ss_bytes.len() > st.max_json_bytes
+                || restored_meta_bytes.len() > st.max_json_bytes
+            {
+                return btm.core.CaptureOutcome.RefusedUnsupportedState {
+                    unsupported_item: "browser_artifact_size_limit"
+                    required: true
+                    reason: "generated browser artifact (bundle=${size_bytes}B, storage=${restored_ss_bytes.len()}B, meta=${restored_meta_bytes.len()}B) exceeds maximum size limit ${st.max_json_bytes}B"
+                }
+            }
+
+            let digest = btm.core.sha256_hex_digest(bytes)
             let staging_dir_existed = path_exists_safe(staging_dir)
             try {
                 std.sys.Fs.make_dir_all(sub_dir)?
@@ -755,17 +1200,39 @@ pub layer BrowserAdapter.Playwright(
                     fail err.clone()
                 }
             }
-            let stage_dir_fid = stat_bound_dir_id(staging_dir)?
+            let stage_dir_fid = match try stat_bound_dir_id(staging_dir) {
+                .Ok(fid) => fid
+                .Err(err) => {
+                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                    fail err.clone()
+                }
+            }
             let canon_stage = canonicalize_with_existing_ancestor(staging_dir)
 
-            // Confirm source profile did not drift during staging capture.
-            let (_, _, raw_digest_after) = read_managed_profile_from_disk(st.source_profile_path)?
-            if raw_digest_after != raw_digest_before {
-                let _ = try_remove_if_file_id(blob_path, blob_fid)
-                let _ = try_remove_empty_dir(sub_dir)
-                if !staging_dir_existed {
-                    let _ = try_remove_empty_dir(staging_dir)
+            // Confirm source profile stayed readable and unchanged during staging capture;
+            // roll back the staged blob cleanly on ANY final read error OR digest drift!
+            let final_read_fault = st.handoff_fault is .CaptureFinalReadFailure
+            if final_read_fault {
+                st.handoff_fault = .None
+            }
+            let final_res: Result<(PlaywrightStorageState, ProfileMetadata, str), btm.core.AdapterError> =
+                if final_read_fault {
+                    .Err(btm.core.AdapterError.Unavailable {
+                        provider: "browser"
+                        reason: "injected failure on final source profile read"
+                    })
+                } else {
+                    try read_managed_profile_from_disk(st.source_profile_path)
                 }
+            let raw_digest_after = match final_res {
+                .Ok((_, _, d)) => d
+                .Err(err) => {
+                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
+                    fail err.clone()
+                }
+            }
+            if raw_digest_after != raw_digest_before {
+                cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
                     reason: "source browser profile mutated concurrently during capture"
@@ -792,11 +1259,7 @@ pub layer BrowserAdapter.Playwright(
             match try create_exclusive_file_bytes_bound(stage_marker_path, marker_bytes) {
                 .Ok(.Some(_)) => ()
                 .Ok(.None) => {
-                    let _ = try_remove_if_file_id(blob_path, blob_fid)
-                    let _ = try_remove_empty_dir(sub_dir)
-                    if !staging_dir_existed {
-                        let _ = try_remove_empty_dir(staging_dir)
-                    }
+                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "unowned_foreign"
@@ -804,11 +1267,7 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
                 .Err(err) => {
-                    let _ = try_remove_if_file_id(blob_path, blob_fid)
-                    let _ = try_remove_empty_dir(sub_dir)
-                    if !staging_dir_existed {
-                        let _ = try_remove_empty_dir(staging_dir)
-                    }
+                    cleanup_failed_capture_blob(blob_path, blob_fid, sub_dir, staging_dir, staging_dir_existed)
                     fail err.clone()
                 }
             }
@@ -862,8 +1321,10 @@ pub layer BrowserAdapter.Playwright(
             let dest_id = req.destination.destination_identity
             let dest_dir = resolve_fork_dir_path(st, dest_id)
             let marker_path = ownership_sidecar_path(dest_dir)
+            let journal_path = handoff_journal_path(dest_dir)
             if has_untrusted_symlink_component(dest_dir)
                 || has_untrusted_symlink_component(marker_path)
+                || has_untrusted_symlink_component(journal_path)
                 || path_aliases_or_overlaps(dest_dir, st.source_profile_path)
             {
                 return btm.core.RestoreOutcome.RefusedNotDisposable {
@@ -872,7 +1333,15 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // Validate MaterializedArtifact (translating CorruptArtifact into IntegrityFailed).
+            // Refuse restoring over an unreconciled interrupted handoff journal!
+            if probe_path_exists_strict(journal_path)? {
+                return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                    destination_identity: dest_id.clone()
+                    current_owner_id: "pending_handoff_recovery"
+                    reason: "interrupted handoff journal present at '$journal_path'; run reconcile_on_startup first"
+                }
+            }
+
             match try req.materialized.validate() {
                 .Ok(_) => ()
                 .Err(.CorruptArtifact { artifact_id, reason }) => {
@@ -908,31 +1377,43 @@ pub layer BrowserAdapter.Playwright(
                 .Err(err) => {
                     return btm.core.RestoreOutcome.IntegrityFailed {
                         artifact_id: art.artifact_id.clone()
-                        reason: "corrupt BrowserContextBundle JSON: $err"
+                        reason: "corrupt ContextBundle JSON: $err"
                     }
                 }
             }
             if (try bundle.validate()) is .Err(err) {
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
-                    reason: "BrowserContextBundle failed structural/redaction validation: $err"
+                    reason: "ContextBundle failed structural/redaction validation: $err"
+                }
+            }
+            // Bind decoded bundle's source_profile_identity to req.expected_source_profile
+            // BEFORE touching any destination directory or creating any files!
+            if bundle.source_profile_identity != req.expected_source_profile {
+                return btm.core.RestoreOutcome.RefusedTargetMismatch {
+                    expected: req.expected_source_profile.clone()
+                    actual: bundle.source_profile_identity.clone()
                 }
             }
             if bundle.redacted != art.redacted || bundle.profile_name != art.logical_name {
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
-                    reason: "BrowserContextBundle metadata does not match artifact redacted/logical_name"
+                    reason: "ContextBundle metadata does not match artifact redacted/logical_name"
                 }
             }
 
-            // Prepare fork disk payload (applying optional logical-to-fork origin rebinding).
             let origin_rules = st.fork_origin_mappings.lookup(dest_id)
             let (storage_bytes, meta_bytes, effective_url) = prepare_fork_profile_payload(
                 bundle,
                 origin_rules,
             )?
+            if storage_bytes.len() > MAX_BROWSER_JSON_BYTES || meta_bytes.len() > MAX_BROWSER_JSON_BYTES {
+                return btm.core.RestoreOutcome.IntegrityFailed {
+                    artifact_id: art.artifact_id.clone()
+                    reason: "restored browser storage or metadata exceeds maximum size $MAX_BROWSER_JSON_BYTES bytes"
+                }
+            }
 
-            // Check live on-disk occupancy & ownership marker before mutating anything!
             let marker_present = probe_path_exists_strict(marker_path)?
             let dir_present = probe_path_exists_strict(dest_dir)?
 
@@ -971,7 +1452,6 @@ pub layer BrowserAdapter.Playwright(
                 }
 
                 // === FIRST-TIME EXCLUSIVE RESTORE ===
-                // 1. Claim ownership sidecar exclusively with pending_commit=true.
                 let canon_dest = canonicalize_with_existing_ancestor(dest_dir)
                 let pending_sidecar = OwnershipSidecar {
                     version: BROWSER_OWNERSHIP_SIDECAR_VERSION
@@ -998,7 +1478,6 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
 
-                // 2. Kernel-enforced exclusive mkdir(2) at dest_dir (EEXIST never clobbers!).
                 match try std.sys.Fs.create_dir(dest_dir) {
                     .Ok(_) => ()
                     .Err(std.sys.IoError { kind: .Exists, .. }) => {
@@ -1037,6 +1516,16 @@ pub layer BrowserAdapter.Playwright(
                         fail err.clone()
                     }
                 }
+
+                // Simulated crash mid-first-restore (leaving pending_commit=true + partial storage_state.json!).
+                if st.handoff_fault is .CrashDuringPendingFirstRestore {
+                    st.handoff_fault = .None
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "browser_restore.simulated_crash_pending"
+                        reason: "simulated abrupt crash during pending first restore (leaving pending marker for reconcile_on_startup)"
+                    }
+                }
+
                 let meta_fid = match try create_exclusive_file_bytes_bound(meta_path, meta_bytes) {
                     .Ok(.Some(fid)) => fid
                     .Ok(.None) => {
@@ -1054,7 +1543,6 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
 
-                // 3. Read-back cryptographic verification BEFORE committing ownership marker!
                 let verify_res = try reconstruct_and_verify_profile_dir(dest_dir, art)
                 let .Ok((_, actual_digest)) = verify_res else {
                     cleanup_staged_profile_dir(dest_dir, .Some(storage_fid), .Some(meta_fid))
@@ -1141,7 +1629,7 @@ pub layer BrowserAdapter.Playwright(
                 return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                     destination_identity: dest_id.clone()
                     current_owner_id: prior_sc.ownership.owner.owner_id.clone()
-                    reason: "destination '$dest_id' has an uncommitted pending restore; refusing overwrite"
+                    reason: "destination '$dest_id' has an uncommitted pending restore; run reconcile_on_startup first"
                 }
             }
             let .Some(handoff) = req.ownership_handoff else {
@@ -1173,9 +1661,7 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // === NON-DESTRUCTIVE HIGHER-GENERATION OWNERSHIP HANDOFF ===
-            // Step 1: Stage & verify NEW browser context in an exclusive sibling directory FIRST
-            // WITHOUT touching old dest_dir or its ownership marker!
+            // === JOURNALED NON-DESTRUCTIVE HIGHER-GENERATION OWNERSHIP HANDOFF ===
             let salt = st.next_tmp_seq
             st.next_tmp_seq = salt + 1
             let (stage_dir, new_dir_fid) = allocate_exclusive_sibling_dir(
@@ -1218,7 +1704,7 @@ pub layer BrowserAdapter.Playwright(
             }
             let _ = sync_dir_best_effort(stage_dir)
 
-            // Verify staged new context cryptographically BEFORE touching old dest_dir!
+            // Verify staged new context cryptographically BEFORE writing journal or touching dest_dir!
             let stage_ver = try reconstruct_and_verify_profile_dir(stage_dir, art)
             let .Ok((_, staged_digest)) = stage_ver else {
                 cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
@@ -1235,7 +1721,6 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // Re-verify prior directory & prior marker right before atomic swap.
             if !file_matches_bound(marker_path, prior_snap.fid, prior_snap.bytes)
                 || (try stat_bound_dir_id(dest_dir)) != .Ok(prior_dir_fid)
             {
@@ -1253,50 +1738,17 @@ pub layer BrowserAdapter.Playwright(
                 salt,
                 st.source_profile_path,
             )?
-
-            // Consume any single-shot test fault hook.
-            let injected_fault = st.handoff_fault
-            st.handoff_fault = .None
-
-            // Step 2: Atomic swap A -> rename(dest_dir, rbk_path) preserving old context intact.
-            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(dest_dir), std.path.OsPath.from_str(rbk_path))) is .Err(io_err) {
-                cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
-                fail btm.core.AdapterError.TransientFailure {
-                    operation: "browser_handoff.backup_old"
-                    reason: "failed moving prior browser context '$dest_dir' to rollback path: $io_err"
-                }
-            }
-
-            // Step 3: Atomic swap B -> rename(stage_dir, dest_dir) (with fault injection check).
-            let promote_err: Option<str> = if injected_fault is .AfterBackupBeforePromote {
-                .Some("injected fault AfterBackupBeforePromote")
-            } else {
-                match try std.sys.Fs.rename_os(std.path.OsPath.from_str(stage_dir), std.path.OsPath.from_str(dest_dir)) {
-                    .Ok(_) => .None
-                    .Err(io_err) => .Some("rename stage_dir -> dest_dir failed: $io_err")
-                }
-            }
-            if promote_err is .Some(pe) {
-                // Roll back intact: rename(rbk_path, dest_dir) and clean up stage_dir!
-                let rb_ok = (try stat_bound_dir_id(rbk_path)) == .Ok(prior_dir_fid)
-                    && (try std.sys.Fs.rename_os(std.path.OsPath.from_str(rbk_path), std.path.OsPath.from_str(dest_dir))).is_ok()
-                    && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_fid)
-                cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
-                let _ = sync_dir_best_effort(parent_dir)
-                if rb_ok {
-                    fail btm.core.AdapterError.TransientFailure {
-                        operation: "browser_handoff.promote"
-                        reason: "handoff promotion failed ($pe); prior browser context restored intact"
-                    }
-                }
-                fail btm.core.AdapterError.TransientFailure {
-                    operation: "browser_handoff.promote_rollback_incomplete"
-                    reason: "handoff promotion failed ($pe) AND rollback incomplete; preserved backup at '$rbk_path'"
-                }
-            }
-
-            // Step 4: Commit new ownership sidecar bound to new_dir_fid & new_storage_fid/new_meta_fid.
             let canon_dest = canonicalize_with_existing_ancestor(dest_dir)
+            let new_owned_files: Vec<OwnedProfileFile> = [
+                OwnedProfileFile {
+                    relative_path: STORAGE_STATE_FILENAME
+                    file_id: new_storage_fid
+                },
+                OwnedProfileFile {
+                    relative_path: PROFILE_META_FILENAME
+                    file_id: new_meta_fid
+                },
+            ]
             let new_sidecar = OwnershipSidecar {
                 version: BROWSER_OWNERSHIP_SIDECAR_VERSION
                 ownership: handoff.new_ownership.clone()
@@ -1308,18 +1760,122 @@ pub layer BrowserAdapter.Playwright(
                 source_profile_identity: .Some(st.source_profile_identity.clone())
                 expected_artifact_digest: .Some(art.digest.clone())
                 expected_redacted: .Some(bundle.redacted)
-                owned_files: [
-                    OwnedProfileFile {
-                        relative_path: STORAGE_STATE_FILENAME
-                        file_id: new_storage_fid
-                    },
-                    OwnedProfileFile {
-                        relative_path: PROFILE_META_FILENAME
-                        file_id: new_meta_fid
-                    },
-                ]
+                owned_files: new_owned_files.clone()
             }
-            let new_marker_bytes = std.bytes.of_str(std.json.encode(new_sidecar))
+            let new_marker_json = std.json.encode(new_sidecar)
+            let new_marker_bytes = std.bytes.of_str(new_marker_json)
+            let prior_marker_json = match try std.text.from_utf8(prior_snap.bytes) {
+                .Ok(s) => s
+                .Err(_) => {
+                    cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
+                    fail btm.core.AdapterError.CorruptArtifact {
+                        artifact_id: marker_path.clone()
+                        reason: "prior ownership marker is not valid UTF-8"
+                    }
+                }
+            }
+
+            // Step 1: Durably persist the handoff journal BEFORE the very first rename!
+            let journal_rec = HandoffJournalRecord {
+                version: BROWSER_HANDOFF_JOURNAL_VERSION
+                destination_identity: dest_id.clone()
+                dest_dir: dest_dir.clone()
+                marker_path: marker_path.clone()
+                stage_dir: stage_dir.clone()
+                rbk_path: rbk_path.clone()
+                prior_dir_fid
+                prior_owned_files: prior_sc.owned_files.clone()
+                prior_marker_json
+                new_dir_fid
+                new_owned_files
+                new_marker_json
+                new_generation: req.fencing.generation
+            }
+            journal_rec.validate()?
+            let journal_bytes = std.bytes.of_str(std.json.encode(journal_rec))
+            let journal_fid = match try create_exclusive_file_bytes_bound(journal_path, journal_bytes) {
+                .Ok(.Some(fid)) => fid
+                .Ok(.None) => {
+                    cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
+                    return btm.core.RestoreOutcome.RefusedDestinationOccupied {
+                        destination_identity: dest_id.clone()
+                        current_owner_id: "concurrent_handoff"
+                        reason: "handoff journal '$journal_path' became occupied concurrently"
+                    }
+                }
+                .Err(err) => {
+                    cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
+                    fail err.clone()
+                }
+            }
+
+            let injected_fault = st.handoff_fault
+            st.handoff_fault = .None
+
+            // Crash Point 1: abruptly stop right after writing durable journal (NO rollback!).
+            if injected_fault is .CrashAfterJournalBeforeBackup {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.simulated_crash_after_journal"
+                    reason: "simulated abrupt crash after writing durable handoff journal"
+                }
+            }
+
+            // Step 2: Atomic swap A -> rename(dest_dir, rbk_path) preserving old context intact.
+            if (try std.sys.Fs.rename_os(std.path.OsPath.from_str(dest_dir), std.path.OsPath.from_str(rbk_path))) is .Err(io_err) {
+                cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
+                let _ = remove_matching_marker(journal_path, journal_fid, journal_bytes)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.backup_old"
+                    reason: "failed moving prior browser context '$dest_dir' to rollback path: $io_err"
+                }
+            }
+
+            // Crash Point 2: abruptly stop right after moving old dir -> rbk_path (NO rollback!).
+            if injected_fault is .CrashAfterBackupBeforePromote {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.simulated_crash_after_backup"
+                    reason: "simulated abrupt crash after moving prior directory to backup"
+                }
+            }
+
+            // Step 3: Atomic swap B -> rename(stage_dir, dest_dir).
+            let promote_err: Option<str> = if injected_fault is .AfterBackupBeforePromote {
+                .Some("injected fault AfterBackupBeforePromote")
+            } else {
+                match try std.sys.Fs.rename_os(std.path.OsPath.from_str(stage_dir), std.path.OsPath.from_str(dest_dir)) {
+                    .Ok(_) => .None
+                    .Err(io_err) => .Some("rename stage_dir -> dest_dir failed: $io_err")
+                }
+            }
+            if promote_err is .Some(pe) {
+                let rb_ok = (try stat_bound_dir_id(rbk_path)) == .Ok(prior_dir_fid)
+                    && (try std.sys.Fs.rename_os(std.path.OsPath.from_str(rbk_path), std.path.OsPath.from_str(dest_dir))).is_ok()
+                    && (try stat_bound_dir_id(dest_dir)) == .Ok(prior_dir_fid)
+                cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
+                if rb_ok {
+                    let _ = remove_matching_marker(journal_path, journal_fid, journal_bytes)
+                    let _ = sync_dir_best_effort(parent_dir)
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "browser_handoff.promote"
+                        reason: "handoff promotion failed ($pe); prior browser context restored intact"
+                    }
+                }
+                let _ = sync_dir_best_effort(parent_dir)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.promote_rollback_incomplete"
+                    reason: "handoff promotion failed ($pe) AND rollback incomplete; preserved journal '$journal_path' and backup '$rbk_path'"
+                }
+            }
+
+            // Crash Point 3: abruptly stop right after promoting stage_dir -> dest_dir, BEFORE marker commit!
+            if injected_fault is .CrashAfterPromoteBeforeMarkerCommit {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.simulated_crash_after_promote"
+                    reason: "simulated abrupt crash after promoting new directory before marker commit"
+                }
+            }
+
+            // Step 4: Commit new ownership sidecar bound to new_dir_fid & new_owned_files.
             let marker_commit_res: Result<BoundFileId, btm.core.AdapterError> =
                 if injected_fault is .AfterPromoteBeforeMarkerCommit {
                     .Err(btm.core.AdapterError.TransientFailure {
@@ -1337,8 +1893,6 @@ pub layer BrowserAdapter.Playwright(
                 }
 
             if marker_commit_res is .Err(m_err) {
-                // Roll back intact: move promoted dest_dir back to stage_dir, restore rbk_path -> dest_dir,
-                // verify prior_dir_fid + prior marker intact, and remove ONLY verified new files!
                 let moved_new_away = (try stat_bound_dir_id(dest_dir)) == .Ok(new_dir_fid)
                     && (try std.sys.Fs.rename_os(std.path.OsPath.from_str(dest_dir), std.path.OsPath.from_str(stage_dir))).is_ok()
                 let restored_old = moved_new_away
@@ -1349,32 +1903,35 @@ pub layer BrowserAdapter.Playwright(
                 if moved_new_away {
                     cleanup_staged_profile_dir(stage_dir, .Some(new_storage_fid), .Some(new_meta_fid))
                 }
-                let _ = sync_dir_best_effort(parent_dir)
                 if restored_old {
+                    let _ = remove_matching_marker(journal_path, journal_fid, journal_bytes)
+                    let _ = sync_dir_best_effort(parent_dir)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "browser_handoff.marker_commit"
                         reason: "handoff marker commit failed ($m_err); prior browser context and ownership marker rolled back intact"
                     }
                 }
+                let _ = sync_dir_best_effort(parent_dir)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "browser_handoff.marker_rollback_incomplete"
-                    reason: "handoff marker commit failed ($m_err) AND rollback incomplete; preserved backup at '$rbk_path'"
+                    reason: "handoff marker commit failed ($m_err) AND rollback incomplete; preserved journal '$journal_path' and backup '$rbk_path'"
                 }
             }
 
             let _ = sync_dir_best_effort(parent_dir)
 
-            // Step 5: Verify new context is live, then clean ONLY verified prior owned files in rbk_path.
-            if (try stat_bound_dir_id(rbk_path)) == .Ok(prior_dir_fid)
-                && verify_dir_entries_match_owned_files(rbk_path, prior_sc.owned_files)
-            {
-                for pf in prior_sc.owned_files {
-                    let p = std.path.normalize("${rbk_path}/${pf.relative_path}")
-                    let _ = try_remove_if_file_id(p, pf.file_id)
+            // Crash Point 4: abruptly stop right after committing new marker, BEFORE cleaning backup & journal!
+            if injected_fault is .CrashAfterMarkerCommitBeforeCleanup {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "browser_handoff.simulated_crash_after_commit"
+                    reason: "simulated abrupt crash after committing new marker before backup/journal cleanup"
                 }
-                let _ = try_remove_empty_dir(rbk_path)
-                let _ = sync_dir_best_effort(parent_dir)
             }
+
+            // Step 5: Remove verified prior owned files in rbk_path, then remove durable journal!
+            let _ = remove_verified_owned_dir(rbk_path, prior_dir_fid, prior_sc.owned_files)
+            let _ = remove_matching_marker(journal_path, journal_fid, journal_bytes)
+            let _ = sync_dir_best_effort(parent_dir)
 
             if req.fencing.generation > st.current_generation {
                 st.current_generation = req.fencing.generation
@@ -1403,17 +1960,20 @@ pub layer BrowserAdapter.Playwright(
             fencing.verify_against(st.source_profile_identity, st.current_generation)?
             let dest_dir = resolve_fork_dir_path(st, destination_identity)
             let marker_path = ownership_sidecar_path(dest_dir)
+            let journal_path = handoff_journal_path(dest_dir)
 
-            // Completely absent resource (never restored or already cleaned) -> NotFound.
-            if !path_present_or_dangling(dest_dir) && !path_present_or_dangling(marker_path) {
+            if !path_present_or_dangling(dest_dir)
+                && !path_present_or_dangling(marker_path)
+                && !path_present_or_dangling(journal_path)
+            {
                 fail btm.core.AdapterError.NotFound {
                     resource: destination_identity.clone()
                 }
             }
 
-            // Symlinks or source overlap ALWAYS fail closed (verified: false).
             if has_untrusted_symlink_component(dest_dir)
                 || has_untrusted_symlink_component(marker_path)
+                || has_untrusted_symlink_component(journal_path)
                 || path_aliases_or_overlaps(dest_dir, st.source_profile_path)
             {
                 return failed_record_check(
@@ -1425,7 +1985,16 @@ pub layer BrowserAdapter.Playwright(
                 )
             }
 
-            // Must have an active, non-revoked, non-pending ownership marker on disk!
+            if path_present_or_dangling(journal_path) {
+                return failed_record_check(
+                    destination_identity,
+                    expected_artifact,
+                    btm.core.sha256_str_digest("unreconciled_handoff_journal"),
+                    false,
+                    "interrupted handoff journal present at '$journal_path'; run reconcile_on_startup before verifying",
+                )
+            }
+
             let .Some(snapshot) = read_active_marker(marker_path) else {
                 return failed_record_check(
                     destination_identity,
@@ -1473,8 +2042,6 @@ pub layer BrowserAdapter.Playwright(
                 )
             }
 
-            // Read actual restored cookies, localStorage, and IndexedDB records from disk and
-            // cryptographically verify against expected_artifact.digest & redaction state!
             let (reconstructed, actual_digest) =
                 match try reconstruct_and_verify_profile_dir(dest_dir, expected_artifact) {
                     .Ok(res) => res
@@ -1489,7 +2056,6 @@ pub layer BrowserAdapter.Playwright(
                     }
                 }
 
-            // Re-verify active ownership marker and bound directory identity after reading!
             if (try stat_bound_dir_id(dest_dir)) != .Ok(expected_dir_fid)
                 || !file_matches_bound(marker_path, snapshot.fid, snapshot.bytes)
             {
@@ -1505,6 +2071,7 @@ pub layer BrowserAdapter.Playwright(
             let matches_all = actual_digest == expected_artifact.digest
                 && reconstructed.profile_name == expected_artifact.logical_name
                 && reconstructed.redacted == expected_artifact.redacted
+                && reconstructed.source_profile_identity == st.source_profile_identity
             btm.core.BrowserRestoredRecordCheck {
                 profile_name: reconstructed.profile_name.clone()
                 destination_identity: destination_identity.clone()
@@ -1515,7 +2082,7 @@ pub layer BrowserAdapter.Playwright(
                 detail: if matches_all {
                     "restored browser cookies, localStorage, IndexedDB records, redaction, and ownership verified"
                 } else {
-                    "restored browser profile digest, profile_name, or redaction state mismatched expected artifact"
+                    "restored browser profile digest, profile_name, source identity, or redaction state mismatched expected artifact"
                 }
             }
         }
@@ -1535,16 +2102,35 @@ pub layer BrowserAdapter.Playwright(
                 resolve_fork_dir_path(st, rid)
             }
             let marker_path = ownership_sidecar_path(target_dir)
+            let journal_path = handoff_journal_path(target_dir)
 
-            // NEVER remove source profile, symlinked paths, or anything overlapping source profile!
             if rid == st.source_profile_identity
                 || has_untrusted_symlink_component(target_dir)
                 || has_untrusted_symlink_component(marker_path)
+                || has_untrusted_symlink_component(journal_path)
                 || path_aliases_or_overlaps(target_dir, st.source_profile_path)
             {
                 return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                     resource_identity: rid.clone()
                     reason: "refusing to clean up live source browser profile, symlink, or source-overlapping path"
+                }
+            }
+
+            // NEVER return AlreadyCleaned or delete a marker while an interrupted handoff journal
+            // exists on disk (which may reference a live moved backup directory!).
+            if path_present_or_dangling(journal_path) {
+                return btm.core.CleanupOutcome.TransientFailure {
+                    record: btm.core.UnresolvedCleanupRecord {
+                        resource_kind: req.ownership.resource_kind
+                        resource_identity: rid.clone()
+                        owner: req.ownership.owner.clone()
+                        generation: req.ownership.generation
+                        reason: "interrupted handoff journal exists at '$journal_path'; run reconcile_on_startup before cleanup so backup directory is never stranded"
+                        cause: .TransientFailure {
+                            retryable: true
+                            retry_count: req.attempt_number
+                        }
+                    }
                 }
             }
 
@@ -1583,7 +2169,6 @@ pub layer BrowserAdapter.Playwright(
                 }
             }
 
-            // Stale marker where owned directory was already removed -> clean marker idempotently.
             if !target_exists {
                 if !remove_matching_marker(marker_path, snapshot.fid, snapshot.bytes) {
                     return cleanup_ownership_lost(
@@ -1616,15 +2201,16 @@ pub layer BrowserAdapter.Playwright(
                     "target browser directory (dev, ino) or canonical path drifted from ownership sidecar; refusing deletion of replacement directory",
                 )
             }
-            if !verify_dir_entries_match_owned_files(target_dir, sc.owned_files) {
+            // Resumable subset check: EVERY remaining entry must match recorded owned_files
+            // (and exact (dev, ino)) with ZERO foreign files, while allowing already-unlinked
+            // owned files from an interrupted prior cleanup attempt to be absent!
+            if !verify_dir_entries_subset_of_owned_files(target_dir, sc.owned_files) {
                 return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                     resource_identity: rid.clone()
                     reason: "target browser directory '$target_dir' contains unexpected foreign entries or drifted file identities; preserving all files"
                 }
             }
 
-            // Remove ONLY explicitly verified owned files, empty owned subdirs, empty target_dir,
-            // and finally the matching ownership marker!
             for entry in sc.owned_files {
                 if !file_matches_bound(marker_path, snapshot.fid, snapshot.bytes) {
                     return cleanup_ownership_lost(

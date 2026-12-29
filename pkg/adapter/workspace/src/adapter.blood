@@ -618,6 +618,70 @@ priv fn handle_capture_snapshot(
     }
 }
 
+priv enum WorktreeMaterializeSource {
+    Snapshot {
+        bundle: SnapshotBundle
+        artifact_digest: str
+        code_only: bool
+    }
+    Commit {
+        commit_oid: str
+    }
+}
+
+priv fn WorktreeMaterializeSource.readiness_fingerprint(src: WorktreeMaterializeSource) -> str {
+    match src {
+        .Snapshot { artifact_digest, .. } => artifact_digest.clone()
+        .Commit { commit_oid } => btm.core.sha256_str_digest("btm.workspace.commit.v1|$commit_oid")
+    }
+}
+
+priv fn WorktreeMaterializeSource.fresh_detail(src: WorktreeMaterializeSource) -> str {
+    match src {
+        .Snapshot { code_only, .. } => "disposable Git worktree restored from published snapshot (code_only=$code_only)"
+        .Commit { commit_oid } => "disposable Git worktree materialized at commit $commit_oid"
+    }
+}
+
+priv fn WorktreeMaterializeSource.handoff_detail(
+    src: WorktreeMaterializeSource,
+    generation: u64,
+) -> str {
+    match src {
+        .Snapshot { .. } => "disposable Git worktree handed off cleanly to generation $generation"
+        .Commit { commit_oid } => "disposable Git worktree materialized at commit $commit_oid and handed off cleanly to generation $generation"
+    }
+}
+
+priv struct MaterializeWorktreeParams {
+    destination: btm.core.DisposableDestination
+    fencing: btm.core.FencingToken
+    ownership_handoff: Option<btm.core.OwnershipHandoff>
+    source: WorktreeMaterializeSource
+}
+
+priv fn stage_worktree_from_source(
+    st: AdapterState,
+    stage_dir: str,
+    source: WorktreeMaterializeSource,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    match source {
+        .Snapshot { bundle, .. } => materialize_bundle_into_worktree(
+            st.canonical_source_root,
+            stage_dir,
+            bundle,
+            st.git_timeout_ns,
+            st.max_file_bytes,
+        )?
+        .Commit { commit_oid } => materialize_commit_into_worktree(
+            st.canonical_source_root,
+            stage_dir,
+            commit_oid,
+            st.git_timeout_ns,
+        )?
+    }
+}
+
 /// Restores a store-materialized workspace snapshot into an isolated disposable Git worktree
 /// (supporting fresh restore and non-destructive strictly-higher-generation `OwnershipHandoff`
 /// with full rollback on failure).
@@ -677,6 +741,119 @@ priv fn handle_restore_disposable(
         }
     }
 
+    materialize_worktree_disposable_locked(
+        mut st,
+        MaterializeWorktreeParams {
+            destination: req.destination.clone()
+            fencing: req.fencing.clone()
+            ownership_handoff: req.ownership_handoff.clone()
+            source: .Snapshot {
+                bundle
+                artifact_digest: req.materialized.artifact.digest.clone()
+                code_only: req.code_only
+            }
+        },
+        dest_dir,
+        marker_path,
+    )?
+}
+
+/// Materializes a strictly validated resolved Git commit OID into an isolated disposable
+/// Git worktree using the exact same crash-safe staged detached worktree, verified atomic move,
+/// durable ownership sidecar, explicit `OwnershipHandoff`, and startup reconcile machinery as
+/// `restore_disposable` (never mutating the source worktree).
+priv fn handle_materialize_revision(
+    mut st: AdapterState,
+    req: btm.core.WorkspaceMaterializeRevisionRequest,
+) -> btm.core.RestoreOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    if !bdev.contract.is_valid_prefixed_id(req.checkpoint_id.value, "cp_") {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "workspace_materialize_revision.checkpoint_id"
+            reason: "checkpoint_id must use canonical cp_ prefix"
+        }
+    }
+    if !btm.core.is_valid_git_commit_oid(req.resolved_commit_id) {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "workspace_materialize_revision.resolved_commit_id"
+            reason: "resolved_commit_id must be a strictly validated 40-char or 64-char lowercase hex Git commit OID"
+        }
+    }
+    if btm.core.check_adapter_restore_preconditions(
+        st.source_identity,
+        req.expected_source_identity,
+        req.destination,
+        req.fencing,
+        st.current_generation,
+        [.Worktree],
+        req.ownership_handoff,
+    )? is .Some(refusal) {
+        return refusal
+    }
+    let op_lock = match acquire_workspace_op_lock_within(
+        st.recovery_root_dir,
+        st.canonical_source_root,
+        st.lock_timeout_ms,
+    )? {
+        .Acquired { guard } => move guard
+        .Busy { path } => fail btm.core.AdapterError.TransientFailure {
+            operation: "materialize_revision.lock_timeout"
+            reason: "timed out waiting for cross-process workspace lock '$path'"
+        }
+    }
+    defer release_workspace_op_lock(move op_lock)
+
+    let dest_id = req.destination.destination_identity
+    let dest_dir = resolve_fork_dir_path(st, dest_id)
+    let marker_path = ownership_sidecar_path(dest_dir)
+
+    // Refuse symlink destinations or any path aliasing/overlapping the live source worktree!
+    if has_untrusted_symlink_component(dest_dir)
+        || has_untrusted_symlink_component(marker_path)
+        || path_aliases_or_contains_source(dest_dir, st.canonical_source_root)
+    {
+        return btm.core.RestoreOutcome.RefusedNotDisposable {
+            destination_identity: dest_id.clone()
+            reason: "materialize destination '$dest_dir' traverses a symlink or aliases live source worktree '${st.canonical_source_root}'"
+        }
+    }
+
+    // Verify resolved_commit_id exists strictly as a Git commit object (`git cat-file -t <oid> == commit`).
+    match git_cat_file_type(st.canonical_source_root, req.resolved_commit_id, st.git_timeout_ns)? {
+        .None => fail btm.core.AdapterError.NotFound {
+            resource: req.resolved_commit_id.clone()
+        }
+        .Some(obj_type) => {
+            if obj_type != "commit" {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "workspace_materialize_revision.resolved_commit_id"
+                    reason: "git object '${req.resolved_commit_id}' has type '$obj_type', expected 'commit'"
+                }
+            }
+        }
+    }
+
+    materialize_worktree_disposable_locked(
+        mut st,
+        MaterializeWorktreeParams {
+            destination: req.destination.clone()
+            fencing: req.fencing.clone()
+            ownership_handoff: req.ownership_handoff.clone()
+            source: .Commit { commit_oid: req.resolved_commit_id.clone() }
+        },
+        dest_dir,
+        marker_path,
+    )?
+}
+
+/// Shared crash-safe disposable worktree materialization engine used by BOTH
+/// `restore_disposable` and `materialize_revision` (caller holds `op_lock`).
+priv fn materialize_worktree_disposable_locked(
+    mut st: AdapterState,
+    req: MaterializeWorktreeParams,
+    dest_dir: str,
+    marker_path: str,
+) -> btm.core.RestoreOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    let dest_id = req.destination.destination_identity
     let dest_exists = path_present_or_dangling(dest_dir)
     let marker_exists = path_present_or_dangling(marker_path)
     let dest_registered = is_worktree_registered(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
@@ -738,13 +915,7 @@ priv fn handle_restore_disposable(
         )?
         st.next_op_seq = next_op
 
-        if (try materialize_bundle_into_worktree(
-            st.canonical_source_root,
-            stage_dir,
-            bundle,
-            st.git_timeout_ns,
-            st.max_file_bytes,
-        )) is .Err(err) {
+        if (try stage_worktree_from_source(st, stage_dir, req.source)) is .Err(err) {
             let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
             let reg_res = try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)
             if !path_present_or_dangling(stage_dir) && reg_res == .Ok(false) {
@@ -1130,15 +1301,15 @@ priv fn handle_restore_disposable(
         let _ = sync_dir_best_effort(parent_dir)
         remove_bound_op_journal(st.recovery_root_dir, op_bound)?
 
-        st.fork_paths.insert(dest_id.clone(), dest_dir)
+        st.fork_paths.insert(dest_id.clone(), dest_dir.clone())
         let _ = st.cleaned_history.remove(dest_id)
         return btm.core.RestoreOutcome.Restored {
             destination_identity: dest_id.clone()
             readiness: btm.core.ReadinessCheck {
                 target_identity: dest_id.clone()
                 ready: true
-                schema_fingerprint: req.materialized.artifact.digest.clone()
-                detail: "disposable Git worktree restored from published snapshot (code_only=${req.code_only})"
+                schema_fingerprint: req.source.readiness_fingerprint()
+                detail: req.source.fresh_detail()
             }
             sentinel_verified: true
         }
@@ -1234,13 +1405,7 @@ priv fn handle_restore_disposable(
     st.next_op_seq = next_op
 
     // 2. Stage and verify the replacement worktree completely BEFORE touching prior `dest_dir`!
-    if (try materialize_bundle_into_worktree(
-        st.canonical_source_root,
-        stage_dir,
-        bundle,
-        st.git_timeout_ns,
-        st.max_file_bytes,
-    )) is .Err(err) {
+    if (try stage_worktree_from_source(st, stage_dir, req.source)) is .Err(err) {
         let _ = try_remove_empty_dir(rbk_dir)
         let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
         let reg_res = try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)
@@ -1750,15 +1915,15 @@ priv fn handle_restore_disposable(
         remove_bound_op_journal(st.recovery_root_dir, op_bound)?
     }
 
-    st.fork_paths.insert(dest_id.clone(), dest_dir)
+    st.fork_paths.insert(dest_id.clone(), dest_dir.clone())
     let _ = st.cleaned_history.remove(dest_id)
     btm.core.RestoreOutcome.Restored {
         destination_identity: dest_id.clone()
         readiness: btm.core.ReadinessCheck {
             target_identity: dest_id.clone()
             ready: true
-            schema_fingerprint: req.materialized.artifact.digest.clone()
-            detail: "disposable Git worktree handed off cleanly to generation ${req.fencing.generation}"
+            schema_fingerprint: req.source.readiness_fingerprint()
+            detail: req.source.handoff_detail(req.fencing.generation)
         }
         sentinel_verified: true
     }
@@ -1819,14 +1984,36 @@ priv fn handle_cleanup_owned(
                 reason: "directory '$target_path' exists without a Time Machine ownership sidecar; refusing deletion"
             }
         }
+        if req.ownership.resource_kind is .Worktree
+            && is_worktree_registered(st.canonical_source_root, target_path, st.git_timeout_ns)?
+        {
+            return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+                resource_identity: rid.clone()
+                reason: "worktree '$target_path' is registered in Git without a Time Machine ownership sidecar; refusing deletion"
+            }
+        }
+        if has_pending_op_journal_for_target(st.recovery_root_dir, rid, target_path)? {
+            return btm.core.CleanupOutcome.TransientFailure {
+                record: btm.core.UnresolvedCleanupRecord {
+                    resource_kind: req.ownership.resource_kind
+                    resource_identity: rid.clone()
+                    owner: req.ownership.owner.clone()
+                    generation: req.ownership.generation
+                    reason: "unfinished workspace operation journal binds '$rid'; run reconcile_on_startup first"
+                    cause: .TransientFailure {
+                        retryable: true
+                        retry_count: req.attempt_number
+                    }
+                }
+            }
+        }
         if st.cleaned_history.contains(rid) {
             return btm.core.CleanupOutcome.AlreadyCleaned {
                 resource_identity: rid.clone()
             }
         }
-        return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
+        return btm.core.CleanupOutcome.NotPresent {
             resource_identity: rid.clone()
-            reason: "resource '$rid' has no live Time Machine ownership marker"
         }
     }
 
@@ -2056,6 +2243,14 @@ pub layer WorkspaceAdapter.Git(
     ) -> btm.core.RestoreOutcome fails { btm.core.AdapterError } {
         std.sync.Shared.with_mutex(state) { mut st =>
             handle_restore_disposable(mut st, req)?
+        }
+    }
+
+    fn materialize_revision(
+        req: btm.core.WorkspaceMaterializeRevisionRequest,
+    ) -> btm.core.RestoreOutcome fails { btm.core.AdapterError } {
+        std.sync.Shared.with_mutex(state) { mut st =>
+            handle_materialize_revision(mut st, req)?
         }
     }
 

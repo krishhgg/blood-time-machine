@@ -378,10 +378,12 @@ test "disk store P4-cleanup-2: real OS SIGKILL mid-8MB-blob-copy recovers via pr
                 created_at_ms: 1735410000010
                 artifact_transfers: transfers
             })?
-            // Pre-blob intent is retired immediately once `entry.json` is durably persisted.
-            assert !std.sys.Fs.exists(staging_intent_file(root_dir, h_retry.staging_id))?
+            // Durable staging intent is KEPT alongside `entry.json` until the staging directory is
+            // cleaned up (4-step deletion order), then retired LAST after `publish_atomic`!
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, h_retry.staging_id))?
             assert btm.core.CheckpointStore.validate_staged(h_retry, fence_3)?.valid
             assert btm.core.CheckpointStore.publish_atomic(h_retry, fence_3)?.is_durable()
+            assert !std.sys.Fs.exists(staging_intent_file(root_dir, h_retry.staging_id))?
 
             let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
                 lease_id: "lease_p4sk_restore"
@@ -728,6 +730,831 @@ test "disk store P4-cleanup-2: fail-closed quarantine for corrupt entry.json, un
             assert !std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_disk_20"))?
             assert !std.sys.Fs.exists(join_path(quarantine_dir(root_dir), "stg_disk_21"))?
             assert btm.core.CheckpointStore.reconcile_on_startup(fence_4)? == [btm.core.ReconcileOutcome.Clean]
+        }
+    }
+}
+
+// ============================================================================
+// Phase 5A-0: DiskStore.resolve_latest & next_scenario_version Tests
+// ============================================================================
+
+priv fn ds_close_temp(move td: std.r#test.TempDir) needs { std.sys.Fs } {
+    match try td.close() {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+}
+
+priv fn ds_owner(owner_id: str) -> btm.core.ResourceOwner {
+    btm.core.ResourceOwner {
+        owner_id: owner_id.clone()
+        run_id: bdev.contract.RunId { value: "run_ds_test_01" }
+        fork_id: .None
+    }
+}
+
+priv fn ds_fence(target: str, generation: u64, holder: str) -> btm.core.FencingToken {
+    btm.core.FencingToken {
+        target_identity: target.clone()
+        generation
+        lease_id: "ds_test_fence_01"
+        holder_id: holder.clone()
+    }
+}
+
+priv fn ds_stage_dest(
+    dest_id: str,
+    target: str,
+    owner: btm.core.ResourceOwner,
+    generation: u64,
+) -> btm.core.DisposableDestination {
+    btm.core.DisposableDestination {
+        resource_kind: .StagingDir
+        destination_identity: dest_id.clone()
+        source_identity: target.clone()
+        disposable: true
+        isolated_from_source: true
+        ownership: btm.core.OwnershipMarker {
+            disposable: true
+            owner: owner.clone()
+            resource_kind: .StagingDir
+            resource_identity: dest_id.clone()
+            generation
+        }
+    }
+}
+
+priv fn ds_pad4(n: u64) -> str {
+    if n < 10 {
+        "000$n"
+    } else if n < 100 {
+        "00$n"
+    } else if n < 1000 {
+        "0$n"
+    } else {
+        "$n"
+    }
+}
+
+priv fn ds_publish_scenario_cp(
+    target_id: str,
+    staging_root_id: str,
+    ws_rel: str,
+    ws_digest: str,
+    ws_size: u64,
+    cp_id_str: str,
+    sc_id: bdev.contract.ScenarioId,
+    sc_ver: Option<u64>,
+    manifest_version: u32,
+    created_at_ms: u64,
+    stage_dest_id: str,
+    owner: btm.core.ResourceOwner,
+    fence: btm.core.FencingToken,
+) -> bdev.contract.CheckpointId needs { btm.core.CheckpointStore } fails { btm.core.AdapterError } {
+    let cp_id = bdev.contract.CheckpointId { value: cp_id_str.clone() }
+    let art_id = "art_ws_${cp_id_str}"
+    let ws_art = btm.core.ArtifactEntry {
+        artifact_id: art_id.clone()
+        kind: .WorkspaceSnapshot
+        logical_name: "workspace"
+        relative_path: ws_rel.clone()
+        digest: ws_digest.clone()
+        size_bytes: ws_size
+        required: true
+        verified: true
+        redacted: true
+        locator: .StagedBlob {
+            staging_root_id: staging_root_id.clone()
+            relative_path: ws_rel.clone()
+            content_digest: ws_digest.clone()
+            size_bytes: ws_size
+        }
+    }
+    let manifest = btm.core.CheckpointManifest {
+        manifest_version
+        checkpoint_id: cp_id.clone()
+        scenario_id: .Some(sc_id.clone())
+        scenario_version: sc_ver
+        label: "checkout-scenario"
+        created_at_ms
+        target: btm.core.TargetIdentity {
+            canonical_id: target_id.clone()
+            worktree_fingerprint: ws_digest.clone()
+        }
+        workspace_artifact: .Some(ws_art)
+        manifest_digest: ""
+    }.with_computed_digest()
+
+    let handle = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+        manifest
+        publisher_id: fence.holder_id.clone()
+        staging_destination: ds_stage_dest(stage_dest_id, target_id, owner, fence.generation)
+        fencing: fence.clone()
+        created_at_ms
+        artifact_transfers: [
+            btm.core.StagedArtifactTransfer {
+                artifact_id: art_id
+                source_staging_root_id: staging_root_id.clone()
+                relative_path: ws_rel.clone()
+                expected_digest: ws_digest.clone()
+                size_bytes: ws_size
+            },
+        ]
+    })?
+    let rep = btm.core.CheckpointStore.validate_staged(handle, fence)?
+    assert rep.valid
+    let pub_out = btm.core.CheckpointStore.publish_atomic(handle, fence)?
+    assert pub_out.is_durable()
+    cp_id
+}
+
+test "disk_store: resolve_latest and next_scenario_version scan > 105 checkpoints past limit=100, skip expired/deleted/uncertain, and never reuse versions" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-ds-resolve108-")?
+        defer ds_close_temp(move tmp)
+
+        let store_root = join_path(tmp.path(), "store")
+        let blob_src_dir = join_path(tmp.path(), "staged_blob")
+        let staging_root_id = "stage:ds:shared01"
+        let ws_rel = "workspace/tree.json"
+        let ws_bytes = std.bytes.of_str("{\"v\":\"shared\"}")
+        let ws_digest = btm.core.sha256_hex_digest(ws_bytes)
+        let ws_size = ws_bytes.len()
+
+        std.sys.Fs.make_dir_all(join_path(blob_src_dir, "workspace"))?
+        atomic_write_durable_bytes(join_path(blob_src_dir, ws_rel), ws_bytes)?
+
+        let target_id = "wt:main:ds_scale_108"
+        let sources: Map<str, str> = Map.new()
+        sources.insert(staging_root_id.clone(), blob_src_dir)
+        let store = DiskStore.init_fresh(DiskStoreConfig {
+            root_dir: store_root.clone()
+            target_identity: target_id.clone()
+            generation: 2
+            staging_sources: sources
+        })?
+
+        let sc_a = btm.core.derive_scenario_id("proj_scale", "checkout-flow")?
+        let sc_b = btm.core.derive_scenario_id("proj_scale", "billing-flow")?
+        let owner = ds_owner("owner_scale")
+        let f2 = ds_fence(target_id, 2, "holder_scale")
+
+        provide { DiskCheckpointStore(store.clone()) } {
+            // Empty store: resolve_latest -> None, next_scenario_version -> 1.
+            assert btm.core.CheckpointStore.resolve_latest(sc_a, target_id)? is .None
+            assert btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)? == 1
+
+            // Publish 108 checkpoints (> 105, past default HistoryFilter.limit = 100)!
+            let total: u64 = 108
+            for i in 1u64..(total + 1) {
+                let next_v = btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)?
+                assert next_v == i
+                let tag = ds_pad4(i)
+                let _ = ds_publish_scenario_cp(
+                    target_id,
+                    staging_root_id,
+                    ws_rel,
+                    ws_digest,
+                    ws_size,
+                    "cp_sc108_${tag}",
+                    sc_a,
+                    .Some(i),
+                    btm.core.CHECKPOINT_MANIFEST_VERSION,
+                    1735260000000 + i,
+                    "stage:ds:cp_${tag}",
+                    owner,
+                    f2,
+                )?
+            }
+
+            // Default list() is truncated at limit = 100, while resolve_latest & next_scenario_version
+            // MUST scan all 108 checkpoints!
+            let default_listed = btm.core.CheckpointStore.list(btm.core.HistoryFilter.default_active())?
+            assert default_listed.len() == 100
+            assert btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)? == 109
+            let .Some(latest_108) = btm.core.CheckpointStore.resolve_latest(sc_a, target_id)? else {
+                std.test.fail_msg("expected v108 as latest")
+                return
+            }
+            assert latest_108.manifest.checkpoint_id.value == "cp_sc108_0108"
+            assert latest_108.manifest.scenario_version == .Some(108)
+
+            // Unrelated scenario B in same store is completely isolated!
+            assert btm.core.CheckpointStore.resolve_latest(sc_b, target_id)? is .None
+            assert btm.core.CheckpointStore.next_scenario_version(sc_b, target_id)? == 1
+
+            // 1) Expire v108 -> resolve_latest skips expired v108 and resolves v107;
+            //    next_scenario_version stays 109 (NEVER reuses 108)!
+            let cp_108 = bdev.contract.CheckpointId { value: "cp_sc108_0108" }
+            let exp_108 = btm.core.CheckpointStore.expire(cp_108, f2)?
+            assert exp_108.expired
+            let .Some(latest_107) = btm.core.CheckpointStore.resolve_latest(sc_a, target_id)? else {
+                std.test.fail_msg("expected v107 after expiring v108")
+                return
+            }
+            assert latest_107.manifest.checkpoint_id.value == "cp_sc108_0107"
+            assert btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)? == 109
+
+            // 2) Delete v107 -> resolve_latest skips deleted v107 and resolves v106;
+            //    next_scenario_version STILL stays 109 (NEVER reuses 107 or 108)!
+            let cp_107 = bdev.contract.CheckpointId { value: "cp_sc108_0107" }
+            let del_107 = btm.core.CheckpointStore.delete(cp_107, f2)?
+            assert del_107.deleted
+            let .Some(latest_106) = btm.core.CheckpointStore.resolve_latest(sc_a, target_id)? else {
+                std.test.fail_msg("expected v106 after deleting v107")
+                return
+            }
+            assert latest_106.manifest.checkpoint_id.value == "cp_sc108_0106"
+            assert btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)? == 109
+
+            // 3) Simulate durability-uncertain v106 (missing positive durable ack on disk) ->
+            //    resolve_latest skips durability-uncertain v106 and resolves v105;
+            //    next_scenario_version STILL counts v106/v107/v108 and stays 109!
+            std.sys.Fs.remove(durable_ack_file(store_root, "cp_sc108_0106"))?
+            let .Some(rec_106_check) = btm.core.CheckpointStore.get(bdev.contract.CheckpointId { value: "cp_sc108_0106" })? else {
+                std.test.fail_msg("expected cp_sc108_0106 visible as durability_uncertain")
+                return
+            }
+            assert rec_106_check.durability_uncertain
+            let .Some(latest_105) = btm.core.CheckpointStore.resolve_latest(sc_a, target_id)? else {
+                std.test.fail_msg("expected v105 after v106 became durability_uncertain")
+                return
+            }
+            assert latest_105.manifest.checkpoint_id.value == "cp_sc108_0105"
+            assert latest_105.manifest.scenario_version == .Some(105)
+            assert btm.core.CheckpointStore.next_scenario_version(sc_a, target_id)? == 109
+        }
+    }
+}
+
+test "disk_store: resolve_latest tie-breaking (scenario_version > created_at_ms > generation > checkpoint_id), legacy v1 compatibility, and validation guards" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("btm-ds-tiebreak-")?
+        defer ds_close_temp(move tmp)
+
+        let store_root = join_path(tmp.path(), "store")
+        let blob_src_dir = join_path(tmp.path(), "staged_blob")
+        let staging_root_id = "stage:ds:tie01"
+        let ws_rel = "workspace/tree.json"
+        let ws_bytes = std.bytes.of_str("{\"v\":\"tie\"}")
+        let ws_digest = btm.core.sha256_hex_digest(ws_bytes)
+        let ws_size = ws_bytes.len()
+
+        std.sys.Fs.make_dir_all(join_path(blob_src_dir, "workspace"))?
+        atomic_write_durable_bytes(join_path(blob_src_dir, ws_rel), ws_bytes)?
+
+        let target_id = "wt:main:ds_tie_repo"
+        let sources: Map<str, str> = Map.new()
+        sources.insert(staging_root_id.clone(), blob_src_dir)
+        let store = DiskStore.init_fresh(DiskStoreConfig {
+            root_dir: store_root.clone()
+            target_identity: target_id.clone()
+            generation: 2
+            staging_sources: sources
+        })?
+
+        let sc_tie = btm.core.derive_scenario_id("proj_tie", "order-tiebreak")?
+        let owner = ds_owner("owner_tie")
+        let f2 = ds_fence(target_id, 2, "holder_tie")
+        let f3 = ds_fence(target_id, 3, "holder_tie")
+
+        provide { DiskCheckpointStore(store.clone()) } {
+            // Validation rejections: invalid scenario_id, invalid target_identity, cross-target store mismatch.
+            assert (try btm.core.CheckpointStore.resolve_latest(
+                bdev.contract.ScenarioId { value: "cp_wrong_prefix" },
+                target_id,
+            )) is .Err(.InvalidInput { field: "scenario_id", .. })
+            assert (try btm.core.CheckpointStore.next_scenario_version(
+                bdev.contract.ScenarioId { value: "bad" },
+                target_id,
+            )) is .Err(.InvalidInput { field: "scenario_id", .. })
+            assert (try btm.core.CheckpointStore.resolve_latest(sc_tie, "bad target"))
+                is .Err(.InvalidInput { field: "target_identity", .. })
+            assert (try btm.core.CheckpointStore.next_scenario_version(sc_tie, "bad target"))
+                is .Err(.InvalidInput { field: "target_identity", .. })
+            assert (try btm.core.CheckpointStore.resolve_latest(sc_tie, "wt:main:foreign_target"))
+                is .Err(.PreconditionFailed { .. })
+            assert (try btm.core.CheckpointStore.next_scenario_version(sc_tie, "wt:main:foreign_target"))
+                is .Err(.PreconditionFailed { .. })
+
+            // 1. Legacy v1 manifest (scenario_version: None) is resolved AND bumps next_scenario_version to 2!
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0001_v1", sc_tie, .None, btm.core.CHECKPOINT_MANIFEST_V1,
+                1735270000999, "stage:ds:t1", owner, f2,
+            )?
+            assert btm.core.CheckpointStore.next_scenario_version(sc_tie, target_id)? == 2
+            let .Some(r1) = btm.core.CheckpointStore.resolve_latest(sc_tie, target_id)? else {
+                std.test.fail_msg("expected legacy v1 record")
+                return
+            }
+            assert r1.manifest.checkpoint_id.value == "cp_tie_0001_v1"
+
+            // 2. v2 with scenario_version=Some(1) beats legacy v1 even with smaller created_at_ms!
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0002_sv1", sc_tie, .Some(1), btm.core.CHECKPOINT_MANIFEST_VERSION,
+                1735270000100, "stage:ds:t2", owner, f2,
+            )?
+            let .Some(r2) = btm.core.CheckpointStore.resolve_latest(sc_tie, target_id)? else {
+                std.test.fail_msg("expected sv1 record")
+                return
+            }
+            assert r2.manifest.checkpoint_id.value == "cp_tie_0002_sv1"
+            // 2 matching records with max_observed=1 -> max(1, 2) + 1 == 3!
+            assert btm.core.CheckpointStore.next_scenario_version(sc_tie, target_id)? == 3
+
+            // 3. Same scenario_version=Some(5): tie broken by created_at_ms, then generation, then checkpoint_id!
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0003_a", sc_tie, .Some(5), btm.core.CHECKPOINT_MANIFEST_VERSION,
+                1735270001000, "stage:ds:t3", owner, f2,
+            )?
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0003_b", sc_tie, .Some(5), btm.core.CHECKPOINT_MANIFEST_VERSION,
+                1735270002000, "stage:ds:t4", owner, f2,
+            )?
+            assert btm.core.CheckpointStore.resolve_latest(sc_tie, target_id)?.map { move r => r.manifest.checkpoint_id.value }
+                == .Some("cp_tie_0003_b")
+
+            // Equal scenario_version (5) & equal created_at_ms (1735270002000): higher generation (3 > 2) wins!
+            let _ = store.advance_generation(3)?
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0003_c_gen3", sc_tie, .Some(5), btm.core.CHECKPOINT_MANIFEST_VERSION,
+                1735270002000, "stage:ds:t5", owner, f3,
+            )?
+            assert btm.core.CheckpointStore.resolve_latest(sc_tie, target_id)?.map { move r => r.manifest.checkpoint_id.value }
+                == .Some("cp_tie_0003_c_gen3")
+
+            // Equal scenario_version (5), equal created_at_ms, equal generation (3): lexicographically greater checkpoint_id wins!
+            let _ = ds_publish_scenario_cp(
+                target_id, staging_root_id, ws_rel, ws_digest, ws_size,
+                "cp_tie_0003_z_gen3", sc_tie, .Some(5), btm.core.CHECKPOINT_MANIFEST_VERSION,
+                1735270002000, "stage:ds:t6", owner, f3,
+            )?
+            assert btm.core.CheckpointStore.resolve_latest(sc_tie, target_id)?.map { move r => r.manifest.checkpoint_id.value }
+                == .Some("cp_tie_0003_z_gen3")
+            // max_observed=5, matching_count=6 -> max(5, 6) + 1 == 7!
+            assert btm.core.CheckpointStore.next_scenario_version(sc_tie, target_id)? == 7
+        }
+    }
+}
+
+// ============================================================================
+// Phase 4 PASS Condition: 4-Step Staging Deletion Order & Mid-Cleanup Crash Recovery
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum StagingCleanupCrashPoint {
+    RecordOnly
+    AfterEntryRemoval
+    MidBlobsRemoval
+}
+
+priv struct StagingCleanupCrashState {
+    pub staging_id: str
+    pub crash_point: StagingCleanupCrashPoint
+    pub saw_entry_removed: bool
+    pub blobs_removed_count: u64
+    pub halted: bool
+    pub removed_paths: Vec<str>
+}
+
+priv fn StagingCleanupCrashState.new(
+    staging_id: str,
+    crash_point: StagingCleanupCrashPoint,
+) -> StagingCleanupCrashState {
+    StagingCleanupCrashState {
+        staging_id: staging_id.clone()
+        crash_point
+        saw_entry_removed: false
+        blobs_removed_count: 0
+        halted: false
+        removed_paths: []
+    }
+}
+
+priv fn release_cleanup_crash_mutex(move m: std.sync.Shared<std.sync.Mutex<StagingCleanupCrashState>>) {
+    std.sync.Shared.release_mutex(move m)
+}
+
+/// Test-only `std.sys.Fs` wrapper that records staging removal order and halts cleanup of
+/// `staging/<staging_id>` at exact fixed crash points (`AfterEntryRemoval` or `MidBlobsRemoval`),
+/// blocking all further removes once tripped to match sudden `SIGKILL`.
+priv layer StagingCleanupCrashFs(
+    move st: std.sync.Shared<std.sync.Mutex<StagingCleanupCrashState>>,
+): std.sys.Fs needs { std.sys.Fs } {
+    defer release_cleanup_crash_mutex(move st)
+
+    fn remove(path: str) fails { std.sys.IoError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { mut s =>
+            if s.halted {
+                return true
+            }
+            let marker = "/${s.staging_id}/"
+            let is_target_blob = path.contains("${marker}blobs/") && path.ends_with(".blob")
+            let is_target_entry = path.ends_with("${marker}entry.json")
+            let is_target_dir = path.ends_with("/${s.staging_id}")
+            let is_target_intent = path.ends_with("/.${s.staging_id}.intent.json")
+            if is_target_entry || is_target_blob || is_target_dir || is_target_intent || path.ends_with("${marker}blobs") {
+                match s.crash_point {
+                    .RecordOnly => ()
+                    .AfterEntryRemoval => {
+                        if s.saw_entry_removed {
+                            s.halted = true
+                            return true
+                        }
+                    }
+                    .MidBlobsRemoval => {
+                        if s.saw_entry_removed && is_target_blob && s.blobs_removed_count >= 1 {
+                            s.halted = true
+                            return true
+                        }
+                    }
+                }
+            }
+            false
+        }
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+        }
+        std.sys.Fs.remove(path)?
+        std.sync.Shared.with_mutex(st) { mut s =>
+            let marker = "/${s.staging_id}/"
+            if path.contains("/staging/") {
+                s.removed_paths.push(path.clone())
+            }
+            if path.ends_with("${marker}entry.json") {
+                s.saw_entry_removed = true
+            } else if path.contains("${marker}blobs/") && path.ends_with(".blob") {
+                s.blobs_removed_count += 1
+            }
+        }
+    }
+
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let should_fail = std.sync.Shared.with_mutex(st) { s => s.halted }
+        if should_fail {
+            fail std.sys.IoError { kind: .Other { code: std.os.EIO }, path: path.clone() }
+        }
+        std.sys.Fs.remove_tree(path)?
+    }
+
+    ..
+}
+
+priv fn ds_assert_checkpoint_intact(
+    cp_id: bdev.contract.CheckpointId,
+    ws_art_id: str,
+    ws_bytes: [u8],
+    db_art_id: str,
+    db_bytes: [u8],
+    lease_id: str,
+    fence: btm.core.FencingToken,
+) needs { btm.core.CheckpointStore, std.test.Asserts } fails { btm.core.AdapterError } {
+    let .Some(rec) = btm.core.CheckpointStore.get(cp_id)? else {
+        std.test.fail_msg("expected published checkpoint '${cp_id.value}' to remain intact")
+        return
+    }
+    assert !rec.durability_uncertain
+    assert rec.is_restorable()
+    let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+        lease_id: lease_id.clone()
+        checkpoint_id: cp_id.clone()
+        holder_id: fence.holder_id.clone()
+        purpose: .Restore
+    }, fence)?
+    let mat_ws = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+        checkpoint_id: cp_id.clone()
+        artifact_id: ws_art_id.clone()
+        lease_id: lease_id.clone()
+        holder_id: fence.holder_id.clone()
+        fencing: fence.clone()
+    })?
+    let mat_db = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+        checkpoint_id: cp_id.clone()
+        artifact_id: db_art_id.clone()
+        lease_id: lease_id.clone()
+        holder_id: fence.holder_id.clone()
+        fencing: fence.clone()
+    })?
+    btm.core.CheckpointStore.release_lease(cp_id, lease_id, fence.holder_id, fence)?
+    assert mat_ws.source == .PublishedBytes { bytes: [b for b in ws_bytes] }
+    assert mat_db.source == .PublishedBytes { bytes: [b for b in db_bytes] }
+}
+
+test "disk store 4-step staging deletion: exact order plus publish_atomic and abort_staged mid-cleanup crashes recover with empty quarantine" {
+    provide { std.sys.Host } {
+        // 1. Verify exact 4-step removal order on a clean publish_atomic:
+        //    entry.json FIRST -> blobs/* -> blobs/ -> stage_dir -> .intent.json LAST!
+        {
+            let td = std.r#test.TempDir.with_prefix("btm-store-4step-ord-")?
+            defer ds_close_temp(move td)
+            let root_dir = td.join("store")?
+            let src_dir = td.join("src")?
+            let target_ws = "wt:main:4step-order"
+            let owner = ds_owner("owner_4step_ord")
+            let f2 = ds_fence(target_ws, 2, "holder_4step")
+
+            let (m, tr, ws_b, db_b) = seed_disk_checkpoint_bundle(
+                src_dir, "stage:4s:ord", "cp_4step_ord_01", "order-check", target_ws, "4sord",
+            )?
+            let sources: Map<str, str> = Map.new()
+            sources.insert("stage:4s:ord", src_dir)
+            let store = DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+            let rec_h = std.sync.Shared.new_mutex(StagingCleanupCrashState.new("stg_disk_1", .RecordOnly))
+            defer std.sync.Shared.release_mutex(move rec_h)
+            let rec_l = std.sync.Shared.share(rec_h)
+            provide { StagingCleanupCrashFs(move rec_l), DiskCheckpointStore(store) } {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: m.clone()
+                    publisher_id: "holder_4step"
+                    staging_destination: ds_stage_dest("stage:4s:dord", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000001
+                    artifact_transfers: tr
+                })?
+                assert h.staging_id == "stg_disk_1"
+                assert std.sys.Fs.exists(staging_intent_file(root_dir, h.staging_id))?
+                assert btm.core.CheckpointStore.validate_staged(h, f2)?.valid
+                assert btm.core.CheckpointStore.publish_atomic(h, f2)?.is_durable()
+                ds_assert_checkpoint_intact(
+                    m.checkpoint_id, "art_ws_4sord", ws_b, "art_db_4sord", db_b, "l_4sord", f2,
+                )?
+            }
+            let removed = std.sync.Shared.with_mutex(rec_h) { s => s.removed_paths.clone() }
+            assert removed.len() == 6
+            assert removed[0].ends_with("/stg_disk_1/entry.json")
+            assert removed[1].ends_with("/stg_disk_1/blobs/art_db_4sord.blob")
+            assert removed[2].ends_with("/stg_disk_1/blobs/art_ws_4sord.blob")
+            assert removed[3].ends_with("/stg_disk_1/blobs")
+            assert removed[4].ends_with("/stg_disk_1")
+            assert removed[5].ends_with("/.stg_disk_1.intent.json")
+            assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+            assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+        }
+
+        // 2. publish_atomic crashes right after entry.json removal AND partway through blobs/ removal!
+        for cp_mode in [StagingCleanupCrashPoint.AfterEntryRemoval, StagingCleanupCrashPoint.MidBlobsRemoval] {
+            let td = std.r#test.TempDir.with_prefix("btm-store-4step-pub-")?
+            defer ds_close_temp(move td)
+            let root_dir = td.join("store")?
+            let src_dir = td.join("src")?
+            let target_ws = "wt:main:4step-pub-crash"
+            let owner = ds_owner("owner_4step_pub")
+            let f2 = ds_fence(target_ws, 2, "holder_4step_pub")
+            let f3 = ds_fence(target_ws, 3, "holder_4step_pub")
+
+            let (m, tr, ws_b, db_b) = seed_disk_checkpoint_bundle(
+                src_dir, "stage:4s:pub", "cp_4step_pub_01", "pub-crash", target_ws, "4spub",
+            )?
+            let sources: Map<str, str> = Map.new()
+            sources.insert("stage:4s:pub", src_dir)
+            let store_g2 = DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+            let h_opt: Option<btm.core.StagingHandle> = .None
+            provide { DiskCheckpointStore(store_g2) } {
+                let h = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: m.clone()
+                    publisher_id: "holder_4step_pub"
+                    staging_destination: ds_stage_dest("stage:4s:dpub", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000010
+                    artifact_transfers: tr
+                })?
+                assert std.sys.Fs.exists(staging_intent_file(root_dir, h.staging_id))?
+                assert btm.core.CheckpointStore.validate_staged(h, f2)?.valid
+                h_opt = .Some(h)
+            }
+            let .Some(h) = h_opt else { return }
+
+            let crash_h = std.sync.Shared.new_mutex(StagingCleanupCrashState.new(h.staging_id, cp_mode))
+            defer std.sync.Shared.release_mutex(move crash_h)
+            let crash_l = std.sync.Shared.share(crash_h)
+            provide { StagingCleanupCrashFs(move crash_l), DiskCheckpointStore(store_g2) } {
+                // Publication itself committed durably before best-effort staging cleanup halted.
+                assert btm.core.CheckpointStore.publish_atomic(h, f2)?.is_durable()
+            }
+            assert std.sync.Shared.with_mutex(crash_h) { s => s.halted }
+            assert !std.sys.Fs.exists(staging_entry_file(root_dir, h.staging_id))?
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, h.staging_id))?
+            let rem_blobs = std.sys.Fs.list(staging_blobs_dir(root_dir, h.staging_id))?
+            if cp_mode is .AfterEntryRemoval {
+                assert rem_blobs.len() == 2
+            } else {
+                assert rem_blobs.len() == 1
+            }
+
+            // Reopen at generation 3 -> reconcile_on_startup finishes cleanup with quarantine/ EMPTY!
+            let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 3
+            })?
+            provide { DiskCheckpointStore(store_g3) } {
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)?
+                    == [btm.core.ReconcileOutcome.OrphanStagingCleaned { staging_ids: [h.staging_id.clone()] }]
+                assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+                assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)? == [btm.core.ReconcileOutcome.Clean]
+                ds_assert_checkpoint_intact(
+                    m.checkpoint_id, "art_ws_4spub", ws_b, "art_db_4spub", db_b, "l_4spub", f3,
+                )?
+            }
+        }
+
+        // 3. abort_staged crashes right after entry.json removal AND partway through blobs/ removal!
+        for cp_mode in [StagingCleanupCrashPoint.AfterEntryRemoval, StagingCleanupCrashPoint.MidBlobsRemoval] {
+            let td = std.r#test.TempDir.with_prefix("btm-store-4step-abt-")?
+            defer ds_close_temp(move td)
+            let root_dir = td.join("store")?
+            let src_base = td.join("src_base")?
+            let src_abt = td.join("src_abt")?
+            let target_ws = "wt:main:4step-abt-crash"
+            let owner = ds_owner("owner_4step_abt")
+            let f2 = ds_fence(target_ws, 2, "holder_4step_abt")
+            let f3 = ds_fence(target_ws, 3, "holder_4step_abt")
+
+            let (mb, trb, wsb, dbb) = seed_disk_checkpoint_bundle(
+                src_base, "stage:4s:base", "cp_4step_base_01", "base", target_ws, "4sbas",
+            )?
+            let (ma, tra, _, _) = seed_disk_checkpoint_bundle(
+                src_abt, "stage:4s:abt", "cp_4step_abt_01", "abort-crash", target_ws, "4sabt",
+            )?
+            let sources: Map<str, str> = Map.new()
+            sources.insert("stage:4s:base", src_base)
+            sources.insert("stage:4s:abt", src_abt)
+            let store_g2 = DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+            let h_opt: Option<btm.core.StagingHandle> = .None
+            provide { DiskCheckpointStore(store_g2) } {
+                let hb = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: mb.clone()
+                    publisher_id: "holder_4step_abt"
+                    staging_destination: ds_stage_dest("stage:4s:dbase", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000020
+                    artifact_transfers: trb
+                })?
+                assert btm.core.CheckpointStore.validate_staged(hb, f2)?.valid
+                assert btm.core.CheckpointStore.publish_atomic(hb, f2)?.is_durable()
+
+                let ha = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: ma.clone()
+                    publisher_id: "holder_4step_abt"
+                    staging_destination: ds_stage_dest("stage:4s:dabt", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000021
+                    artifact_transfers: tra
+                })?
+                assert std.sys.Fs.exists(staging_intent_file(root_dir, ha.staging_id))?
+                h_opt = .Some(ha)
+            }
+            let .Some(ha) = h_opt else { return }
+
+            let crash_h = std.sync.Shared.new_mutex(StagingCleanupCrashState.new(ha.staging_id, cp_mode))
+            defer std.sync.Shared.release_mutex(move crash_h)
+            let crash_l = std.sync.Shared.share(crash_h)
+            provide { StagingCleanupCrashFs(move crash_l), DiskCheckpointStore(store_g2) } {
+                assert (try btm.core.CheckpointStore.abort_staged(ha, f2)) is .Err(.TransientFailure { .. })
+            }
+            assert std.sync.Shared.with_mutex(crash_h) { s => s.halted }
+            assert std.sys.Fs.exists(aborted_file(root_dir, ha.staging_id))?
+            assert !std.sys.Fs.exists(staging_entry_file(root_dir, ha.staging_id))?
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, ha.staging_id))?
+            let rem_blobs = std.sys.Fs.list(staging_blobs_dir(root_dir, ha.staging_id))?
+            if cp_mode is .AfterEntryRemoval {
+                assert rem_blobs.len() == 2
+            } else {
+                assert rem_blobs.len() == 1
+            }
+
+            // Reopen at generation 3 -> reconcile_on_startup finishes cleanup with quarantine/ EMPTY!
+            let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 3
+            })?
+            provide { DiskCheckpointStore(store_g3) } {
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)?
+                    == [btm.core.ReconcileOutcome.OrphanStagingCleaned { staging_ids: [ha.staging_id.clone()] }]
+                assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+                assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)? == [btm.core.ReconcileOutcome.Clean]
+                assert btm.core.CheckpointStore.get(ma.checkpoint_id)?.is_none()
+                ds_assert_checkpoint_intact(
+                    mb.checkpoint_id, "art_ws_4sbas", wsb, "art_db_4sbas", dbb, "l_4sabt_base", f3,
+                )?
+            }
+        }
+    }
+}
+
+test "disk store 4-step staging deletion: older-generation reconcile_on_startup mid-cleanup crashes converge cleanly with empty quarantine" {
+    provide { std.sys.Host } {
+        for cp_mode in [StagingCleanupCrashPoint.AfterEntryRemoval, StagingCleanupCrashPoint.MidBlobsRemoval] {
+            let td = std.r#test.TempDir.with_prefix("btm-store-4step-rec-")?
+            defer ds_close_temp(move td)
+            let root_dir = td.join("store")?
+            let src_base = td.join("src_base")?
+            let src_old = td.join("src_old")?
+            let target_ws = "wt:main:4step-rec-crash"
+            let owner = ds_owner("owner_4step_rec")
+            let f2 = ds_fence(target_ws, 2, "holder_4step_rec")
+            let f3 = ds_fence(target_ws, 3, "holder_4step_rec")
+
+            let (mb, trb, wsb, dbb) = seed_disk_checkpoint_bundle(
+                src_base, "stage:4s:rbase", "cp_4step_rbase_01", "rec-base", target_ws, "4srbs",
+            )?
+            let (mo, tro, _, _) = seed_disk_checkpoint_bundle(
+                src_old, "stage:4s:rold", "cp_4step_rold_01", "rec-old", target_ws, "4srld",
+            )?
+            let sources: Map<str, str> = Map.new()
+            sources.insert("stage:4s:rbase", src_base)
+            sources.insert("stage:4s:rold", src_old)
+            let store_g2 = DiskStore.init_fresh(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources: sources
+            })?
+            let old_stg_id = ""
+            provide { DiskCheckpointStore(store_g2) } {
+                let hb = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: mb.clone()
+                    publisher_id: "holder_4step_rec"
+                    staging_destination: ds_stage_dest("stage:4s:drbase", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000030
+                    artifact_transfers: trb
+                })?
+                assert btm.core.CheckpointStore.validate_staged(hb, f2)?.valid
+                assert btm.core.CheckpointStore.publish_atomic(hb, f2)?.is_durable()
+
+                // Stage an older-generation entry (gen 2) and leave it un-published.
+                let ho = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest: mo.clone()
+                    publisher_id: "holder_4step_rec"
+                    staging_destination: ds_stage_dest("stage:4s:drold", target_ws, owner, 2)
+                    fencing: f2.clone()
+                    created_at_ms: 1735500000031
+                    artifact_transfers: tro
+                })?
+                assert std.sys.Fs.exists(staging_intent_file(root_dir, ho.staging_id))?
+                assert std.sys.Fs.exists(staging_entry_file(root_dir, ho.staging_id))?
+                old_stg_id = ho.staging_id.clone()
+            }
+
+            // Reopen at generation 3, then crash reconcile_on_startup mid-cleanup of `old_stg_id`!
+            let store_g3 = DiskStore.open_existing(DiskStoreConfig {
+                root_dir: root_dir.clone()
+                target_identity: target_ws.clone()
+                generation: 3
+            })?
+            let crash_h = std.sync.Shared.new_mutex(StagingCleanupCrashState.new(old_stg_id, cp_mode))
+            defer std.sync.Shared.release_mutex(move crash_h)
+            let crash_l = std.sync.Shared.share(crash_h)
+            provide { StagingCleanupCrashFs(move crash_l), DiskCheckpointStore(store_g3) } {
+                assert (try btm.core.CheckpointStore.reconcile_on_startup(f3)) is .Err(.TransientFailure { .. })
+            }
+            assert std.sync.Shared.with_mutex(crash_h) { s => s.halted }
+            assert !std.sys.Fs.exists(staging_entry_file(root_dir, old_stg_id))?
+            assert std.sys.Fs.exists(staging_intent_file(root_dir, old_stg_id))?
+            let rem_blobs = std.sys.Fs.list(staging_blobs_dir(root_dir, old_stg_id))?
+            if cp_mode is .AfterEntryRemoval {
+                assert rem_blobs.len() == 2
+            } else {
+                assert rem_blobs.len() == 1
+            }
+
+            // Subsequent reconcile_on_startup (even at the SAME generation 3!) finishes cleanup
+            // with `quarantine/` completely empty, `staging/` completely empty, and baseline intact!
+            provide { DiskCheckpointStore(store_g3) } {
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)?
+                    == [btm.core.ReconcileOutcome.OrphanStagingCleaned { staging_ids: [old_stg_id.clone()] }]
+                assert std.sys.Fs.list(quarantine_dir(root_dir))?.is_empty()
+                assert std.sys.Fs.list(staging_dir(root_dir))?.is_empty()
+                assert btm.core.CheckpointStore.reconcile_on_startup(f3)? == [btm.core.ReconcileOutcome.Clean]
+                assert btm.core.CheckpointStore.get(mo.checkpoint_id)?.is_none()
+                ds_assert_checkpoint_intact(
+                    mb.checkpoint_id, "art_ws_4srbs", wsb, "art_db_4srbs", dbb, "l_4srec_base", f3,
+                )?
+            }
         }
     }
 }

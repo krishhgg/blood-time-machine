@@ -1110,17 +1110,136 @@ priv fn staging_dir_matches_intent(
     true
 }
 
-priv fn remove_matching_staging_intent_best_effort(
+/// Unified 4-step crash-safe deletion helper for owned staging directories used by
+/// `publish_atomic`, `abort_staged`, `reconcile_on_startup`, and `stage()` error unwind:
+///
+/// 1. `stage()` keeps `staging/.<staging_id>.intent.json` durably on disk after `entry.json`
+///    is committed (never retiring `.intent.json` while `stage_dir` still exists).
+/// 2. Remove `staging/<staging_id>/entry.json` FIRST and `sync_dir(stage_dir)`.
+/// 3. Remove the rest of `stage_dir` (`blobs/` contents, `blobs/`, any remaining
+///    `.entry.json.blood-tmp-*` files, and `stage_dir` itself) and `sync_dir(staging_dir)`.
+/// 4. Remove `staging/.<staging_id>.intent.json` LAST (when valid and matching
+///    `(staging_id, expected_target_identity)` and optional `expected_generation`) and
+///    `sync_dir(staging_dir)`.
+///
+/// Because `entry.json` is unlinked and synced before any blob is removed while `.intent.json`
+/// stays on disk until after `stage_dir` is gone and synced, a `SIGKILL` or power loss at any
+/// point during cleanup leaves `reconcile_on_startup` with a valid matching `.intent.json` and
+/// zero entries moved to `quarantine/`.
+priv fn remove_owned_staging_four_step(
     root: str,
     staging_id: str,
     expected_target_identity: str,
-) needs { std.sys.Fs } {
+    expected_generation: Option<u64>,
+) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if !is_safe_path_segment(staging_id) {
+        fail std.sys.IoError { kind: .Invalid, path: staging_id.clone() }
+    }
+    let stg_root = staging_dir(root)
+    verify_real_dir(stg_root)?
+    let stage_dir = staging_entry_dir(root, staging_id)
+
+    let stage_exists = match try std.sys.Fs.stat(stage_dir) {
+        .Ok(st) => {
+            if !(st.kind is .Dir) {
+                fail std.sys.IoError { kind: .Invalid, path: stage_dir.clone() }
+            }
+            true
+        }
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+        .Err(err) => fail err
+    }
+
+    if stage_exists {
+        // Step 2: Remove `entry.json` FIRST and `sync_dir(stage_dir)`.
+        let entry_path = staging_entry_file(root, staging_id)
+        let removed_entry = match try std.sys.Fs.remove(entry_path) {
+            .Ok(()) => true
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => false
+            .Err(err) => fail err
+        }
+        if removed_entry {
+            sync_dir(stage_dir)?
+        }
+
+        // Step 3: Remove `blobs/` contents, `blobs/`, any remaining `.entry.json.blood-tmp-*`,
+        // and `stage_dir` itself, then `sync_dir(staging_dir)`.
+        let blobs_path = staging_blobs_dir(root, staging_id)
+        match try std.sys.Fs.stat(blobs_path) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => fail err
+            .Ok(bst) => {
+                if !(bst.kind is .Dir) {
+                    fail std.sys.IoError { kind: .Invalid, path: blobs_path.clone() }
+                }
+                let blob_entries = std.sys.Fs.list(blobs_path)?
+                let blob_names: Vec<str> = [be.name.clone() for be in blob_entries]
+                sort_strings(mut blob_names)
+                for bname in blob_names {
+                    if !is_safe_path_segment(bname) {
+                        fail std.sys.IoError { kind: .Invalid, path: join_path(blobs_path, bname) }
+                    }
+                    try {
+                        std.sys.Fs.remove(join_path(blobs_path, bname))?
+                    } catch {
+                        err => {
+                            if !(err.kind is .NotFound) {
+                                fail err
+                            }
+                        }
+                    }
+                }
+                try {
+                    std.sys.Fs.remove(blobs_path)?
+                } catch {
+                    err => {
+                        if !(err.kind is .NotFound) {
+                            fail err
+                        }
+                    }
+                }
+            }
+        }
+        let rem_entries = std.sys.Fs.list(stage_dir)?
+        let rem_names: Vec<str> = [re.name.clone() for re in rem_entries]
+        sort_strings(mut rem_names)
+        for rname in rem_names {
+            if !is_safe_path_segment(rname) {
+                fail std.sys.IoError { kind: .Invalid, path: join_path(stage_dir, rname) }
+            }
+            try {
+                std.sys.Fs.remove(join_path(stage_dir, rname))?
+            } catch {
+                err => {
+                    if !(err.kind is .NotFound) {
+                        fail err
+                    }
+                }
+            }
+        }
+        try {
+            std.sys.Fs.remove(stage_dir)?
+        } catch {
+            err => {
+                if !(err.kind is .NotFound) {
+                    fail err
+                }
+            }
+        }
+        sync_dir(stg_root)?
+    }
+
+    // Step 4: Remove `staging/.<staging_id>.intent.json` LAST and `sync_dir(staging_dir)`.
+    let removed_intent = false
     if (try inspect_staging_intent(root, staging_id)) is .Ok(.Valid { intent })
         && intent.staging_id == staging_id
         && intent.target_identity == expected_target_identity
+        && (expected_generation is .None || expected_generation == .Some(intent.staging_generation))
     {
-        let _ = remove_file_best_effort(staging_dir(root), staging_intent_file(root, staging_id))
+        remove_file_durable(stg_root, staging_intent_file(root, staging_id))?
+        removed_intent = true
     }
+    removed_intent
 }
 
 /// Fail-closed retention and reciprocal dependency guard executed by BOTH `expire` and `delete`.
@@ -1467,19 +1586,32 @@ priv fn remove_owned_published_blobs_dir_best_effort(
     remove_confined_child_tree_best_effort(published_blobs_root(root), cp_key)
 }
 
-/// Best-effort removal of a staging directory ONLY after verifying every entry inside it is
-/// strictly BTM-owned AND every file in `blobs/` matches a declared `StagedBlob` in `manifest`
-/// (never deleting foreign files, stray blobs, unexpected subdirs, or symlinks).
+/// Best-effort 4-step removal of a staging directory and its trailing `.intent.json` ONLY
+/// after verifying every entry inside `stage_dir` is strictly BTM-owned AND every file in
+/// `blobs/` matches a declared `StagedBlob` in `manifest` (never deleting foreign files, stray
+/// blobs, unexpected subdirs, or symlinks).
 priv fn remove_owned_staging_dir_best_effort(
     root: str,
     staging_id: str,
     manifest: btm.core.CheckpointManifest,
+    expected_target_identity: str,
+    expected_generation: Option<u64>,
 ) -> bool needs { std.sys.Fs } {
     let dir_path = staging_entry_dir(root, staging_id)
     if !is_strict_btm_staging_dir(dir_path) || !staging_blobs_match_manifest(dir_path, manifest) {
         return false
     }
-    remove_confined_child_tree_best_effort(staging_dir(root), staging_id)
+    try {
+        let _ = remove_owned_staging_four_step(
+            root,
+            staging_id,
+            expected_target_identity,
+            expected_generation,
+        )?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
 }
 
 priv fn remove_file_durable(parent_dir: str, file_path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -2140,9 +2272,13 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         }
         if write_res is .Err(err) {
             if created_staging_dir {
-                if remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest) {
-                    let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
-                }
+                let _ = remove_owned_staging_dir_best_effort(
+                    store.root_dir,
+                    staging_id,
+                    req.manifest,
+                    next_meta.target_identity,
+                    .Some(req.fencing.generation),
+                )
             } else {
                 let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
             }
@@ -2175,16 +2311,22 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         }
         if save_res is .Err(err) {
             if created_staging_dir {
-                if remove_owned_staging_dir_best_effort(store.root_dir, staging_id, req.manifest) {
-                    let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
-                }
+                let _ = remove_owned_staging_dir_best_effort(
+                    store.root_dir,
+                    staging_id,
+                    req.manifest,
+                    next_meta.target_identity,
+                    .Some(req.fencing.generation),
+                )
             } else {
                 let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
             }
             fail err
         }
-        // `entry.json` is now durably persisted and `stage_dir` is synced; retire the pre-blob intent.
-        let _ = remove_file_best_effort(staging_dir(store.root_dir), intent_path)
+        // Step 1 of crash-safe staging cleanup: KEEP `staging/.<staging_id>.intent.json`
+        // durably on disk after `entry.json` commits so a crash after removing `entry.json`
+        // during `publish_atomic`, `abort_staged`, or older-gen `reconcile_on_startup`
+        // recovers cleanly via `OrphanStagingCleaned` with `quarantine/` empty!
         handle
     }
 
@@ -2580,9 +2722,13 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
             // Post-rename `SyncDir` failure (`commit_err.is_published() == true`):
             // canonical file IS visible on disk, marker remains, durable ack is absent.
-            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
-                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
-            }
+            let _ = remove_owned_staging_dir_best_effort(
+                store.root_dir,
+                handle.staging_id,
+                entry.manifest,
+                meta.target_identity,
+                .Some(entry.handle.staging_generation),
+            )
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2604,9 +2750,13 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                 err => Result.Err(err)
             }
             if parent_res is .Err(err) {
-                if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
-                    remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
-                }
+                let _ = remove_owned_staging_dir_best_effort(
+                    store.root_dir,
+                    handle.staging_id,
+                    entry.manifest,
+                    meta.target_identity,
+                    .Some(entry.handle.staging_generation),
+                )
                 return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                     checkpoint_id: cp_id.clone()
                     manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2641,9 +2791,13 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             err => Result.Err(err)
         }
         if ack_res is .Err(ack_err) {
-            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
-                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
-            }
+            let _ = remove_owned_staging_dir_best_effort(
+                store.root_dir,
+                handle.staging_id,
+                entry.manifest,
+                meta.target_identity,
+                .Some(entry.handle.staging_generation),
+            )
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2678,9 +2832,13 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
         }
         if unlink_res is .Err(err) {
-            if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
-                remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
-            }
+            let _ = remove_owned_staging_dir_best_effort(
+                store.root_dir,
+                handle.staging_id,
+                entry.manifest,
+                meta.target_identity,
+                .Some(entry.handle.staging_generation),
+            )
             return btm.core.PublicationOutcome.PublishedDurabilityUncertain {
                 checkpoint_id: cp_id.clone()
                 manifest_digest: entry.manifest.manifest_digest.clone()
@@ -2693,10 +2851,14 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
         }
         let _ = sync_dir_best_effort(uncertain_dir(store.root_dir))
 
-        // Best-effort cleanup of consumed staging directory (ONLY if strictly BTM-owned).
-        if remove_owned_staging_dir_best_effort(store.root_dir, handle.staging_id, entry.manifest) {
-            remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
-        }
+        // Best-effort 4-step cleanup of consumed staging directory (ONLY if strictly BTM-owned).
+        let _ = remove_owned_staging_dir_best_effort(
+            store.root_dir,
+            handle.staging_id,
+            entry.manifest,
+            meta.target_identity,
+            .Some(entry.handle.staging_generation),
+        )
 
         btm.core.PublicationOutcome.DurableAcknowledged {
             checkpoint_id: cp_id.clone()
@@ -2739,16 +2901,22 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
 
             // Persist aborted handle record durably so repeat aborts stay idempotent and reject
-            // forged/foreign handles even after reopen.
+            // forged/foreign handles even after reopen, then run the unified 4-step deletion
+            // (remove `entry.json` + sync `stage_dir`, remove `blobs/` + `stage_dir` + sync
+            // `staging/`, remove `.intent.json` LAST + sync `staging/`).
             let abort_json = std.json.encode(AbortedHandleRecord { handle: entry.handle.clone() })
             try {
                 verify_real_dir(aborted_dir(store.root_dir))?
                 atomic_write_durable_text(aborted_file(store.root_dir, handle.staging_id), abort_json)?
-                remove_confined_child_tree(staging_dir(store.root_dir), handle.staging_id)?
+                let _ = remove_owned_staging_four_step(
+                    store.root_dir,
+                    handle.staging_id,
+                    meta.target_identity,
+                    .Some(entry.handle.staging_generation),
+                )?
             } catch {
                 err => fail io_transient("abort_staged", err)
             }
-            remove_matching_staging_intent_best_effort(store.root_dir, handle.staging_id, meta.target_identity)
             return btm.core.CleanupOutcome.Cleaned {
                 resource_identity: entry.handle.staging_destination_identity
             }
@@ -4002,6 +4170,12 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                     ambiguous_records = true
                     add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
                     inspect_reasons.push("staging directory '$sname' contains unexpected, symlinked, or non-owned entries")
+                    if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                        && intent.staging_id == sname
+                        && intent.target_identity == cur_meta.target_identity
+                    {
+                        let _ = handled_intents.insert(sname.clone())
+                    }
                     continue
                 }
                 // If `entry.json` decodes, also verify `blobs/` contains NO stray foreign `.blob` files!
@@ -4010,6 +4184,12 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                         ambiguous_records = true
                         add_unique_cp_id(mut inspect_ids, mut inspect_seen, bdev.contract.CheckpointId { value: "cp_foreign_staging" })
                         inspect_reasons.push("staging directory '$sname' contains undeclared files inside blobs/")
+                        if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
+                            && intent.staging_id == sname
+                            && intent.target_identity == cur_meta.target_identity
+                        {
+                            let _ = handled_intents.insert(sname.clone())
+                        }
                         continue
                     }
                 }
@@ -4033,21 +4213,20 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                     }
                     .Some(entry) => {
                         if entry.handle.staging_generation < cur_meta.current_generation {
-                            try {
-                                remove_confined_child_tree(staging_dir(store.root_dir), sname)?
+                            // Unified 4-step deletion: remove `entry.json` + sync `stage_dir`,
+                            // remove `blobs/` + `stage_dir` + sync `staging/`, remove `.intent.json`
+                            // LAST + sync `staging/`.
+                            let cleaned_intent = try {
+                                remove_owned_staging_four_step(
+                                    store.root_dir,
+                                    sname,
+                                    cur_meta.target_identity,
+                                    .Some(entry.handle.staging_generation),
+                                )?
                             } catch {
                                 err => fail io_transient("reconcile_clean_staging", err)
                             }
-                            if (try inspect_staging_intent(store.root_dir, sname)) is .Ok(.Valid { intent })
-                                && intent.staging_id == sname
-                                && intent.target_identity == cur_meta.target_identity
-                                && intent.staging_generation == entry.handle.staging_generation
-                            {
-                                try {
-                                    remove_file_durable(stg_dir, staging_intent_file(store.root_dir, sname))?
-                                } catch {
-                                    err => fail io_transient("reconcile_clean_staging_intent", err)
-                                }
+                            if cleaned_intent {
                                 let _ = handled_intents.insert(sname.clone())
                             }
                             orphan_ids.push(sname.clone())
@@ -4090,10 +4269,15 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
                             continue
                         }
                         if staging_dir_matches_intent(sdir_path, intent.planned_blob_ids) {
-                            // Delete staging directory FIRST (and sync `staging/`), ONLY THEN delete intent file!
+                            // Unified 4-step deletion: finishes removing remaining `blobs/*`,
+                            // `blobs/`, `stage_dir`, and `.intent.json` LAST!
                             try {
-                                remove_confined_child_tree(staging_dir(store.root_dir), sname)?
-                                remove_file_durable(stg_dir, staging_intent_file(store.root_dir, sname))?
+                                let _ = remove_owned_staging_four_step(
+                                    store.root_dir,
+                                    sname,
+                                    cur_meta.target_identity,
+                                    .Some(intent.staging_generation),
+                                )?
                             } catch {
                                 err => fail io_transient("reconcile_clean_intent_staging", err)
                             }
@@ -4358,6 +4542,150 @@ pub layer DiskCheckpointStore(store: DiskStore): btm.core.CheckpointStore needs 
             }
         }
         out
+    }
+
+    fn resolve_latest(
+        scenario_id: bdev.contract.ScenarioId,
+        target_identity: str,
+    ) -> Option<btm.core.HistoryRecord> fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(scenario_id.value, "sc_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "scenario_id"
+                reason: "scenario_id must use canonical sc_ prefix"
+            }
+        }
+        if !bdev.contract.is_valid_target_identity(target_identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "target_identity"
+                reason: "target_identity must be a valid target identity"
+            }
+        }
+        verify_store_identity_before_lock(store, "resolve_latest")?
+        let lock = acquire_store_lock(store.root_dir, "resolve_latest")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        if target_identity != meta.target_identity {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "requested target_identity '$target_identity' does not match store target_identity '${meta.target_identity}'"
+            }
+        }
+
+        let cp_dir = checkpoints_dir(store.root_dir)
+        let names = list_sorted_names(cp_dir, "resolve_latest")?
+        let best: Option<btm.core.HistoryRecord> = .None
+        for fname in names {
+            if fname == "blobs"
+                || (is_checkpoint_record_blood_tmp_name(fname) && is_regular_file_entry(cp_dir, fname))
+            {
+                continue
+            }
+            if !fname.ends_with(".json") || fname.len() <= 5 {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "unexpected file in checkpoints directory"
+                }
+            }
+            let stem = fname[0..(fname.len() - 5)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "invalid checkpoint record filename in store"
+                }
+            }
+            let cp_id = bdev.contract.CheckpointId { value: stem }
+            if load_verified_record(store.root_dir, cp_id, meta)? is .Some(rec) {
+                if rec.manifest.scenario_id != .Some(scenario_id.clone())
+                    || rec.manifest.target.canonical_id != target_identity
+                {
+                    continue
+                }
+                if rec.expired || rec.deleted || rec.durability_uncertain || !rec.is_restorable() {
+                    continue
+                }
+                match best {
+                    .None => { best = .Some(rec) }
+                    .Some(cur) => {
+                        if btm.core.is_later_scenario_record(rec, cur) {
+                            best = .Some(rec)
+                        }
+                    }
+                }
+            }
+        }
+        best
+    }
+
+    fn next_scenario_version(
+        scenario_id: bdev.contract.ScenarioId,
+        target_identity: str,
+    ) -> u64 fails { btm.core.AdapterError } {
+        if !bdev.contract.is_valid_prefixed_id(scenario_id.value, "sc_") {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "scenario_id"
+                reason: "scenario_id must use canonical sc_ prefix"
+            }
+        }
+        if !bdev.contract.is_valid_target_identity(target_identity) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "target_identity"
+                reason: "target_identity must be a valid target identity"
+            }
+        }
+        verify_store_identity_before_lock(store, "next_scenario_version")?
+        let lock = acquire_store_lock(store.root_dir, "next_scenario_version")?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let meta = load_verified_store_meta(store)?
+        if target_identity != meta.target_identity {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "requested target_identity '$target_identity' does not match store target_identity '${meta.target_identity}'"
+            }
+        }
+
+        let cp_dir = checkpoints_dir(store.root_dir)
+        let names = list_sorted_names(cp_dir, "next_scenario_version")?
+        let max_observed: u64 = 0
+        let matching_count: u64 = 0
+        for fname in names {
+            if fname == "blobs"
+                || (is_checkpoint_record_blood_tmp_name(fname) && is_regular_file_entry(cp_dir, fname))
+            {
+                continue
+            }
+            if !fname.ends_with(".json") || fname.len() <= 5 {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "unexpected file in checkpoints directory"
+                }
+            }
+            let stem = fname[0..(fname.len() - 5)].clone()
+            if !bdev.contract.is_valid_prefixed_id(stem, "cp_") {
+                fail btm.core.AdapterError.CorruptArtifact {
+                    artifact_id: fname.clone()
+                    reason: "invalid checkpoint record filename in store"
+                }
+            }
+            let cp_id = bdev.contract.CheckpointId { value: stem }
+            if load_verified_record(store.root_dir, cp_id, meta)? is .Some(rec) {
+                if rec.manifest.scenario_id != .Some(scenario_id.clone())
+                    || rec.manifest.target.canonical_id != target_identity
+                {
+                    continue
+                }
+                matching_count += 1
+                if rec.manifest.scenario_version is .Some(sv) && sv > max_observed {
+                    max_observed = sv
+                }
+            }
+        }
+        let base = std.num.max<u64>(max_observed, matching_count)
+        if base == std.u64.MAX {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "scenario_version overflow for scenario '${scenario_id.value}'"
+            }
+        }
+        base + 1
     }
 
     fn acquire_lease(

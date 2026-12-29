@@ -6,6 +6,9 @@ pub const UPLOADS_ARCHIVE_VERSION: u32 = 1
 /// Default cap on file count inside an uploads capture.
 pub const DEFAULT_UPLOADS_MAX_FILES: u64 = 10_000
 
+/// Default cap on directory count inside an uploads capture.
+pub const DEFAULT_UPLOADS_MAX_DIRS: u64 = 10_000
+
 /// Default cap on single file size inside an uploads capture (16 MiB).
 pub const DEFAULT_UPLOADS_MAX_SINGLE_FILE_BYTES: u64 = 16_777_216
 
@@ -28,9 +31,11 @@ pub struct UploadsConfig {
     pub required: bool = true
     pub require_quiesced: bool = true
     pub max_file_count: u64 = DEFAULT_UPLOADS_MAX_FILES
+    pub max_dir_count: u64 = DEFAULT_UPLOADS_MAX_DIRS
     pub max_single_file_bytes: u64 = DEFAULT_UPLOADS_MAX_SINGLE_FILE_BYTES
     pub max_total_bytes: u64 = DEFAULT_UPLOADS_MAX_TOTAL_BYTES
     pub max_dir_depth: u64 = DEFAULT_UPLOADS_MAX_DEPTH
+    pub max_header_bytes: u64 = MAX_CONTROL_JSON_BYTES
     pub excluded_names: Vec<str> = []
     pub writer_lock_path: Option<str> = .None
     pub participant_id: str = "part_uploads"
@@ -70,10 +75,17 @@ pub fn UploadsConfig.validate(config: UploadsConfig) needs { std.sys.Fs } fails 
             reason: "current_generation must be >= 1"
         }
     }
-    if config.max_file_count == 0 || config.max_single_file_bytes == 0 || config.max_total_bytes == 0 || config.max_dir_depth == 0 {
+    if config.max_file_count == 0
+        || config.max_dir_count == 0
+        || config.max_single_file_bytes == 0
+        || config.max_total_bytes == 0
+        || config.max_dir_depth == 0
+        || config.max_header_bytes == 0
+        || config.max_header_bytes > MAX_CONTROL_JSON_BYTES
+    {
         fail btm.core.AdapterError.InvalidInput {
             field: "uploads_config.caps"
-            reason: "file count, byte size, and depth caps must all be >= 1"
+            reason: "file count, dir count, byte size, depth, and header size caps (1..=$MAX_CONTROL_JSON_BYTES) must all be valid"
         }
     }
     if !bdev.contract.is_valid_opaque_id(config.participant_id) {
@@ -550,6 +562,12 @@ priv fn scan_uploads_dir_rec(
                     })
                     continue
                 }
+                if dirs.len() >= cfg.max_dir_count {
+                    return .Err(.Refused {
+                        unsupported_item: rel.clone()
+                        reason: "uploads directory count exceeded max_dir_count (${cfg.max_dir_count})"
+                    })
+                }
                 let mode = (st.mode.to_u64() & 0o777u64).to_u32()
                 dirs.push(UploadsDirRecord {
                     relative_path: rel.clone()
@@ -901,13 +919,70 @@ pub fn capture_uploads_archive_bytes(
         wm_buf.push_str(f.sha256_digest)
     }
     let wm_digest = btm.core.sha256_hex_digest(wm_buf.view_of())
+    let meta_json = std.json.encode(header)
+    let meta_bytes = std.bytes.of_str(meta_json)
+    if meta_bytes.len() == 0
+        || meta_bytes.len() > config.max_header_bytes
+        || meta_bytes.len() > MAX_CONTROL_JSON_BYTES
+    {
+        return .Err(.Refused {
+            unsupported_item: config.service_name.clone()
+            reason: "encoded uploads archive header (${meta_bytes.len()} bytes) exceeds maximum header size (${config.max_header_bytes} bytes, hard decode limit $MAX_CONTROL_JSON_BYTES bytes)"
+        })
+    }
     let archive_bytes = encode_uploads_archive(header, scanned.payload_bytes)
     .Ok((header, archive_bytes, wm_digest))
 }
 
+/// Computes the exact expected temp-directory entries (with final SHA-256 digests) for an
+/// `UploadsDir` restore BEFORE writing any files into `temp_dir`, enabling crash-safe mid-fill
+/// `Prepared`-journal recovery under `SIGKILL`.
+pub fn compute_uploads_expected_temp_entries(
+    decoded: DecodedUploadsArchive,
+    sentinel: Option<btm.core.IsolationSentinel>,
+) -> Vec<ExpectedTempEntry> {
+    let out: Vec<ExpectedTempEntry> = []
+    for d in decoded.header.dirs {
+        out.push(ExpectedTempEntry {
+            relative_path: d.relative_path.clone()
+            is_dir: true
+            expected_digest: .None
+        })
+    }
+    for f in decoded.header.files {
+        out.push(ExpectedTempEntry {
+            relative_path: f.relative_path.clone()
+            is_dir: false
+            expected_digest: .Some(f.sha256_digest.clone())
+        })
+    }
+    if sentinel is .Some(s) {
+        out.push(ExpectedTempEntry {
+            relative_path: ".btm-sentinels"
+            is_dir: true
+            expected_digest: .None
+        })
+        let rel = sentinel_file_rel_path(s.sentinel_key)
+        let rec = PersistedSentinelRecord {
+            sentinel_key: s.sentinel_key.clone()
+            expected_value: s.expected_value.clone()
+            source_identity: s.source_identity.clone()
+            fork_identity: s.fork_identity.clone()
+        }
+        let bytes = std.bytes.of_str(std.json.encode(rec))
+        out.push(ExpectedTempEntry {
+            relative_path: rel
+            is_dir: false
+            expected_digest: .Some(btm.core.sha256_hex_digest(bytes))
+        })
+    }
+    out
+}
+
 /// Populates an empty newly created temporary directory `temp_dir` from a verified
-/// `DecodedUploadsArchive`, preserving directory tree, exact file bytes, and POSIX file modes,
-/// and optionally writing the isolation sentinel record under `.btm-sentinels/<safe_key>.json`.
+/// `DecodedUploadsArchive`, writing every file atomically via `.btm-fix-write.tmp` -> rename,
+/// preserving directory tree, exact file bytes, and POSIX file modes, and optionally writing the
+/// isolation sentinel record under `.btm-sentinels/<safe_key>.json`.
 pub fn populate_uploads_dir_from_archive(
     decoded: DecodedUploadsArchive,
     temp_dir: str,
@@ -934,13 +1009,12 @@ pub fn populate_uploads_dir_from_archive(
             ensure_real_dir_all(parent_d)?
         }
         let slice = decoded.payload_bytes[f.payload_offset..(f.payload_offset + f.size_bytes)]
-        let _ = create_planned_file_exact(full_f, slice, .Some(f.mode & 0o777u32), source_dir)?
+        let _ = create_planned_file_atomic_via_buf(norm_temp, f.relative_path, slice, .Some(f.mode & 0o777u32), source_dir)?
     }
     let sentinel_rel: Option<str> = if sentinel is .Some(s) {
         let rel = sentinel_file_rel_path(s.sentinel_key)
         let sdir = std.path.join(norm_temp, ".btm-sentinels")
         ensure_real_dir_all(sdir)?
-        let full_s = std.path.join(norm_temp, rel)
         let rec = PersistedSentinelRecord {
             sentinel_key: s.sentinel_key.clone()
             expected_value: s.expected_value.clone()
@@ -948,7 +1022,7 @@ pub fn populate_uploads_dir_from_archive(
             fork_identity: s.fork_identity.clone()
         }
         let bytes = std.bytes.of_str(std.json.encode(rec))
-        let _ = create_planned_file_exact(full_s, bytes, .Some(0o600u32), source_dir)?
+        let _ = create_planned_file_atomic_via_buf(norm_temp, rel, bytes, .Some(0o600u32), source_dir)?
         let _ = sync_dir_best_effort(sdir)
         .Some(rel)
     } else {

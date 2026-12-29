@@ -198,6 +198,7 @@ pub fn queue_pending_dir(queue_dir: str) -> str { std.path.join(queue_dir, "pend
 pub fn queue_delivered_dir(queue_dir: str) -> str { std.path.join(queue_dir, "delivered") }
 pub fn queue_leases_dir(queue_dir: str) -> str { std.path.join(queue_dir, "leases") }
 pub fn queue_sentinels_dir(queue_dir: str) -> str { std.path.join(queue_dir, "sentinels") }
+pub fn queue_temp_dir(queue_dir: str) -> str { std.path.join(queue_dir, ".tmp") }
 pub fn queue_fence_lock_path(queue_dir: str) -> str { std.path.join(queue_dir, ".btm-queue-fence.lock") }
 
 pub fn queue_pending_job_path(queue_dir: str, job_id: str) -> str {
@@ -435,6 +436,7 @@ pub fn init_queue_namespace(
     ensure_real_dir_all(queue_delivered_dir(norm))?
     ensure_real_dir_all(queue_leases_dir(norm))?
     ensure_real_dir_all(queue_sentinels_dir(norm))?
+    ensure_real_dir_all(queue_temp_dir(norm))?
     let meta = JobQueueMeta {
         version: JOB_QUEUE_META_VERSION
         queue_name: queue_name.clone()
@@ -443,7 +445,7 @@ pub fn init_queue_namespace(
     let meta_bytes = std.bytes.of_str(std.json.encode(meta))
     let meta_p = queue_meta_path(norm)
     if !probe_path_exists_strict(meta_p)? {
-        if create_exclusive_file_bytes_bound(meta_p, meta_bytes)?.is_none() {
+        if create_exclusive_file_bytes_in_temp_dir(meta_p, queue_temp_dir(norm), meta_bytes)?.is_none() {
             fail btm.core.AdapterError.PreconditionFailed {
                 reason: "queue meta.json '$meta_p' became occupied during initialization"
             }
@@ -604,6 +606,81 @@ pub fn reconcile_delivered_pending_duplicates(
     reconciled
 }
 
+/// Safely sweeps stale crashed `.btm-fix-excl-<20hex>.tmp` files inside `<queue_dir>/.tmp/`.
+/// When `fence_already_held` is `false`, tries `ExclusiveNonBlocking` on `.btm-queue-fence.lock`
+/// first so an in-flight concurrent `enqueue_job` or `complete_claimed_job` (which holds `Shared`
+/// on `.btm-queue-fence.lock`) is NEVER raced or disrupted! Non-matching human files are never touched.
+pub fn clean_stale_queue_temp_files(
+    queue_dir: str,
+    fence_already_held: bool,
+) -> u64 needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm = std.path.normalize(queue_dir)
+    let tdir = queue_temp_dir(norm)
+    if !probe_path_exists_strict(tdir)? {
+        return 0
+    }
+    let _ = stat_bound_dir_id(tdir)?
+    let fence_guard: OptionalFenceFd = if !fence_already_held {
+        let fp = queue_fence_lock_path(norm)
+        let ffd = match try std.sys.Fs.open(fp, std.sys.OpenHow.ReadWriteCreateNoFollow) {
+            .Ok(f) => move f
+            .Err(err) => fail btm.core.AdapterError.TransientFailure {
+                operation: "job_queue.clean_tmp.fence_open"
+                reason: "failed opening queue fence '$fp': $err"
+            }
+        }
+        match try std.sys.Fs.lock(ffd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => OptionalFenceFd { fd: .Some(move ffd) }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                std.sys.Fs.close_quiet(move ffd)
+                return 0
+            }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move ffd)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "job_queue.clean_tmp.fence_lock"
+                    reason: "failed locking queue fence '$fp': $err"
+                }
+            }
+        }
+    } else {
+        OptionalFenceFd { fd: .None }
+    }
+    defer release_optional_fence_fd(move fence_guard)
+
+    let entries = try {
+        std.sys.Fs.list(tdir)?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "fixtures"
+            reason: "failed listing queue temp dir '$tdir': $err"
+        }
+    }
+    let removed: u64 = 0
+    for e in entries {
+        if !is_valid_queue_tmp_leaf(e.name) {
+            continue
+        }
+        let full = std.path.join(tdir, e.name)
+        if let_fid_ok(full) is .Some(fid) {
+            if try_remove_if_file_id(full, fid) {
+                removed += 1
+            }
+        }
+    }
+    if removed > 0 {
+        let _ = sync_dir_best_effort(tdir)
+    }
+    removed
+}
+
+priv fn let_fid_ok(path: str) -> Option<BoundFileId> needs { std.sys.Fs } {
+    match try stat_bound_file_id(path) {
+        .Ok(fid) => .Some(fid)
+        .Err(_) => .None
+    }
+}
+
 /// Enqueues a new pending job into `queue_dir`. Refuses if the queue is frozen (cross-process
 /// `flock` on `.btm-queue-fence.lock`) or if `job.job_id` already exists in `pending/` OR `delivered/`.
 pub fn enqueue_job(
@@ -644,7 +721,7 @@ pub fn enqueue_job(
         return EnqueueOutcome.DuplicateOrAlreadyDelivered { job_id: job.job_id.clone() }
     }
     let bytes = std.bytes.of_str(std.json.encode(job))
-    match create_exclusive_file_bytes_bound(pend_p, bytes)? {
+    match create_exclusive_file_bytes_in_temp_dir(pend_p, queue_temp_dir(norm), bytes)? {
         .Some(_) => {
             let _ = sync_dir_best_effort(queue_pending_dir(norm))
             EnqueueOutcome.Enqueued { job_id: job.job_id.clone() }
@@ -1054,7 +1131,7 @@ pub fn complete_claimed_job(
     rec.validate()?
     let del_p = queue_delivered_job_path(queue_dir, job.job_id)
     let del_bytes = std.bytes.of_str(std.json.encode(rec))
-    if create_exclusive_file_bytes_bound(del_p, del_bytes)?.is_none() {
+    if create_exclusive_file_bytes_in_temp_dir(del_p, queue_temp_dir(queue_dir), del_bytes)?.is_none() {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "refusing duplicate delivery: delivered record '$del_p' already exists"
         }
@@ -1214,6 +1291,7 @@ pub fn compute_job_queue_watermark(
     config: JobQueueConfig,
 ) -> (BoundFileId, str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let (dir_id, meta) = validate_queue_namespace_for_config(config)?
+    let _ = clean_stale_queue_temp_files(config.source_dir, false)?
     let _ = reconcile_delivered_pending_duplicates(config.source_dir)?
     let pending = list_pending_jobs(config.source_dir)?
     let delivered = list_delivered_jobs(config.source_dir)?
@@ -1249,6 +1327,7 @@ pub fn capture_job_queue_snapshot_bytes(
     captured_at_ms: u64,
 ) -> (JobQueueSnapshotEnvelope, Vec<u8>, str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let (dir_id, meta) = validate_queue_namespace_for_config(config)?
+    let _ = clean_stale_queue_temp_files(config.source_dir, false)?
     let _ = reconcile_delivered_pending_duplicates(config.source_dir)?
     let pending = list_pending_jobs(config.source_dir)?
     let delivered = list_delivered_jobs(config.source_dir)?
@@ -1304,10 +1383,70 @@ pub fn decode_and_verify_job_queue_snapshot(
     .Ok(env)
 }
 
+/// Computes the exact expected temp-directory entries (with final SHA-256 digests) for a
+/// `JobQueue` restore BEFORE writing any files into `temp_dir`, enabling crash-safe mid-fill
+/// `Prepared`-journal recovery under `SIGKILL`.
+pub fn compute_job_queue_expected_temp_entries(
+    env: JobQueueSnapshotEnvelope,
+    dest_namespace_identity: str,
+    sentinel: Option<btm.core.IsolationSentinel>,
+) -> Vec<ExpectedTempEntry> {
+    let out: Vec<ExpectedTempEntry> = [
+        ExpectedTempEntry { relative_path: "pending", is_dir: true },
+        ExpectedTempEntry { relative_path: "delivered", is_dir: true },
+        ExpectedTempEntry { relative_path: "leases", is_dir: true },
+        ExpectedTempEntry { relative_path: "sentinels", is_dir: true },
+        ExpectedTempEntry { relative_path: ".tmp", is_dir: true },
+    ]
+    let meta = JobQueueMeta {
+        version: JOB_QUEUE_META_VERSION
+        queue_name: env.queue_name.clone()
+        namespace_identity: dest_namespace_identity.clone()
+    }
+    let meta_bytes = std.bytes.of_str(std.json.encode(meta))
+    out.push(ExpectedTempEntry {
+        relative_path: "meta.json"
+        is_dir: false
+        expected_digest: .Some(btm.core.sha256_hex_digest(meta_bytes))
+    })
+    for p in env.pending_jobs {
+        let bytes = std.bytes.of_str(std.json.encode(p))
+        out.push(ExpectedTempEntry {
+            relative_path: "pending/${p.job_id}.json"
+            is_dir: false
+            expected_digest: .Some(btm.core.sha256_hex_digest(bytes))
+        })
+    }
+    for d in env.delivered_jobs {
+        let bytes = std.bytes.of_str(std.json.encode(d))
+        out.push(ExpectedTempEntry {
+            relative_path: "delivered/${d.job_id}.json"
+            is_dir: false
+            expected_digest: .Some(btm.core.sha256_hex_digest(bytes))
+        })
+    }
+    if sentinel is .Some(s) {
+        let rel = queue_sentinel_job_rel_path(s.sentinel_key)
+        let rec = PersistedSentinelRecord {
+            sentinel_key: s.sentinel_key.clone()
+            expected_value: s.expected_value.clone()
+            source_identity: s.source_identity.clone()
+            fork_identity: s.fork_identity.clone()
+        }
+        let bytes = std.bytes.of_str(std.json.encode(rec))
+        out.push(ExpectedTempEntry {
+            relative_path: rel
+            is_dir: false
+            expected_digest: .Some(btm.core.sha256_hex_digest(bytes))
+        })
+    }
+    out
+}
+
 /// Populates an empty newly created temporary queue namespace directory from a verified
-/// `JobQueueSnapshotEnvelope`, keeping `pending/` and `delivered/` strictly separated,
-/// leaving `leases/` empty (no stale worker locks carried over!), and optionally writing the
-/// isolation sentinel job into `sentinels/<safe_key>.json`.
+/// `JobQueueSnapshotEnvelope`, writing every file atomically via `.btm-fix-write.tmp` -> rename,
+/// keeping `pending/` and `delivered/` strictly separated, leaving `leases/` empty, and optionally
+/// writing the isolation sentinel job into `sentinels/<safe_key>.json`.
 pub fn populate_job_queue_dir_from_snapshot(
     env: JobQueueSnapshotEnvelope,
     temp_dir: str,
@@ -1316,20 +1455,28 @@ pub fn populate_job_queue_dir_from_snapshot(
     sentinel: Option<btm.core.IsolationSentinel>,
 ) -> Option<str> needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let norm = std.path.normalize(temp_dir)
-    init_queue_namespace(norm, env.queue_name, dest_namespace_identity)?
+    ensure_real_dir_all(queue_pending_dir(norm))?
+    ensure_real_dir_all(queue_delivered_dir(norm))?
+    ensure_real_dir_all(queue_leases_dir(norm))?
+    ensure_real_dir_all(queue_sentinels_dir(norm))?
+    ensure_real_dir_all(queue_temp_dir(norm))?
+    let meta = JobQueueMeta {
+        version: JOB_QUEUE_META_VERSION
+        queue_name: env.queue_name.clone()
+        namespace_identity: dest_namespace_identity.clone()
+    }
+    let meta_bytes = std.bytes.of_str(std.json.encode(meta))
+    let _ = create_planned_file_atomic_via_buf(norm, "meta.json", meta_bytes, .Some(0o600u32), source_dir)?
     for p in env.pending_jobs {
-        let p_path = queue_pending_job_path(norm, p.job_id)
         let bytes = std.bytes.of_str(std.json.encode(p))
-        let _ = create_planned_file_exact(p_path, bytes, .Some(0o600u32), source_dir)?
+        let _ = create_planned_file_atomic_via_buf(norm, "pending/${p.job_id}.json", bytes, .Some(0o600u32), source_dir)?
     }
     for d in env.delivered_jobs {
-        let d_path = queue_delivered_job_path(norm, d.job_id)
         let bytes = std.bytes.of_str(std.json.encode(d))
-        let _ = create_planned_file_exact(d_path, bytes, .Some(0o600u32), source_dir)?
+        let _ = create_planned_file_atomic_via_buf(norm, "delivered/${d.job_id}.json", bytes, .Some(0o600u32), source_dir)?
     }
     let sentinel_rel: Option<str> = if sentinel is .Some(s) {
         let rel = queue_sentinel_job_rel_path(s.sentinel_key)
-        let full_s = std.path.join(norm, rel)
         let rec = PersistedSentinelRecord {
             sentinel_key: s.sentinel_key.clone()
             expected_value: s.expected_value.clone()
@@ -1337,7 +1484,7 @@ pub fn populate_job_queue_dir_from_snapshot(
             fork_identity: s.fork_identity.clone()
         }
         let bytes = std.bytes.of_str(std.json.encode(rec))
-        let _ = create_planned_file_exact(full_s, bytes, .Some(0o600u32), source_dir)?
+        let _ = create_planned_file_atomic_via_buf(norm, rel, bytes, .Some(0o600u32), source_dir)?
         let _ = sync_dir_best_effort(queue_sentinels_dir(norm))
         .Some(rel)
     } else {

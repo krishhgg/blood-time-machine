@@ -76,6 +76,42 @@ pub fn OwnedEntryRecord.validate(e: OwnedEntryRecord) fails { btm.core.AdapterEr
     }
 }
 
+/// Reserved internal write buffer filename used inside newly populated temp directories so
+/// every target relative file appears atomically with its exact final SHA-256 digest.
+pub const INTERNAL_TEMP_WRITE_BUF_NAME: str = ".btm-fix-write.tmp"
+
+/// Expected entry recorded in a `Prepared` journal BEFORE populating a temp directory so
+/// `reconcile_on_startup` can safely recover mid-population `SIGKILL` crashes while still
+/// refusing any foreign or human-modified file!
+@derive(Eq, Show, std.Json)
+pub struct ExpectedTempEntry {
+    pub relative_path: str
+    pub is_dir: bool
+    @std.Json(omit_empty) pub expected_digest: Option<str> = .None
+}
+
+pub fn ExpectedTempEntry.validate(e: ExpectedTempEntry) fails { btm.core.AdapterError } {
+    if !btm.core.is_safe_relative_artifact_path(e.relative_path) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: e.relative_path.clone()
+            reason: "expected temp entry contains unsafe relative path '${e.relative_path}'"
+        }
+    }
+    if e.is_dir {
+        if e.expected_digest.is_some() {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: e.relative_path.clone()
+                reason: "directory expected temp entry '${e.relative_path}' must not carry expected_digest"
+            }
+        }
+    } else if e.expected_digest is .Some(d) && !bdev.contract.is_valid_digest(d) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: e.relative_path.clone()
+            reason: "expected temp entry '${e.relative_path}' has invalid expected_digest '$d'"
+        }
+    }
+}
+
 /// Identity- and SHA-256-bound record for a single temporary file written during a journaled op.
 @derive(Eq, Show, std.Json)
 pub struct RecordedTempFile {
@@ -218,6 +254,7 @@ pub struct OperationJournal {
     pub temp_paths: Vec<str> = []
     @std.Json(omit_empty) pub temp_dest_path: Option<str> = .None
     @std.Json(omit_empty) pub temp_dest_dir_id: Option<BoundFileId> = .None
+    pub expected_temp_entries: Vec<ExpectedTempEntry> = []
     pub temp_owned_entries: Vec<OwnedEntryRecord> = []
     pub recorded_temp_files: Vec<RecordedTempFile> = []
     @std.Json(omit_empty) pub temp_marker_path: Option<str> = .None
@@ -262,6 +299,9 @@ pub fn OperationJournal.validate(j: OperationJournal) fails { btm.core.AdapterEr
             artifact_id: j.journal_id.clone()
             reason: "operation journal dest_path and marker_path must be non-empty"
         }
+    }
+    for e in j.expected_temp_entries {
+        e.validate()?
     }
     for e in j.temp_owned_entries {
         e.validate()?
@@ -357,6 +397,22 @@ pub struct MarkerSnapshot {
 /// Linear cross-process advisory `flock` guard released automatically via `release_lock`.
 pub linear struct FixtureLockGuard {
     priv fd: std.os.Fd
+}
+
+/// Optional linear FD guard used to hold a queue fence across handoff or cleanup recovery.
+pub linear struct OptionalFenceFd {
+    pub fd: Option<std.os.Fd>
+}
+
+pub fn release_optional_fence_fd(move guard: OptionalFenceFd) needs { std.sys.Fs } {
+    let OptionalFenceFd { fd } = move guard
+    match move fd {
+        .Some(f) => {
+            unlock_quiet(f)
+            std.sys.Fs.close_quiet(move f)
+        }
+        .None => ()
+    }
 }
 
 /// Linear outcome of acquiring a bounded cross-process advisory file lock.
@@ -1227,15 +1283,18 @@ pub fn write_durable_atomic_bytes(
 }
 
 /// Atomically creates a brand-new regular file at `dest_path` without clobbering any existing
-/// file (`O_CREAT | O_EXCL` temp + `fsync` + `hard_link(2)` + unlink temp + `sync_dir`).
+/// file (`O_CREAT | O_EXCL` temp inside `temp_dir` + `fsync` + `hard_link(2)` + unlink temp +
+/// `sync_dir`). Keeping `temp_dir` on the same filesystem (for example `<queue>/.tmp/`) prevents
+/// transient `.btm-fix-excl-*.tmp` files from ever appearing inside `pending/` or `delivered/`.
 /// Returns `Some(fid)` on commit, or `None` if `dest_path` already existed.
-pub fn create_exclusive_file_bytes_bound(
+pub fn create_exclusive_file_bytes_in_temp_dir(
     dest_path: str,
+    temp_dir: str,
     bytes: [u8],
 ) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    if has_untrusted_symlink_component(dest_path) {
+    if has_untrusted_symlink_component(dest_path) || has_untrusted_symlink_component(temp_dir) {
         fail btm.core.AdapterError.PreconditionFailed {
-            reason: "refusing exclusive file creation through symbolic link '$dest_path'"
+            reason: "refusing exclusive file creation through symbolic link '$dest_path' or '$temp_dir'"
         }
     }
     if probe_path_exists_strict(dest_path)? {
@@ -1246,13 +1305,15 @@ pub fn create_exclusive_file_bytes_bound(
         .Ok(p) if !p.is_empty() => p
         _ => "."
     }
+    let norm_tmp_dir = std.path.normalize(temp_dir)
     ensure_real_dir_all(parent_dir)?
+    ensure_real_dir_all(norm_tmp_dir)?
     let allocated: Option<(str, BoundFileId)> = .None
     for attempt in 0u64..32u64 {
         let (pid, seed) = std.sys.Fs.temp_seed("btm-fix-excl")
         let tag = btm.core.sha256_str_digest("btm.fix.excl.v1|$norm_dest|$pid|$seed|$attempt")
         let tok = tag[7..27]
-        let candidate = std.path.normalize("${parent_dir}/.btm-fix-excl-${tok}.tmp")
+        let candidate = std.path.normalize("${norm_tmp_dir}/.btm-fix-excl-${tok}.tmp")
         if has_untrusted_symlink_component(candidate) || paths_alias_on_disk(candidate, norm_dest) {
             fail btm.core.AdapterError.PreconditionFailed {
                 reason: "exclusive temp file '$candidate' traverses symlink or aliases '$norm_dest'"
@@ -1314,7 +1375,7 @@ pub fn create_exclusive_file_bytes_bound(
     let .Some((tmp_path, tmp_fid)) = allocated else {
         fail btm.core.AdapterError.TransientFailure {
             operation: "fixtures.create_excl"
-            reason: "exhausted exclusive temp allocation in '$parent_dir'"
+            reason: "exhausted exclusive temp allocation in '$norm_tmp_dir'"
         }
     }
     match try hard_link_no_clobber(tmp_path, norm_dest) {
@@ -1327,6 +1388,9 @@ pub fn create_exclusive_file_bytes_bound(
                 }
             }
             let _ = sync_dir_best_effort(parent_dir)
+            if norm_tmp_dir != parent_dir {
+                let _ = sync_dir_best_effort(norm_tmp_dir)
+            }
             .Some(tmp_fid)
         }
         .Ok(.AlreadyExists) => {
@@ -1338,6 +1402,20 @@ pub fn create_exclusive_file_bytes_bound(
             fail err.clone()
         }
     }
+}
+
+/// Atomically creates a brand-new regular file at `dest_path` using `parent(dest_path)` for the
+/// transient exclusive temp file.
+pub fn create_exclusive_file_bytes_bound(
+    dest_path: str,
+    bytes: [u8],
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_dest = std.path.normalize(dest_path)
+    let parent_dir = match try std.path.parent(norm_dest) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+    create_exclusive_file_bytes_in_temp_dir(norm_dest, parent_dir, bytes)?
 }
 
 /// Atomically replaces `target_path` ONLY if its live `(dev, ino)` and exact bytes still match
@@ -1561,7 +1639,48 @@ pub fn create_planned_file_exact(
     fid
 }
 
-/// Exclusively creates a brand-new real directory at pre-planned `path`, syncs its parent, and
+/// Atomically writes `bytes` to `temp_root/<rel_path>` by first writing and fsyncing into
+/// `temp_root/.btm-fix-write.tmp` and then renaming into place. Guarantees EVERY target file
+/// under `temp_root` either does not exist yet or matches its exact final SHA-256 digest even
+/// under arbitrary `SIGKILL` cuts during temp-dir population!
+pub fn create_planned_file_atomic_via_buf(
+    temp_root: str,
+    rel_path: str,
+    bytes: [u8],
+    mode_opt: Option<u32>,
+    source_root: str,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_root = std.path.normalize(temp_root)
+    let dest = std.path.normalize(std.path.join(norm_root, rel_path))
+    let buf_p = std.path.normalize(std.path.join(norm_root, INTERNAL_TEMP_WRITE_BUF_NAME))
+    if has_untrusted_symlink_component(dest)
+        || has_untrusted_symlink_component(buf_p)
+        || path_conflicts_with_source(dest, source_root)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing atomic temp file write at symlink or source-conflicting path '$dest'"
+        }
+    }
+    if (try std.path.parent(dest)) is .Ok(parent) && !parent.is_empty() {
+        ensure_real_dir_all(parent)?
+    }
+    let fid = create_planned_file_exact(buf_p, bytes, mode_opt, source_root)?
+    try {
+        std.sys.Fs.rename_os(
+            std.path.OsPath.from_str(buf_p),
+            std.path.OsPath.from_str(dest),
+        )?
+    } catch {
+        err => {
+            let _ = try_remove_if_file_id(buf_p, fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "fixtures.atomic_temp_rename"
+                reason: "failed promoting write buffer '$buf_p' -> '$dest': $err"
+            }
+        }
+    }
+    fid
+}
 /// returns its `(dev, ino)` `BoundFileId`.
 pub fn create_planned_dir_exact(
     path: str,
@@ -2179,7 +2298,12 @@ priv fn clean_recorded_temps_verified(
                     return .Err("temp directory '$norm' is not a recognized Time Machine temp directory; preserving intact")
                 }
                 if j.temp_dest_dir_id is .Some(exp_dir_id) && is_recorded_dest_tmp {
-                    if !verify_dir_entries_match_recorded(norm, exp_dir_id, j.temp_owned_entries, false) {
+                    let verified_tmp = if j.phase is .Prepared && !j.expected_temp_entries.is_empty() {
+                        verify_dir_entries_match_expected_prepared(norm, exp_dir_id, j.expected_temp_entries)
+                    } else {
+                        verify_dir_entries_match_recorded(norm, exp_dir_id, j.temp_owned_entries, false)
+                    }
+                    if !verified_tmp {
                         return .Err("recorded temp directory '$norm' contains foreign, modified, or unverified entries; preserving intact")
                     }
                 } else {
@@ -2389,6 +2513,14 @@ pub fn reconcile_on_startup_locked(
     source_root: str,
     crash_point: CrashPoint,
 ) -> FixtureReconcileReport needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    // If source_root is a JobQueue namespace with a `.tmp/` subdir, sweep stale crashed
+    // `.btm-fix-excl-*.tmp` files safely when no active queue writers hold the fence!
+    if path_exists_safe(queue_meta_path(source_root)) && path_exists_safe(queue_temp_dir(source_root)) {
+        match try clean_stale_queue_temp_files(source_root, false) {
+            .Ok(_) => ()
+            .Err(_) => ()
+        }
+    }
     let files = list_operation_journal_files(state_dir)?
     if files.is_empty() {
         return FixtureReconcileReport {
@@ -2813,6 +2945,77 @@ priv fn reconcile_decoded_journal(
                         .Some(j.journal_id.clone()),
                     )
                 }
+                // For JobQueueNamespace forks, acquire exclusive queue fence AND verify zero active
+                // worker leases BEFORE removing the fork so cleanup recovery NEVER deletes a fork
+                // under a live worker!
+                let cleanup_q_fence: OptionalFenceFd = if snap.sidecar.ownership.resource_kind is .JobQueueNamespace {
+                    let qfp = queue_fence_lock_path(j.dest_path)
+                    let qfd = match try std.sys.Fs.open(qfp, std.sys.OpenHow.ReadWriteCreateNoFollow) {
+                        .Ok(f) => move f
+                        .Err(err) => {
+                            return (
+                                .NeedsManualInspection {
+                                    journal_id: j.journal_id.clone()
+                                    reason: "failed opening job queue fence '$qfp' during cleanup recovery: $err"
+                                },
+                                .Some(j.journal_id.clone()),
+                            )
+                        }
+                    }
+                    match try std.sys.Fs.lock(qfd, std.os.FlockMode.ExclusiveNonBlocking) {
+                        .Ok(_) => ()
+                        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                            std.sys.Fs.close_quiet(move qfd)
+                            return (
+                                .NeedsManualInspection {
+                                    journal_id: j.journal_id.clone()
+                                    reason: "disposable job queue fork '${j.dest_path}' has an active worker holding queue fence; deferring cleanup recovery and preserving fork & journal"
+                                },
+                                .Some(j.journal_id.clone()),
+                            )
+                        }
+                        .Err(err) => {
+                            std.sys.Fs.close_quiet(move qfd)
+                            return (
+                                .NeedsManualInspection {
+                                    journal_id: j.journal_id.clone()
+                                    reason: "failed locking job queue fence '$qfp' during cleanup recovery: $err"
+                                },
+                                .Some(j.journal_id.clone()),
+                            )
+                        }
+                    }
+                    let qprobe = match try probe_queue_active_workers(j.dest_path, false) {
+                        .Ok(p) => p
+                        .Err(err) => {
+                            unlock_quiet(qfd)
+                            std.sys.Fs.close_quiet(move qfd)
+                            return (
+                                .NeedsManualInspection {
+                                    journal_id: j.journal_id.clone()
+                                    reason: "failed probing job queue leases during cleanup recovery: $err"
+                                },
+                                .Some(j.journal_id.clone()),
+                            )
+                        }
+                    }
+                    if qprobe.active_job_lease_count > 0 {
+                        unlock_quiet(qfd)
+                        std.sys.Fs.close_quiet(move qfd)
+                        return (
+                            .NeedsManualInspection {
+                                journal_id: j.journal_id.clone()
+                                reason: "disposable job queue fork '${j.dest_path}' has ${qprobe.active_job_lease_count} active worker lease(s); deferring cleanup recovery and preserving fork & journal"
+                            },
+                            .Some(j.journal_id.clone()),
+                        )
+                    }
+                    OptionalFenceFd { fd: .Some(move qfd) }
+                } else {
+                    OptionalFenceFd { fd: .None }
+                }
+                defer release_optional_fence_fd(move cleanup_q_fence)
+
                 if !verify_dir_entries_strictly_owned(j.dest_path, snap.sidecar) {
                     return (
                         .NeedsManualInspection {
@@ -2857,9 +3060,100 @@ priv fn reconcile_decoded_journal(
     }
 }
 
+/// Strictly verifies EVERY live entry inside a `Prepared`-phase temp directory against
+/// `expected_dir_id` and `expected_entries` (allowing ONLY the exact expected subset of dirs/files
+/// with EXACT SHA-256 content digests, plus at most the reserved internal atomic write buffer
+/// `.btm-fix-write.tmp` at the temp dir root). Refuses ANY foreign or modified file!
+pub fn verify_dir_entries_match_expected_prepared(
+    dir_path: str,
+    expected_dir_id: BoundFileId,
+    expected_entries: Vec<ExpectedTempEntry>,
+) -> bool needs { std.sys.Fs } {
+    if has_untrusted_symlink_component(dir_path) {
+        return false
+    }
+    if (try stat_bound_dir_id(dir_path)) != .Ok(expected_dir_id) {
+        return false
+    }
+    let .Ok(live_entries) = try collect_owned_entries(dir_path, 64) else {
+        return false
+    }
+    let expected: Map<str, ExpectedTempEntry> = Map.new()
+    for exp in expected_entries {
+        expected.insert(exp.relative_path.clone(), exp.clone())
+    }
+    for e in live_entries {
+        if !e.is_dir && e.relative_path == INTERNAL_TEMP_WRITE_BUF_NAME {
+            continue
+        }
+        if expected.lookup(e.relative_path) is .Some(exp) {
+            if exp.is_dir != e.is_dir {
+                return false
+            }
+            if !e.is_dir {
+                if exp.expected_digest != e.content_digest || exp.expected_digest.is_none() {
+                    return false
+                }
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+priv fn read_regular_file_bounded_strict(
+    path: str,
+    max_bytes: u64,
+) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let fd_res = try std.sys.Fs.open(path, std.sys.OpenHow.ReadNonBlockNoFollow)
+    let .Ok(fd) = fd_res else { return .None }
+    defer std.sys.Fs.close_quiet(move fd)
+    let st_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(st) = st_res else { return .None }
+    if !(st.kind is .File) || st.len > max_bytes {
+        return .None
+    }
+    let buf_res = try std.sys.Fs.read_regular_bounded_fd(fd, max_bytes)
+    let .Ok(buf) = buf_res else { return .None }
+    .Some(std.bytes.Bytes.into_vec(move buf))
+}
+
+pub fn is_valid_queue_tmp_leaf(leaf: str) -> bool {
+    if !leaf.starts_with(".btm-fix-excl-") || !leaf.ends_with(".tmp") {
+        return false
+    }
+    // `.btm-fix-excl-` (14) + 20 hex chars + `.tmp` (4) = 38 bytes
+    if leaf.len() != 38 {
+        return false
+    }
+    for i in 14u64..34u64 {
+        let b = leaf.byte(i)
+        let is_hex = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_hex {
+            return false
+        }
+    }
+    true
+}
+
 /// Strictly verifies EVERY live entry inside `dir_path` against `expected_dir_id` and
 /// `recorded_entries` (including exact `(dev, ino)` AND per-file SHA-256 content digest so
 /// even same-inode in-place human edits are refused!).
+///
+/// For `JobQueueNamespace` forks (`is_job_queue == true`):
+/// - Every file recorded in `recorded_entries` (including `meta.json`, `sentinels/*`, and
+///   recorded `pending/*.json` & `delivered/*.json`) MUST match its exact recorded `(dev, ino)`
+///   AND SHA-256 `content_digest`!
+/// - Unrecorded `pending/<id>.json` is accepted ONLY if it decodes and validates strictly as a
+///   `PendingJobRecord` with `job_id == <id>`.
+/// - Unrecorded `delivered/<id>.json` is accepted ONLY if it decodes and validates strictly as a
+///   `DeliveredJobRecord` with `job_id == <id>`.
+/// - `leases/<id>.lease` is accepted ONLY if `<id>` corresponds to a known job in `pending/`,
+///   `delivered/`, or `recorded_entries`, AND the file is either 0 bytes (idle persistent lock)
+///   OR decodes strictly as a valid `WorkerLeaseMeta` with `job_id == <id>`.
+/// - `.btm-queue-fence.lock` MUST be 0 bytes.
+/// - `.tmp/<leaf>` accepts ONLY `.btm-fix-excl-<20hex>.tmp` regular files.
 pub fn verify_dir_entries_match_recorded(
     dir_path: str,
     expected_dir_id: BoundFileId,
@@ -2880,22 +3174,95 @@ pub fn verify_dir_entries_match_recorded(
         allowed.insert(rec.relative_path.clone(), rec.clone())
     }
     if is_job_queue {
+        let norm_dir = std.path.normalize(dir_path)
+        let known_job_ids: Set<str> = Set.new()
+        for rec in recorded_entries {
+            if !rec.is_dir && rec.relative_path.starts_with("pending/") && rec.relative_path.ends_with(".json") && rec.relative_path.len() > 13 {
+                let _ = known_job_ids.insert(rec.relative_path[8..(rec.relative_path.len() - 5)].clone())
+            } else if !rec.is_dir && rec.relative_path.starts_with("delivered/") && rec.relative_path.ends_with(".json") && rec.relative_path.len() > 15 {
+                let _ = known_job_ids.insert(rec.relative_path[10..(rec.relative_path.len() - 5)].clone())
+            }
+        }
+        // Pass 1: Validate directories, immutable files, pending/, delivered/, fence lock, and .tmp/.
+        // Also collect live validated job_ids so Pass 2 can bind leases/<id>.lease to known jobs!
+        let lease_entries: Vec<OwnedEntryRecord> = []
         for e in live_entries {
             if !is_allowed_job_queue_entry(e.relative_path, e.is_dir) {
                 return false
             }
-            // Immutable queue control files (meta.json and sentinels/*.json) must NEVER be altered!
-            if !e.is_dir && (e.relative_path == "meta.json" || e.relative_path.starts_with("sentinels/")) {
-                if allowed.lookup(e.relative_path) is .Some(rec) {
-                    if rec.is_dir != e.is_dir
-                        || rec.file_id != e.file_id
-                        || rec.content_digest != e.content_digest
-                    {
-                        return false
-                    }
-                } else {
+            if e.is_dir {
+                continue
+            }
+            // Any file present in `recorded_entries` (including meta.json, sentinels/*,
+            // recorded pending/*.json, recorded delivered/*.json) MUST match exact file_id & SHA-256!
+            if allowed.lookup(e.relative_path) is .Some(rec) {
+                if rec.is_dir != e.is_dir
+                    || rec.file_id != e.file_id
+                    || rec.content_digest != e.content_digest
+                {
                     return false
                 }
+                continue
+            }
+            // Unrecorded immutable control files (meta.json / sentinels/*) are NEVER permitted!
+            if e.relative_path == "meta.json" || e.relative_path.starts_with("sentinels/") {
+                return false
+            }
+            let full = std.path.join(norm_dir, e.relative_path)
+            if e.relative_path == ".btm-queue-fence.lock" {
+                let .Some(fbytes) = read_regular_file_bounded_strict(full, 16) else { return false }
+                if !fbytes.is_empty() {
+                    return false
+                }
+                continue
+            }
+            if e.relative_path.starts_with(".tmp/") {
+                // Filename already verified by is_allowed_job_queue_entry (`.btm-fix-excl-<20hex>.tmp`).
+                continue
+            }
+            if e.relative_path.starts_with("pending/") {
+                let stem = e.relative_path[8..(e.relative_path.len() - 5)]
+                let .Some(raw_bytes) = read_regular_file_bounded_strict(full, MAX_CONTROL_JSON_BYTES) else { return false }
+                let .Ok(raw_str) = try std.text.from_utf8_slice(raw_bytes) else { return false }
+                let .Ok(prec) = try std.json.decode<PendingJobRecord>(raw_str) else { return false }
+                if (try prec.validate()).is_err() || prec.job_id != stem {
+                    return false
+                }
+                let _ = known_job_ids.insert(stem.clone())
+                continue
+            }
+            if e.relative_path.starts_with("delivered/") {
+                let stem = e.relative_path[10..(e.relative_path.len() - 5)]
+                let .Some(raw_bytes) = read_regular_file_bounded_strict(full, MAX_CONTROL_JSON_BYTES) else { return false }
+                let .Ok(raw_str) = try std.text.from_utf8_slice(raw_bytes) else { return false }
+                let .Ok(drec) = try std.json.decode<DeliveredJobRecord>(raw_str) else { return false }
+                if (try drec.validate()).is_err() || drec.job_id != stem {
+                    return false
+                }
+                let _ = known_job_ids.insert(stem.clone())
+                continue
+            }
+            if e.relative_path.starts_with("leases/") {
+                lease_entries.push(e.clone())
+                continue
+            }
+            return false
+        }
+        // Pass 2: Validate every leases/<stem>.lease against known job IDs AND 0-byte / WorkerLeaseMeta schema!
+        for le in lease_entries {
+            let stem = le.relative_path[7..(le.relative_path.len() - 6)]
+            if !known_job_ids.contains(stem) {
+                return false
+            }
+            let full = std.path.join(norm_dir, le.relative_path)
+            let .Some(lbytes) = read_regular_file_bounded_strict(full, 65_536) else { return false }
+            if lbytes.is_empty() {
+                continue
+            }
+            let .Ok(lstr) = try std.text.from_utf8_slice(lbytes) else { return false }
+            let .Ok(lmeta) = try std.json.decode<WorkerLeaseMeta>(lstr) else { return false }
+            if lmeta.job_id != stem || lmeta.worker_id.trim().is_empty() || lmeta.acquired_at_ms == 0 || lmeta.pid == 0 {
+                return false
             }
         }
         return true
@@ -2936,9 +3303,14 @@ priv fn is_allowed_job_queue_entry(rel_path: str, is_dir: bool) -> bool {
             || rel_path == "delivered"
             || rel_path == "leases"
             || rel_path == "sentinels"
+            || rel_path == ".tmp"
     }
     if rel_path == "meta.json" || rel_path == ".btm-queue-fence.lock" {
         return true
+    }
+    if rel_path.starts_with(".tmp/") {
+        let leaf = rel_path[5..rel_path.len()]
+        return is_valid_queue_tmp_leaf(leaf)
     }
     if rel_path.starts_with("pending/") {
         let leaf = rel_path[8..rel_path.len()]

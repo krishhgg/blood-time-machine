@@ -75,14 +75,51 @@ pub fn update_bound_op_journal(
     }
 }
 
-/// Removes a resolved operation journal entry strictly by its bound `(dev, ino)` and syncs parent.
+/// Best-effort journal update ONLY for already-failing rollback unwind paths so preserving an
+/// updated journal state never masks the primary operation error.
+pub fn update_bound_op_journal_best_effort(
+    recovery_root_dir: str,
+    bound: BoundOperationRecord,
+    next_rec: OperationJournalRecord,
+) -> bool needs { std.sys.Fs } {
+    match try update_bound_op_journal(recovery_root_dir, bound, next_rec) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
+}
+
+/// Removes a resolved operation journal entry strictly by its bound `(dev, ino)` and syncs
+/// parent directory, surfacing any I/O or inode-mismatch failure rather than silently discarding it.
 pub fn remove_bound_op_journal(
     recovery_root_dir: str,
     bound: BoundOperationRecord,
-) needs { std.sys.Fs } {
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
     let path = op_journal_file(recovery_root_dir, bound.rec.op_id)
-    let _ = try_remove_if_file_id(path, bound.fid)
-    let _ = sync_dir_best_effort(op_journal_dir(recovery_root_dir))
+    match remove_if_file_id_strict(path, bound.fid) {
+        .Removed | .AlreadyAbsent => {
+            let _ = sync_dir_best_effort(op_journal_dir(recovery_root_dir))
+        }
+        .InodeMismatch { detail } => fail btm.core.AdapterError.TransientFailure {
+            operation: "op_journal.remove_inode_mismatch"
+            reason: detail
+        }
+        .IoFailed { detail } => fail btm.core.AdapterError.TransientFailure {
+            operation: "op_journal.remove_io"
+            reason: detail
+        }
+    }
+}
+
+/// Best-effort journal removal ONLY for already-failing rollback unwind paths where preserving
+/// the journal on an I/O failure is safe and must not mask the primary operation error.
+pub fn remove_bound_op_journal_on_unwind(
+    recovery_root_dir: str,
+    bound: BoundOperationRecord,
+) -> bool needs { std.sys.Fs } {
+    match try remove_bound_op_journal(recovery_root_dir, bound) {
+        .Ok(_) => true
+        .Err(_) => false
+    }
 }
 
 /// Loads and validates a persisted `OperationJournalRecord` along with its live `(dev, ino)`.
@@ -307,7 +344,7 @@ priv fn reconcile_capture_staging_op(
             if marker_temp_path is .Some(mtp) {
                 let _ = remove_recorded_temp_file_if_regular(mtp, parent_dir)
             }
-            remove_bound_op_journal(st.recovery_root_dir, bound)
+            remove_bound_op_journal(st.recovery_root_dir, bound)?
             return ReconcileAction {
                 op_id
                 resource_identity: destination_identity.clone()
@@ -382,7 +419,7 @@ priv fn reconcile_capture_staging_op(
         }
     }
     let _ = sync_dir_best_effort(parent_dir)
-    remove_bound_op_journal(st.recovery_root_dir, bound)
+    remove_bound_op_journal(st.recovery_root_dir, bound)?
     ReconcileAction {
         op_id
         resource_identity: destination_identity.clone()
@@ -432,6 +469,11 @@ priv fn reconcile_restore_disposable_op(
         }
     }
 
+    let dest_parent_exists = match try std.path.parent(dest_dir) {
+        .Ok(p) if !p.is_empty() => path_present_or_dangling(p)
+        _ => true
+    }
+
     // If marker already committed (pending_commit == false) matching ownership, restore succeeded!
     if read_any_valid_marker(marker_path) is .Some(snap) {
         if !snap.sidecar.pending_commit && snap.sidecar.ownership.matches(ownership) {
@@ -448,7 +490,7 @@ priv fn reconcile_restore_disposable_op(
                     reason: "staging worktree '$stage_dir' is still registered after committed restore cleanup; retaining journal '$op_id'"
                 }
             }
-            remove_bound_op_journal(st.recovery_root_dir, bound)
+            remove_bound_op_journal(st.recovery_root_dir, bound)?
             return ReconcileAction {
                 op_id
                 resource_identity: destination_identity.clone()
@@ -458,12 +500,32 @@ priv fn reconcile_restore_disposable_op(
         }
     }
 
-    // Uncommitted restore crash: remove orphaned `stage_dir` (including `locked initializing`
-    // registrations even if directory was already deleted!) and remove `dest_dir` ONLY when we
-    // have explicit proof THIS operation owns `dest_dir` (NEVER touching a foreign absent
-    // worktree registration at `dest_dir`!).
+    // Check if the parent directory of `dest_dir` is currently missing/unmounted AND this
+    // operation had already started or completed moving to `dest_dir` (e.g., crash after marker
+    // commit before journal removal while user later moved the parent dir away!): we CANNOT read
+    // `marker_path` inside the missing parent to distinguish committed vs uncommitted, so we MUST
+    // defer non-destructively, keeping both the journal and `dest_dir`'s Git registration untouched!
     let stage_present = path_present_or_dangling(stage_dir)
     let stage_was_registered = is_worktree_registered(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
+    let move_might_have_applied = move_to_dest_started
+        || (bound.rec.phase is .Swapped)
+        || dest_dir_id.is_some()
+    if !dest_parent_exists
+        && (move_might_have_applied || marker_file_id.is_some())
+        && !stage_present
+        && !stage_was_registered
+    {
+        return ReconcileAction {
+            op_id
+            resource_identity: destination_identity.clone()
+            outcome: "deferred_parent_missing"
+            detail: "parent directory of '$dest_dir' is missing or unmounted; retaining journal '$op_id' and preserving Git worktree registration untouched"
+        }
+    }
+
+    // Uncommitted restore crash: remove orphaned `stage_dir` (including `locked initializing`
+    // registrations even if directory was already deleted!) and remove `dest_dir` ONLY when we
+    // have explicit proof THIS operation owns `dest_dir` and never committed it!
     if stage_present || stage_was_registered {
         let stage_owned = if !stage_present {
             // Directory is already absent; only our exact registered `stage_dir` admin entry remains.
@@ -498,34 +560,76 @@ priv fn reconcile_restore_disposable_op(
         // Note: `git worktree move` on the same filesystem preserves the directory inode, so
         // `stage_dir_id` ALSO matches `dest_dir` even if crash happened immediately after move!
         if !path_matches_any_dir_id(dest_dir, dest_dir_id, stage_dir_id) {
-            let _ = update_bound_op_journal(
-                st.recovery_root_dir,
-                bound,
-                OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
-            )?
-            return ReconcileAction {
-                op_id
-                resource_identity: destination_identity.clone()
-                outcome: "manual_conflict"
-                detail: "destination '$dest_dir' identity does not match interrupted restore; preserving foreign directory"
+            // Check whether a concurrent foreign directory appeared at `dest_dir` causing
+            // `git worktree move` to nest OUR `stage_dir` inside `dest_dir/<basename(stage_dir)>`.
+            // If `nested_stage` matches our exact recorded `stage_dir_id`, remove ONLY
+            // `nested_stage` (NEVER touching the user's outer `dest_dir`!) and clean our pending
+            // marker cleanly!
+            let stage_leaf = rel_basename(std.path.normalize(stage_dir))
+            let nested_stage = std.path.normalize("$dest_dir/$stage_leaf")
+            if !stage_leaf.is_empty()
+                && stage_dir_id is .Some(sid)
+                && path_present_or_dangling(nested_stage)
+                && (try stat_bound_dir_id(nested_stage)) == .Ok(sid)
+            {
+                remove_git_worktree_force(st.canonical_source_root, nested_stage, st.git_timeout_ns)?
+                if is_worktree_registered(st.canonical_source_root, nested_stage, st.git_timeout_ns)? {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "reconcile_restore.verify_nested_stage_unregistered"
+                        reason: "nested staging worktree '$nested_stage' is still registered after targeted cleanup; retaining journal '$op_id'"
+                    }
+                }
+            } else {
+                let _ = update_bound_op_journal(
+                    st.recovery_root_dir,
+                    bound,
+                    OperationJournalRecord { phase: .ManualConflict, ..bound.rec.clone() },
+                )?
+                return ReconcileAction {
+                    op_id
+                    resource_identity: destination_identity.clone()
+                    outcome: "manual_conflict"
+                    detail: "destination '$dest_dir' identity does not match interrupted restore; preserving foreign directory"
+                }
             }
-        }
-        dest_owned_by_op = true
-        remove_git_worktree_force(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
-    } else if dest_reg {
-        // `dest_dir` is ABSENT on disk yet registered in Git (e.g., an unmounted or temporarily
-        // moved user worktree!). Only remove it if THIS operation explicitly proves it moved
-        // `stage_dir -> dest_dir` (`move_to_dest_started` / `.Swapped` / `dest_dir_id.is_some()`)
-        // AND `stage_dir` was NOT still present or registered (since `git worktree move` transfers
-        // the single worktree registration atomically from `stage_dir` to `dest_dir`!).
-        let moved_to_dest_proven = (move_to_dest_started || (bound.rec.phase is .Swapped) || dest_dir_id.is_some())
-            && !stage_present
-            && !stage_was_registered
-        if moved_to_dest_proven {
+        } else {
             dest_owned_by_op = true
             remove_git_worktree_force(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
         }
-        // Otherwise `dest_dir` is a foreign absent registration — NEVER touch or unregister it!
+    } else if dest_reg {
+        // `dest_dir` is ABSENT on disk yet registered in Git. NEVER remove its Git registration
+        // unless ALL of the following hold:
+        // 1. `dest_dir`'s parent exists on disk (not an unmounted parent!),
+        // 2. A readable `pending_commit: true` ownership marker on disk explicitly proves THIS
+        //    exact operation owns `dest_dir` and NEVER committed it, AND
+        // 3. This operation proved it moved `stage_dir -> dest_dir` (`move_might_have_applied`
+        //    with `stage_dir` neither present nor registered).
+        let readable_pending_marker_matches = match read_any_valid_marker(marker_path) {
+            .Some(snap) => snap.sidecar.pending_commit
+                && snap.sidecar.ownership.matches(ownership)
+                && (marker_file_id is .None || marker_file_id == .Some(snap.fid))
+            .None => false
+        }
+        if dest_parent_exists
+            && readable_pending_marker_matches
+            && move_might_have_applied
+            && !stage_present
+            && !stage_was_registered
+        {
+            dest_owned_by_op = true
+            remove_git_worktree_force(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
+        } else if move_might_have_applied && !stage_present && !stage_was_registered {
+            // Cannot verify whether absent `dest_dir` is uncommitted or already committed/foreign:
+            // preserve both journal and `dest_dir`'s Git registration untouched!
+            return ReconcileAction {
+                op_id
+                resource_identity: destination_identity.clone()
+                outcome: "deferred_unverified_destination"
+                detail: "absent registered destination '$dest_dir' lacks readable pending ownership marker; preserving journal '$op_id' and Git registration untouched"
+            }
+        }
+        // Otherwise `!move_might_have_applied` or `stage_dir` was still present/registered:
+        // `dest_dir` is provably a foreign absent registration — never touch or unregister it!
     }
 
     if !remove_pending_marker_if_owned(marker_path, marker_file_id, ownership) {
@@ -555,7 +659,7 @@ priv fn reconcile_restore_disposable_op(
     if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
         let _ = sync_dir_best_effort(p)
     }
-    remove_bound_op_journal(st.recovery_root_dir, bound)
+    remove_bound_op_journal(st.recovery_root_dir, bound)?
     ReconcileAction {
         op_id
         resource_identity: destination_identity.clone()
@@ -584,6 +688,7 @@ priv fn reconcile_handoff_disposable_op(
         stage_dir_id,
         rollback_marker_file_id,
         new_dir_id,
+        swap_to_dest_started,
         ..
     } = bound.rec.kind.clone() else {
         fail btm.core.AdapterError.CorruptArtifact {
@@ -611,6 +716,19 @@ priv fn reconcile_handoff_disposable_op(
             resource_identity: destination_identity.clone()
             outcome: "manual_conflict"
             detail: "interrupted handoff path traverses symlink or overlaps source worktree"
+        }
+    }
+
+    let dest_parent_exists = match try std.path.parent(dest_dir) {
+        .Ok(p) if !p.is_empty() => path_present_or_dangling(p)
+        _ => true
+    }
+    if !dest_parent_exists {
+        return ReconcileAction {
+            op_id
+            resource_identity: destination_identity.clone()
+            outcome: "deferred_parent_missing"
+            detail: "parent directory of '$dest_dir' is missing or unmounted during handoff reconciliation; preserving journal '$op_id' and rollback_dir='$rollback_dir'"
         }
     }
 
@@ -663,7 +781,7 @@ priv fn reconcile_handoff_disposable_op(
         if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
             let _ = sync_dir_best_effort(p)
         }
-        remove_bound_op_journal(st.recovery_root_dir, bound)
+        remove_bound_op_journal(st.recovery_root_dir, bound)?
         return ReconcileAction {
             op_id
             resource_identity: destination_identity.clone()
@@ -694,15 +812,15 @@ priv fn reconcile_handoff_disposable_op(
 
     // 1. Remove uncommitted replacement worktree if still at `stage_dir` (including locked init!).
     let stage_present = path_present_or_dangling(stage_dir)
-    let stage_reg = is_worktree_registered(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
-    if stage_present || stage_reg {
+    let stage_was_registered = is_worktree_registered(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
+    if stage_present || stage_was_registered {
         let stage_owned = if !stage_present {
-            stage_reg
+            stage_was_registered
         } else {
             match stage_dir_id {
                 .Some(sid) => (try stat_bound_dir_id(stage_dir)) == .Ok(sid)
                 .None => (bound.rec.phase is .Prepared)
-                    && (stage_reg || path_present_or_dangling("$stage_dir/.git") || dir_is_empty_safe(stage_dir))
+                    && (stage_was_registered || path_present_or_dangling("$stage_dir/.git") || dir_is_empty_safe(stage_dir))
             }
         }
         if !stage_owned {
@@ -721,8 +839,17 @@ priv fn reconcile_handoff_disposable_op(
         remove_git_worktree_force(st.canonical_source_root, stage_dir, st.git_timeout_ns)?
     }
 
-    // 2. Inspect `dest_dir`: if uncommitted replacement was already moved there, remove it!
-    if path_present_or_dangling(dest_dir) {
+    // 2. Inspect `dest_dir`:
+    //    - If present and matching our uncommitted replacement (`new_dir_id` or `stage_dir_id`),
+    //      remove it so Step 3 can move `rollback_wt` back.
+    //    - If ABSENT on disk yet still registered in Git (e.g., our swapped uncommitted `dest_dir`
+    //      was deleted on disk while its Git registration remained) AND our displaced prior
+    //      worktree is sitting in `rollback_wt` with exact `prior_dir_id` AND `stage_dir` was
+    //      already moved away, remove ONLY that stale `dest_dir` registration so `git worktree move`
+    //      in Step 3 succeeds cleanly without `"missing but already registered worktree"`!
+    let dest_present = path_present_or_dangling(dest_dir)
+    let dest_reg = is_worktree_registered(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
+    if dest_present {
         let live_did_res = try stat_bound_dir_id(dest_dir)
         if live_did_res == .Ok(prior_dir_id) {
             // Prior worktree is already at `dest_dir`!
@@ -731,6 +858,19 @@ priv fn reconcile_handoff_disposable_op(
             // Uncommitted new worktree was swapped into `dest_dir` before crash -> remove it!
             remove_git_worktree_force(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
         } else {
+            // If a concurrent foreign directory appeared at `dest_dir` and `git worktree move`
+            // nested our `stage_dir` inside `dest_dir/<basename(stage_dir)>`, clean up ONLY our
+            // verified `nested_stage` (matching `stage_dir_id`) while preserving BOTH the foreign
+            // `dest_dir` and our prior owner's `rollback_dir`!
+            let stage_leaf = rel_basename(std.path.normalize(stage_dir))
+            let nested_stage = std.path.normalize("$dest_dir/$stage_leaf")
+            if !stage_leaf.is_empty()
+                && stage_dir_id is .Some(sid)
+                && path_present_or_dangling(nested_stage)
+                && (try stat_bound_dir_id(nested_stage)) == .Ok(sid)
+            {
+                let _ = remove_git_worktree_best_effort(st.canonical_source_root, nested_stage, st.git_timeout_ns)
+            }
             let _ = update_bound_op_journal(
                 st.recovery_root_dir,
                 bound,
@@ -742,6 +882,15 @@ priv fn reconcile_handoff_disposable_op(
                 outcome: "manual_conflict"
                 detail: "unexpected foreign directory at '$dest_dir' during handoff rollback; preserving both '$dest_dir' and '$rollback_dir'"
             }
+        }
+    } else if dest_reg {
+        let rbk_holds_prior = path_present_or_dangling(rollback_wt)
+            && (try stat_bound_dir_id(rollback_wt)) == .Ok(prior_dir_id)
+        let swap_owned_dest = (swap_to_dest_started || (bound.rec.phase is .Swapped) || new_dir_id.is_some())
+            && !stage_present
+            && !stage_was_registered
+        if dest_parent_exists && rbk_holds_prior && swap_owned_dest {
+            remove_git_worktree_force(st.canonical_source_root, dest_dir, st.git_timeout_ns)?
         }
     }
 
@@ -789,7 +938,7 @@ priv fn reconcile_handoff_disposable_op(
     if (try std.path.parent(dest_dir)) is .Ok(p) && !p.is_empty() {
         let _ = sync_dir_best_effort(p)
     }
-    remove_bound_op_journal(st.recovery_root_dir, bound)
+    remove_bound_op_journal(st.recovery_root_dir, bound)?
     ReconcileAction {
         op_id
         resource_identity: destination_identity.clone()
@@ -824,8 +973,25 @@ pub fn reconcile_on_startup(
     let pruned = false
 
     for op_id in ids {
-        let bound = load_op_journal_bound(st.recovery_root_dir, op_id)?
+        let bound_res = try load_op_journal_bound(st.recovery_root_dir, op_id)
+        let bound = match bound_res {
+            .Ok(b) => b
+            .Err(err) => {
+                actions.push(ReconcileAction {
+                    op_id: op_id.clone()
+                    resource_identity: op_id.clone()
+                    outcome: "error"
+                    detail: "failed loading operation journal '$op_id': $err"
+                })
+                continue
+            }
+        }
         let rec = bound.rec.clone()
+        let rid = match rec.kind {
+            .CaptureStaging { destination_identity, .. } => destination_identity.clone()
+            .RestoreDisposable { destination_identity, .. } => destination_identity.clone()
+            .HandoffDisposable { destination_identity, .. } => destination_identity.clone()
+        }
         if rec.source_identity != st.source_identity
             || rec.canonical_source_root != st.canonical_source_root
         {
@@ -834,15 +1000,18 @@ pub fn reconcile_on_startup(
             }
         }
         if rec.phase is .RolledBack {
-            remove_bound_op_journal(st.recovery_root_dir, bound)
+            match try remove_bound_op_journal(st.recovery_root_dir, bound) {
+                .Ok(_) => ()
+                .Err(err) => actions.push(ReconcileAction {
+                    op_id: op_id.clone()
+                    resource_identity: rid
+                    outcome: "error"
+                    detail: "failed removing resolved journal '$op_id': $err"
+                })
+            }
             continue
         }
         if rec.phase is .ManualConflict {
-            let rid = match rec.kind {
-                .CaptureStaging { destination_identity, .. } => destination_identity
-                .RestoreDisposable { destination_identity, .. } => destination_identity
-                .HandoffDisposable { destination_identity, .. } => destination_identity
-            }
             actions.push(ReconcileAction {
                 op_id: op_id.clone()
                 resource_identity: rid
@@ -851,18 +1020,27 @@ pub fn reconcile_on_startup(
             })
             continue
         }
-        match rec.kind {
-            .CaptureStaging { .. } => {
-                actions.push(reconcile_capture_staging_op(st, bound)?)
-            }
+        // Reconcile each journal independently: if one journal fails, record the per-journal
+        // error action and CONTINUE reconciling all remaining journals!
+        let single_res: Result<ReconcileAction, btm.core.AdapterError> = match rec.kind {
+            .CaptureStaging { .. } => try reconcile_capture_staging_op(st, bound)
             .RestoreDisposable { .. } => {
                 pruned = true
-                actions.push(reconcile_restore_disposable_op(st, bound)?)
+                try reconcile_restore_disposable_op(st, bound)
             }
             .HandoffDisposable { .. } => {
                 pruned = true
-                actions.push(reconcile_handoff_disposable_op(mut st, bound)?)
+                try reconcile_handoff_disposable_op(mut st, bound)
             }
+        }
+        match single_res {
+            .Ok(act) => actions.push(act)
+            .Err(err) => actions.push(ReconcileAction {
+                op_id: op_id.clone()
+                resource_identity: rid
+                outcome: "error"
+                detail: "reconciliation of '$op_id' failed (journal preserved): $err"
+            })
         }
     }
 

@@ -6350,3 +6350,587 @@ test "redis7: verify_isolation fails closed on run_id change, flushed source mar
         assert_verify_isolation_parity(adapter_h, cfg, src_ns, tmp.path(), sentinel, f2, false, false, .Unknown)?
     }
 }
+
+// ============================================================================
+// 33. Phase 4D: Real btm.store.DiskStore E2E Lifecycle on Live Redis 7
+// ============================================================================
+
+test "redis7: real DiskStore E2E freeze -> capture -> publish_atomic -> staging destroy -> fresh restart -> lease materialize (PublishedBytes & PublishedStorePath) -> restore -> verify_isolation -> handoff -> cleanup + corrupt/lease negative checks" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let target_ws = "wt:main:redis7-diskstore-e2e"
+        let src_ns = "redis:btmtest:dse2e:$nonce:src"
+        let fork_bytes_ns = "redis:btmtest:dse2e:$nonce:fbytes"
+        let fork_path_ns = "redis:btmtest:dse2e:$nonce:fpath"
+        let fork_corrupt_ns = "redis:btmtest:dse2e:$nonce:fcorrupt"
+        let q_pid = "part_rd_dse2e_$nonce"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_bytes_ns)
+        defer cleanup_test_prefix(cfg, fork_path_ns)
+        defer cleanup_test_prefix(cfg, fork_corrupt_ns)
+        defer {
+            let _ = try delete_quiescence_meta_key(cfg, q_pid, src_ns)
+        }
+
+        let stage_td = std.r#test.TempDir.with_prefix("btm-redis-dse2e-stage-")?
+        defer stage_td.close_quiet()
+        let store_td = std.r#test.TempDir.with_prefix("btm-redis-dse2e-store-")?
+        defer store_td.close_quiet()
+        let fresh_stage_td = std.r#test.TempDir.with_prefix("btm-redis-dse2e-fresh-")?
+        defer fresh_stage_td.close_quiet()
+
+        let store_root = std.path.join(store_td.path(), "checkpoint_store")
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_dse2e_001")?
+        let stage_id = "stage:rd:dse2e:$nonce"
+        let captured_at: u64 = 1_735_204_800_000
+        let owner_cap = mk_owner("owner_dse2e_cap", "run_dse2e_01", .Some("fk_rd_dse2e_0001"))
+        let owner_res = mk_owner("owner_dse2e_res", "run_dse2e_02", .Some("fk_rd_dse2e_0002"))
+        let owner_ho = mk_owner("owner_dse2e_ho", "run_dse2e_03", .Some("fk_rd_dse2e_0003"))
+
+        // Seed live Redis 7 source namespace with multiple types + durable source instance ID.
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            write_source_instance_id(mut c, sp.view_of(), "dse2e_phys_inst_v1")?
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "cfg:mode").view_of(), "production_v1")?
+            redis_set_bytes_px(mut c, prefixed_str_key(sp.view_of(), "ttl:tok").view_of(), "ephemeral_v1", 90_000)?
+            let _ = redis_cmd(mut c, "HSET", [
+                .Str("HSET"), .Bytes(prefixed_str_key(sp.view_of(), "user:42")),
+                .Str("name"), .Str("alice"), .Str("role"), .Str("admin"),
+            ])?
+            let _ = redis_cmd(mut c, "RPUSH", [
+                .Str("RPUSH"), .Bytes(prefixed_str_key(sp.view_of(), "jobs:pending")),
+                .Str("job_a"), .Str("job_b"),
+            ])?
+        }
+
+        // Phase 1: Freeze -> Quiesced Capture -> Resume -> DiskStore.stage -> validate_staged -> publish_atomic
+        // inside a dedicated scope so ALL original adapter/quiescence/store instances are dropped!
+        let published_art: btm.core.ArtifactEntry = {
+            let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+                service_name: "redis-dse2e"
+                source_namespace: src_ns.clone()
+                staging_base_dir: stage_td.path()
+                connection: cfg.clone()
+                initial_generation: 2
+                require_quiesced: true
+                quiescence_participant_id: .Some(q_pid.clone())
+            })?)
+            defer std.sync.Shared.release_mutex(move adapter_h)
+            let q_h = std.sync.Shared.new_mutex(QuiescenceState.new(q_pid, src_ns, cfg, 2)?)
+            defer std.sync.Shared.release_mutex(move q_h)
+
+            let staging_sources: Map<str, str> = Map.new()
+            staging_sources.insert(stage_id.clone(), staging_root_dir(stage_td.path(), stage_id))
+            let init_store = btm.store.DiskStore.init_fresh(btm.store.DiskStoreConfig {
+                root_dir: store_root.clone()
+                target_identity: target_ws.clone()
+                generation: 2
+                staging_sources
+            })?
+
+            let a_l = std.sync.Shared.share(adapter_h)
+            let q_l = std.sync.Shared.share(q_h)
+            let f_rd_2 = mk_fence(src_ns, 2, "holder_dse2e_cap")
+            let f_st_2 = mk_fence(target_ws, 2, "holder_dse2e_cap")
+
+            provide {
+                RedisServiceAdapter(move a_l),
+                RedisQuiescenceParticipant(move q_l),
+                btm.store.DiskCheckpointStore(init_store),
+            } {
+                let q_intent = btm.core.QuiescenceIntentRecord {
+                    intent_id: "intent_rd_dse2e_01"
+                    barrier_id: "bar_rd_dse2e_01"
+                    participant_id: q_pid.clone()
+                    participant_kind: .ServiceStore
+                    target_identity: src_ns.clone()
+                    fencing_generation: 2
+                    holder_id: "holder_dse2e_cap"
+                    created_at_ms: captured_at
+                    intent_digest: ""
+                }.with_computed_digest()
+                let .Frozen { recovery_token: tok } = btm.core.QuiescenceParticipant.freeze(btm.core.QuiescenceRequest {
+                    barrier_id: "bar_rd_dse2e_01"
+                    participant_id: q_pid.clone()
+                    fencing: f_rd_2.clone()
+                    persisted_intent: q_intent
+                    timeout_ms: 2000
+                })? else { std.test.fail_msg("expected Frozen"); return }
+
+                let plan = btm.core.QuiescencePlan.build(
+                    "bar_rd_dse2e_01",
+                    [btm.core.BarrierParticipantDescriptor {
+                        participant_id: q_pid.clone()
+                        kind: .ServiceStore
+                        target_identity: src_ns.clone()
+                    }],
+                )?
+                let proof = plan.verify_complete_acquisition([tok.clone()])?
+
+                let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                    checkpoint_id: cp_id.clone()
+                    service_name: "redis-dse2e"
+                    kind: .Redis
+                    source_namespace: src_ns.clone()
+                    staging_destination: mk_dest(.StagingDir, stage_id, src_ns, owner_cap, 2)
+                    fencing: f_rd_2.clone()
+                    captured_at_ms: captured_at
+                    required: true
+                })? else { std.test.fail_msg("expected Captured"); return }
+                assert btm.core.ServiceAdapter.validate_fixture(artifact)?.valid
+
+                let resumed = btm.core.QuiescenceParticipant.resume(tok, f_rd_2)?
+                assert resumed is .Resumed { .. }
+                assert plan.evaluate_publish_gate(proof, [resumed])? is .EligibleToPublish { .. }
+
+                let manifest = btm.core.CheckpointManifest {
+                    manifest_version: btm.core.CHECKPOINT_MANIFEST_VERSION
+                    checkpoint_id: cp_id.clone()
+                    scenario_id: .Some(bdev.contract.ScenarioId { value: "sc_rd_dse2e_01" })
+                    label: "redis7-diskstore-e2e"
+                    created_at_ms: captured_at + 10
+                    target: btm.core.TargetIdentity {
+                        canonical_id: target_ws.clone()
+                        worktree_fingerprint: btm.core.sha256_str_digest("wt:rd:dse2e:fp")
+                    }
+                    workspace_artifact: .None
+                    service_artifacts: [artifact.clone()]
+                    manifest_digest: ""
+                }.with_computed_digest()
+
+                let transfers: Vec<btm.core.StagedArtifactTransfer> = [
+                    btm.core.StagedArtifactTransfer {
+                        artifact_id: artifact.artifact_id.clone()
+                        source_staging_root_id: stage_id.clone()
+                        relative_path: artifact.relative_path.clone()
+                        expected_digest: artifact.digest.clone()
+                        size_bytes: artifact.size_bytes
+                    },
+                ]
+                let handle = btm.core.CheckpointStore.stage(btm.core.StageRequest {
+                    manifest
+                    publisher_id: "holder_dse2e_cap"
+                    staging_destination: mk_dest(.StagingDir, "stage:store:dse2e_01", target_ws, owner_cap, 2)
+                    fencing: f_st_2.clone()
+                    created_at_ms: captured_at + 10
+                    artifact_transfers: transfers
+                })?
+                assert btm.core.CheckpointStore.validate_staged(handle, f_st_2)?.valid
+                let pub_out = btm.core.CheckpointStore.publish_atomic(handle, f_st_2)?
+                assert pub_out is .DurableAcknowledged { .. }
+                artifact
+            }
+        }
+
+        // Destroy ALL adapter staging directories completely so restore MUST come solely from DiskStore!
+        std.sys.Fs.remove_tree(staging_root_dir(stage_td.path(), stage_id))?
+        assert !std.sys.Fs.exists(staging_root_dir(stage_td.path(), stage_id))?
+
+        // Phase 2: Reopen brand-new DiskStore (zero staging_sources, gen 3) AND brand-new restarted Redis adapter!
+        let reopened_store = btm.store.DiskStore.open_existing(btm.store.DiskStoreConfig {
+            root_dir: store_root.clone()
+            target_identity: target_ws.clone()
+            generation: 3
+        })?
+        let fresh_st = AdapterState.new(AdapterConfig {
+            service_name: "redis-dse2e"
+            source_namespace: src_ns.clone()
+            staging_base_dir: fresh_stage_td.path()
+            connection: cfg.clone()
+            initial_generation: 3
+        })?
+        // Register the REAL DiskStore published blobs directory for PublishedStorePath testing!
+        fresh_st.register_published_store_root(
+            "store:disk:dse2e_blobs",
+            btm.store.published_blobs_root(store_root),
+        )?
+        let fresh_h = std.sync.Shared.new_mutex(fresh_st)
+        defer std.sync.Shared.release_mutex(move fresh_h)
+        let fresh_l = std.sync.Shared.share(fresh_h)
+
+        let f_st_3 = mk_fence(target_ws, 3, "holder_dse2e_res")
+        let f_rd_3 = mk_fence(src_ns, 3, "holder_dse2e_res")
+        let f_rd_4 = mk_fence(src_ns, 4, "holder_dse2e_res")
+
+        provide {
+            btm.store.DiskCheckpointStore(reopened_store),
+            RedisServiceAdapter(move fresh_l),
+        } {
+            assert btm.core.CheckpointStore.reconcile_on_startup(f_st_3)? == [btm.core.ReconcileOutcome.Clean]
+
+            // Negative lease checks: missing lease, wrong holder, and revoked (released) lease MUST fail closed!
+            assert (try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_missing_dse2e"
+                holder_id: "holder_dse2e_res"
+                fencing: f_st_3.clone()
+            })) is .Err(.PreconditionFailed { .. })
+
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_revoked_dse2e"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_dse2e_res"
+                purpose: .Restore
+            }, f_st_3)?
+            assert (try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_revoked_dse2e"
+                holder_id: "holder_wrong_other"
+                fencing: f_st_3.clone()
+            })) is .Err(.OwnershipMismatch { .. })
+            btm.core.CheckpointStore.release_lease(cp_id, "lease_revoked_dse2e", "holder_dse2e_res", f_st_3)?
+            assert (try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_revoked_dse2e"
+                holder_id: "holder_dse2e_res"
+                fencing: f_st_3.clone()
+            })) is .Err(.PreconditionFailed { .. })
+
+            // Acquire real active restore lease and materialize PublishedBytes from DiskStore!
+            let _ = btm.core.CheckpointStore.acquire_lease(btm.core.CheckpointLease {
+                lease_id: "lease_active_dse2e"
+                checkpoint_id: cp_id.clone()
+                holder_id: "holder_dse2e_res"
+                purpose: .Restore
+            }, f_st_3)?
+            let mat_bytes = btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_active_dse2e"
+                holder_id: "holder_dse2e_res"
+                fencing: f_st_3.clone()
+            })?
+            assert mat_bytes.source is .PublishedBytes { .. }
+            assert mat_bytes.store_generation == 3
+
+            // Restore #1 via PublishedBytes + verify_isolation!
+            let fb_dest = mk_dest(.RedisNamespace, fork_bytes_ns, src_ns, owner_res, 3)
+            let s_bytes = btm.core.IsolationSentinel {
+                sentinel_key: "btm:dse2e:sent_bytes"
+                expected_value: "bytes_isolated_ok"
+                source_identity: src_ns.clone()
+                fork_identity: fork_bytes_ns.clone()
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-dse2e"
+                kind: .Redis
+                materialized: mat_bytes.clone()
+                destination: fb_dest.clone()
+                fencing: f_rd_3.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 1_000
+                sentinel: .Some(s_bytes.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+
+            let sv_b = btm.core.ServiceAdapter.verify_isolation(s_bytes, f_rd_3)?
+            assert sv_b.verified && sv_b.source_untouched && sv_b.source_changed_since_restore == .No
+
+            // Restore #2 via PublishedStorePath pointing directly into DiskStore's real published blob!
+            let blob_rel = "${cp_id.value}/${published_art.artifact_id}.blob"
+            let mat_path = btm.core.MaterializedArtifact {
+                checkpoint_id: cp_id.clone()
+                artifact: published_art.clone()
+                source: .PublishedStorePath {
+                    store_root_id: "store:disk:dse2e_blobs"
+                    relative_path: blob_rel
+                    content_digest: published_art.digest.clone()
+                    size_bytes: published_art.size_bytes
+                }
+                lease_id: "lease_active_dse2e"
+                store_generation: 3
+            }
+            let fp_dest_3 = mk_dest(.RedisNamespace, fork_path_ns, src_ns, owner_res, 3)
+            let s_path = btm.core.IsolationSentinel {
+                sentinel_key: "btm:dse2e:sent_path"
+                expected_value: "path_isolated_ok"
+                source_identity: src_ns.clone()
+                fork_identity: fork_path_ns.clone()
+            }
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-dse2e"
+                kind: .Redis
+                materialized: mat_path.clone()
+                destination: fp_dest_3.clone()
+                fencing: f_rd_3.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 1_500
+                sentinel: .Some(s_path.clone())
+            })? is .Restored { sentinel_verified: true, .. }
+
+            // Verify restored contents across both forks and mutate source to verify drift=.Yes without failing verified!
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let fbp = namespace_key_prefix(fork_bytes_ns)
+                let fpp = namespace_key_prefix(fork_path_ns)
+                let sp = namespace_key_prefix(src_ns)
+                assert redis_get_bytes(mut c, prefixed_str_key(fbp.view_of(), "cfg:mode").view_of())? == .Some(std.bytes.of_str("production_v1"))
+                assert redis_get_bytes(mut c, prefixed_str_key(fpp.view_of(), "cfg:mode").view_of())? == .Some(std.bytes.of_str("production_v1"))
+                assert redis_pttl(mut c, prefixed_str_key(fpp.view_of(), "ttl:tok").view_of())? > 0
+                redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "post:restore_write").view_of(), "normal_drift")?
+            }
+            let sv_drift = btm.core.ServiceAdapter.verify_isolation(s_path, f_rd_3)?
+            assert sv_drift.verified && sv_drift.source_untouched && sv_drift.source_changed_since_restore == .Yes
+
+            // Higher-generation ownership handoff (gen 3 -> gen 4) on fork_path_ns + verify_isolation + cleanup_owned!
+            let fp_dest_4 = mk_dest(.RedisNamespace, fork_path_ns, src_ns, owner_ho, 4)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-dse2e"
+                kind: .Redis
+                materialized: mat_bytes
+                destination: fp_dest_4.clone()
+                fencing: f_rd_4.clone()
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 2_000
+                sentinel: .Some(s_path.clone())
+                ownership_handoff: .Some(btm.core.OwnershipHandoff {
+                    previous_ownership: fp_dest_3.ownership
+                    new_ownership: fp_dest_4.ownership.clone()
+                    handoff_reason: "dse2e verified gen 3 -> 4 handoff"
+                })
+            })? is .Restored { sentinel_verified: true, .. }
+            let sv_ho = btm.core.ServiceAdapter.verify_isolation(s_path, f_rd_4)?
+            assert sv_ho.verified && sv_ho.source_untouched && sv_ho.source_changed_since_restore == .No
+
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fb_dest.ownership, fencing: f_rd_4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fp_dest_4.ownership.clone(), fencing: f_rd_4.clone()
+            })? is .Cleaned { .. }
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fp_dest_4.ownership, fencing: f_rd_4.clone()
+            })? is .AlreadyCleaned { .. }
+
+            // Negative corrupt published blob test: corrupt real DiskStore blob on disk ->
+            // BOTH DiskStore.materialize_published_artifact AND PublishedStorePath restore fail closed!
+            let blob_file = btm.store.published_blob_file(store_root, cp_id.value, published_art.artifact_id)
+            assert std.sys.Fs.exists(blob_file)?
+            let tampered = std.sys.Fs.read(blob_file)?
+            assert tampered.len() > 32
+            tampered[16] = tampered[16] ^ 255u8
+            std.sys.Fs.write(blob_file, tampered)?
+
+            assert (try btm.core.CheckpointStore.materialize_published_artifact(btm.core.ArtifactMaterializeRequest {
+                checkpoint_id: cp_id.clone()
+                artifact_id: published_art.artifact_id.clone()
+                lease_id: "lease_active_dse2e"
+                holder_id: "holder_dse2e_res"
+                fencing: f_st_3.clone()
+            })) is .Err(.CorruptArtifact { .. })
+
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone()
+                service_name: "redis-dse2e"
+                kind: .Redis
+                materialized: mat_path
+                destination: mk_dest(.RedisNamespace, fork_corrupt_ns, src_ns, owner_ho, 4)
+                fencing: f_rd_4
+                expected_source_namespace: src_ns.clone()
+                restore_at_ms: captured_at + 2_500
+            })? is .IntegrityFailed { .. }
+
+            btm.core.CheckpointStore.release_lease(cp_id, "lease_active_dse2e", "holder_dse2e_res", f_st_3)?
+        }
+
+        let vc = require_real_redis(cfg)?
+        defer vc.close()
+        assert redis_scan_prefix(mut vc, namespace_key_prefix(fork_bytes_ns).view_of())?.is_empty()
+        assert redis_scan_prefix(mut vc, namespace_key_prefix(fork_path_ns).view_of())?.is_empty()
+        assert redis_scan_prefix(mut vc, namespace_key_prefix(fork_corrupt_ns).view_of())?.is_empty()
+    }
+}
+
+// ============================================================================
+// 34. Phase 4D: Fresh-Restore Crash Journal & Recovery-of-Recovery Regressions
+// ============================================================================
+
+test "redis7: fresh-restore journal recovers Claiming (preserving foreign keys), mid-write WritingKeys, post-commit delete fault, and recovery-of-recovery" {
+    provide {
+        std.sys.SystemFs,
+        std.sys.Clock.Live,
+        std.sys.Net.Live,
+        std.sys.Dns.Live,
+        std.sys.Poll.Live,
+        std.sys.Random.Live,
+        std.sys.TlsRoots.Live,
+        std.sys.SystemEnv,
+    } {
+        let cfg = test_redis_config(.Resp3)?
+        let nonce = test_nonce()
+        let src_ns = "redis:btmtest:frj:$nonce:src"
+        let fork_claim = "redis:btmtest:frj:$nonce:claim"
+        let fork_write = "redis:btmtest:frj:$nonce:write"
+        let fork_post = "redis:btmtest:frj:$nonce:post"
+        defer cleanup_test_prefix(cfg, src_ns)
+        defer cleanup_test_prefix(cfg, fork_claim)
+        defer cleanup_test_prefix(cfg, fork_write)
+        defer cleanup_test_prefix(cfg, fork_post)
+
+        let tmp = std.r#test.TempDir.with_prefix("btm-redis-frj-")?
+        defer tmp.close_quiet()
+
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let sp = namespace_key_prefix(src_ns)
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:1").view_of(), "v1")?
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:2").view_of(), "v2")?
+            redis_set_bytes(mut c, prefixed_str_key(sp.view_of(), "k:3").view_of(), "v3")?
+        }
+
+        let owner_1 = mk_owner("owner_frj_1", "run_frj_01", .Some("fk_rd_frj_0001"))
+        let owner_2 = mk_owner("owner_frj_2", "run_frj_02", .Some("fk_rd_frj_0002"))
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_rd_frj_001")?
+        let captured_at: u64 = 1_735_204_900_000
+        let f2 = mk_fence(src_ns, 2, "holder_frj")
+
+        let adapter_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            service_name: "redis-frj"
+            source_namespace: src_ns.clone()
+            staging_base_dir: tmp.path()
+            connection: cfg.clone()
+            initial_generation: 2
+        })?)
+        defer std.sync.Shared.release_mutex(move adapter_h)
+
+        let l1 = std.sync.Shared.share(adapter_h)
+        let mat = provide { RedisServiceAdapter(move l1) } {
+            let .Captured { artifact, .. } = btm.core.ServiceAdapter.capture_fixture(btm.core.ServiceCaptureRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-frj", kind: .Redis,
+                source_namespace: src_ns.clone(),
+                staging_destination: mk_dest(.StagingDir, "stage:frj:$nonce", src_ns, owner_1, 2),
+                fencing: f2.clone(), captured_at_ms: captured_at, required: true
+            })? else { std.test.fail_msg("expected Captured"); return }
+            materialize_staged(tmp.path(), cp_id, artifact, "lease_frj", 2)?
+        }
+
+        // Case A: Crash in `Claiming` phase after `eval_claim_fresh_namespace` with a racing foreign key!
+        // Recovery MUST remove ONLY `__btm_owner__` + registry entry and PRESERVE the foreign key untouched!
+        let claim_dest = mk_dest(.RedisNamespace, fork_claim, src_ns, owner_1, 2)
+        let claim_op = generate_handoff_operation_id()?
+        {
+            let lock = DestinationJournalLock.acquire(tmp.path(), fork_claim)?
+            defer DestinationJournalLock.release(move lock)
+            assert create_fresh_restore_journal_with_lock(lock, FreshRestoreJournalRecord {
+                format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                operation_id: claim_op.clone()
+                destination_identity: fork_claim.clone()
+                source_namespace: src_ns.clone()
+                phase: .Claiming
+                target_ownership: claim_dest.ownership.clone()
+            })? is .Created { .. }
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let cp = namespace_key_prefix(fork_claim)
+            let pend = encode_live_ownership_bytes_with_op(claim_dest.ownership, true, .Some(claim_op.clone()))?
+            assert eval_claim_fresh_namespace(mut c, cp.view_of(), pend.view_of())? is .Claimed
+            // Simulate racing external foreign key written right after claim.
+            redis_set_bytes(mut c, prefixed_str_key(cp.view_of(), "foreign:precious").view_of(), "do_not_delete")?
+        }
+        let acts_a = reconcile_handoff_on_startup(tmp.path(), cfg)?
+        assert acts_a == [.RolledBackFreshRestore { destination_identity: fork_claim.clone() }]
+        assert !has_pending_fresh_restore_journal(tmp.path(), fork_claim)?
+        {
+            let c = require_real_redis(cfg)?
+            defer c.close()
+            let cp = namespace_key_prefix(fork_claim)
+            assert read_live_ownership_snapshot(mut c, cp.view_of())?.is_none()
+            assert !registry_is_member(mut c, cp.view_of())?
+            assert read_cleaned_tombstone(mut c, fork_claim)?.is_none()
+            assert redis_get_bytes(mut c, prefixed_str_key(cp.view_of(), "foreign:precious").view_of())?
+                == .Some(std.bytes.of_str("do_not_delete"))
+        }
+
+        // Case B: Fresh restore crashes mid-write (`WritingKeys`) -> partial keys + pending marker remain ->
+        // ordinary restore_fixture refuses until reconcile_handoff_on_startup runs -> recovery rolls back
+        // completely (zero keys, zero marker, zero registry, zero tombstone) and unblocks fresh restore!
+        let write_dest = mk_dest(.RedisNamespace, fork_write, src_ns, owner_1, 2)
+        std.sync.Shared.with_mutex(adapter_h) { mut st =>
+            st.restore_fault_inject = .SimulateProcessCrashMidHandoff { after_keys: 2 }
+        }
+        let l2 = std.sync.Shared.share(adapter_h)
+        provide { RedisServiceAdapter(move l2) } {
+            assert (try btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-frj", kind: .Redis,
+                materialized: mat.clone(), destination: write_dest.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 100
+            })) is .Err(.TransientFailure { .. })
+            assert has_pending_fresh_restore_journal(tmp.path(), fork_write)?
+
+            // Simulate recovery-of-recovery: delete 1 of the 2 partial keys as if a first recovery
+            // attempt got SIGKILL-ed mid-unlink while pending marker & journal remain!
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let wp = namespace_key_prefix(fork_write)
+                assert redis_scan_prefix(mut c, wp.view_of())?.len() == 3 // 2 partial keys + __btm_owner__
+                let _ = redis_unlink_keys(mut c, [prefixed_str_key(wp.view_of(), "k:1")])?
+            }
+
+            // Second recovery run completes rollback cleanly and idempotently!
+            let acts_b = std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_handoffs()? }
+            assert acts_b == [.RolledBackFreshRestore { destination_identity: fork_write.clone() }]
+            assert !has_pending_fresh_restore_journal(tmp.path(), fork_write)?
+            assert std.sync.Shared.with_mutex(adapter_h) { mut st => st.reconcile_handoffs()? }.is_empty()
+
+            {
+                let c = require_real_redis(cfg)?
+                defer c.close()
+                let wp = namespace_key_prefix(fork_write)
+                assert redis_scan_prefix(mut c, wp.view_of())?.is_empty()
+                assert !registry_is_member(mut c, wp.view_of())?
+                assert read_cleaned_tombstone(mut c, fork_write)?.is_none()
+            }
+
+            // Now fresh restore into fork_write succeeds cleanly!
+            let write_dest_2 = mk_dest(.RedisNamespace, fork_write, src_ns, owner_2, 2)
+            assert btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id.clone(), service_name: "redis-frj", kind: .Redis,
+                materialized: mat.clone(), destination: write_dest_2.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 150
+            })? is .Restored { .. }
+            assert !has_pending_fresh_restore_journal(tmp.path(), fork_write)?
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: write_dest_2.ownership, fencing: f2.clone()
+            })? is .Cleaned { .. }
+
+            // Case C: Fresh restore post-commit journal delete failure -> immediate cleanup_owned
+            // reconciles committed fresh-restore journal and cleans cleanly!
+            let post_dest = mk_dest(.RedisNamespace, fork_post, src_ns, owner_1, 2)
+            std.sync.Shared.with_mutex(adapter_h) { mut st =>
+                st.restore_fault_inject = .FailPostCommitJournalDelete
+            }
+            let .Restored { readiness: r_post, .. } = btm.core.ServiceAdapter.restore_fixture(btm.core.ServiceRestoreRequest {
+                checkpoint_id: cp_id, service_name: "redis-frj", kind: .Redis,
+                materialized: mat, destination: post_dest.clone(), fencing: f2.clone(),
+                expected_source_namespace: src_ns.clone(), restore_at_ms: captured_at + 200
+            })? else { std.test.fail_msg("expected Restored after fresh post-commit delete fault"); return }
+            assert r_post.detail.contains("pending_cleanup:")
+            assert has_pending_fresh_restore_journal(tmp.path(), fork_post)?
+
+            assert btm.core.ServiceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: post_dest.ownership, fencing: f2
+            })? is .Cleaned { .. }
+            assert !has_pending_fresh_restore_journal(tmp.path(), fork_post)?
+        }
+    }
+}

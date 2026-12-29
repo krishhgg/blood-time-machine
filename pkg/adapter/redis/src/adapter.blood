@@ -195,12 +195,14 @@ pub fn AdapterState.reconcile_handoffs(
     )?
     for act in actions {
         match act {
-            .RolledBackToPrior { destination_identity, .. } => {
+            .RolledBackToPrior { destination_identity, .. }
+            | .RolledBackFreshRestore { destination_identity } => {
                 let _ = st.resources.remove(destination_identity)
             }
             .CompletedCommittedCleanup { .. }
             | .CompletedTombstoneCleanup { .. }
             | .ClearedUnstartedBackup { .. }
+            | .ClearedUnstartedFreshRestore { .. }
             | .RefusedOwnershipConflict { .. } => ()
         }
     }
@@ -589,6 +591,13 @@ priv fn write_staged_bytes_exclusive(
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "stage_close"
                     reason: "failed to close staged Redis snapshot artifact: $close_err"
+                }
+            }
+            if (try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(cur))) is .Err(sync_err) {
+                cleanup_created_staging_paths(created_root, root_dir, created_subdirs, .Some(full_path))
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "stage_sync_dir"
+                    reason: "failed to fsync staged Redis snapshot directory: $sync_err"
                 }
             }
             .Written {
@@ -1510,10 +1519,12 @@ pub layer RedisServiceAdapter(
             let dest_lock = DestinationJournalLock.acquire(st.staging_base_dir, dest_id)?
             defer DestinationJournalLock.release(move dest_lock)
 
-            // Refuse overwriting a destination with an unreconciled crash-recovery handoff journal.
-            if has_pending_handoff_journal(st.staging_base_dir, dest_id)? {
+            // Refuse overwriting a destination with an unreconciled crash-recovery journal.
+            if has_pending_handoff_journal(st.staging_base_dir, dest_id)?
+                || has_pending_fresh_restore_journal(st.staging_base_dir, dest_id)?
+            {
                 fail btm.core.AdapterError.PreconditionFailed {
-                    reason: "pending durable handoff journal exists for '$dest_id'; run reconcile_handoff_on_startup before restoring again"
+                    reason: "pending durable recovery journal exists for '$dest_id'; run reconcile_handoff_on_startup before restoring again"
                 }
             }
 
@@ -1553,6 +1564,7 @@ pub layer RedisServiceAdapter(
             let is_occupied = !existing_keys.is_empty() || live_snap_opt.is_some() || st.resources.contains(dest_id)
             let sentinel_ok = false
             let committed_handoff_journal: Option<HandoffJournalRecord> = .None
+            let committed_fresh_journal_op: Option<str> = .None
 
             if is_occupied {
                 let (live_raw_bytes, live_marker, prior_source_binding) = match live_snap_opt {
@@ -1817,6 +1829,27 @@ pub layer RedisServiceAdapter(
                     }
                 }
 
+                // Persist a durable fresh-restore journal (phase=Claiming) BEFORE claiming Redis
+                // so a `SIGKILL` anywhere between claim and commit recovers cleanly via
+                // `reconcile_handoff_on_startup` without wedging `<dest_ns>:__btm_owner__` or
+                // deleting racing foreign keys.
+                let fresh_claiming_j = FreshRestoreJournalRecord {
+                    format_version: HANDOFF_JOURNAL_FORMAT_VERSION
+                    operation_id: operation_id.clone()
+                    destination_identity: dest_id.clone()
+                    source_namespace: st.source_namespace.clone()
+                    phase: .Claiming
+                    target_ownership: req.destination.ownership.clone()
+                }
+                match create_fresh_restore_journal_with_lock(dest_lock, fresh_claiming_j)? {
+                    .Created { .. } => ()
+                    .AlreadyExists { existing_operation_id } => {
+                        fail btm.core.AdapterError.PreconditionFailed {
+                            reason: "competing or unreconciled fresh restore journal '$existing_operation_id' already exists for '$dest_id'"
+                        }
+                    }
+                }
+
                 // Atomically claim `<dest_ns>:__btm_owner__` (`SET ... NX`) AND register `dest_prefix`
                 // in the server-side managed namespace registry via Lua EVAL, refusing any ancestor
                 // or descendant prefix overlap with active managed namespaces.
@@ -1827,12 +1860,14 @@ pub layer RedisServiceAdapter(
                 )? {
                     .Claimed => ()
                     .OwnershipLost => {
+                        let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "destination namespace has ownership_lost=true"
                         }
                     }
                     .AlreadyOwned { current_raw } => {
+                        let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
                         let winner_owner = match try std.bytes.to_str(current_raw.view_of()) {
                             .Ok(txt) => match try std.json.decode<LiveOwnershipRecord>(txt) {
                                 .Ok(rec) => rec.owner.owner_id
@@ -1847,6 +1882,7 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     .PrefixConflict { conflicting_prefix } => {
+                        let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "prefix_conflict:$conflicting_prefix"
@@ -1866,19 +1902,41 @@ pub layer RedisServiceAdapter(
                     false
                 }
                 if has_foreign_race {
-                    let _ = eval_checked_finalize_cleanup(
+                    if eval_checked_finalize_cleanup(
                         mut client,
                         dest_prefix.view_of(),
                         dest_id,
                         new_pending_bytes.view_of(),
                         .None,
                         false,
-                    )?
+                    )? is .Ok { .. } {
+                        let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                    }
                     return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                         destination_identity: dest_id.clone()
                         current_owner_id: "foreign_unowned"
                         reason: "foreign keys appeared concurrently under destination namespace during atomic claim"
                     }
+                }
+
+                // Foreign-race check passed: durably advance fresh-restore journal to `WritingKeys`
+                // BEFORE writing any user keys.
+                let fresh_writing_j = FreshRestoreJournalRecord {
+                    phase: .WritingKeys
+                    ..fresh_claiming_j
+                }
+                if (try advance_fresh_restore_journal_with_lock(dest_lock, operation_id, fresh_writing_j)) is .Err(adv_err) {
+                    if (try eval_checked_finalize_cleanup(
+                        mut client,
+                        dest_prefix.view_of(),
+                        dest_id,
+                        new_pending_bytes.view_of(),
+                        .None,
+                        false,
+                    )) is .Ok(.Ok { .. }) {
+                        let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                    }
+                    fail adv_err
                 }
 
                 let fresh_apply_res: Result<RestoreApplyResult, btm.core.AdapterError> = try {
@@ -1903,8 +1961,11 @@ pub layer RedisServiceAdapter(
                 match fresh_apply_res {
                     .Ok(.Committed { sentinel_verified }) => {
                         sentinel_ok = sentinel_verified
+                        committed_fresh_journal_op = .Some(operation_id.clone())
                     }
                     .Ok(.SimulatedCrash { written_keys }) => {
+                        // Intentionally leave durable fresh-restore journal on disk and skip
+                        // in-memory rollback so `reconcile_handoff_on_startup` proves recovery!
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "simulated_process_crash_mid_restore"
                             reason: "simulated crash after writing $written_keys key(s)"
@@ -1931,40 +1992,80 @@ pub layer RedisServiceAdapter(
                             new_pending_bytes.view_of(),
                             false,
                         )? is .Ok { .. } {
-                            let _ = eval_checked_finalize_cleanup(
+                            if eval_checked_finalize_cleanup(
                                 mut client,
                                 dest_prefix.view_of(),
                                 dest_id,
                                 new_pending_bytes.view_of(),
                                 .None,
                                 false,
-                            )?
+                            )? is .Ok { .. } {
+                                let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                            }
                         }
                         return btm.core.RestoreOutcome.SentinelMismatch { sentinel_key, reason }
                     }
                     .Err(err) => {
-                        let rb_res: Result<(), btm.core.AdapterError> = try {
+                        let rb_res: Result<bool, btm.core.AdapterError> = try {
                             if unlink_owned_namespace_keys_checked(
                                 mut client,
                                 dest_prefix.view_of(),
                                 new_pending_bytes.view_of(),
                                 false,
                             )? is .Ok { .. } {
-                                let _ = eval_checked_finalize_cleanup(
+                                if eval_checked_finalize_cleanup(
                                     mut client,
                                     dest_prefix.view_of(),
                                     dest_id,
                                     new_pending_bytes.view_of(),
                                     .None,
                                     false,
-                                )?
+                                )? is .Ok { .. } {
+                                    .Ok(true)
+                                } else {
+                                    .Ok(false)
+                                }
+                            } else {
+                                .Ok(false)
                             }
-                            .Ok(())
                         } catch { rb_err => .Err(rb_err) }
-                        if rb_res is .Err(rb_err) {
-                            fail btm.core.AdapterError.TransientFailure {
-                                operation: "restore_rollback"
-                                reason: "restore failed ($err) and atomic partial-key rollback also failed ($rb_err)"
+                        match rb_res {
+                            .Ok(true) => {
+                                let _ = clear_fresh_restore_journal_with_lock(dest_lock, operation_id)?
+                            }
+                            .Ok(false) => ()
+                            .Err(rb_err) => {
+                                // Try fresh connection fallback before leaving journal for startup recovery.
+                                let fallback_ok = if (try connect_redis(st.connection)) is .Ok(fresh_c) {
+                                    defer fresh_c.close()
+                                    if (try unlink_owned_namespace_keys_checked(
+                                        mut fresh_c,
+                                        dest_prefix.view_of(),
+                                        new_pending_bytes.view_of(),
+                                        false,
+                                    )) is .Ok(.Ok { .. }) {
+                                        (try eval_checked_finalize_cleanup(
+                                            mut fresh_c,
+                                            dest_prefix.view_of(),
+                                            dest_id,
+                                            new_pending_bytes.view_of(),
+                                            .None,
+                                            false,
+                                        )) is .Ok(.Ok { .. })
+                                    } else {
+                                        false
+                                    }
+                                } else {
+                                    false
+                                }
+                                if fallback_ok {
+                                    let _ = (try clear_fresh_restore_journal_with_lock(dest_lock, operation_id)).is_ok()
+                                } else {
+                                    fail btm.core.AdapterError.TransientFailure {
+                                        operation: "restore_rollback"
+                                        reason: "restore failed ($err) and atomic partial-key rollback also failed ($rb_err); durable fresh-restore journal preserved for startup recovery"
+                                    }
+                                }
                             }
                         }
                         fail err
@@ -2055,6 +2156,27 @@ pub layer RedisServiceAdapter(
                     }
                     .Err(adv_err) => {
                         pending_cleanup_notes.push("handoff_journal_advance_failed ($adv_err)")
+                    }
+                }
+            }
+
+            // Post-commit boundary (fresh restore): remove durable fresh-restore journal under `dest_lock`.
+            if committed_fresh_journal_op is .Some(fresh_op) {
+                let fdel_res: Result<bool, btm.core.AdapterError> = if fault is .FailPostCommitJournalDelete {
+                    .Err(btm.core.AdapterError.TransientFailure {
+                        operation: "post_commit_fresh_journal_delete_fault"
+                        reason: "injected post-commit fresh restore journal delete failure"
+                    })
+                } else {
+                    try clear_fresh_restore_journal_with_lock(dest_lock, fresh_op)
+                }
+                match fdel_res {
+                    .Ok(true) => ()
+                    .Ok(false) => {
+                        pending_cleanup_notes.push("fresh_restore_journal_delete_incomplete (preserved for inspection)")
+                    }
+                    .Err(del_err) => {
+                        pending_cleanup_notes.push("fresh_restore_journal_delete_failed ($del_err)")
                     }
                 }
             }
@@ -2410,6 +2532,7 @@ pub layer RedisServiceAdapter(
                         }
                     }
                     if has_pending_handoff_journal(st.staging_base_dir, rid)?
+                        || has_pending_fresh_restore_journal(st.staging_base_dir, rid)?
                         || has_pending_tombstone_cleanup(st.staging_base_dir, rid)?
                     {
                         let next_attempts: u32 = if tracked_meta is .Some(m) {

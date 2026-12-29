@@ -51,6 +51,72 @@ pub struct PendingTombstoneCleanupRecord {
     pub committed_ownership: btm.core.OwnershipMarker
 }
 
+/// Explicit durable crash-recovery phase for a fresh (non-handoff) Redis restore.
+@derive(Copy, Eq, Show, std.Json)
+pub enum FreshRestoreJournalPhase {
+    /// Fresh restore is about to claim or just claimed `<dest_ns>:__btm_owner__` (`SET NX`)
+    /// and has NOT yet verified absence of racing foreign keys or written any user keys.
+    /// On crash recovery, ONLY `<dest_ns>:__btm_owner__` and the registry entry are removed
+    /// (zero user/foreign keys are deleted).
+    Claiming
+    /// Foreign-race check passed and user keys are being written under `pending_operation_id`.
+    /// On crash recovery, partial user keys, marker, and registry entry are atomically rolled back.
+    WritingKeys
+}
+
+/// Self-contained durable crash-recovery journal persisted under `DestinationJournalLock`
+/// for fresh (non-handoff) restores so `SIGKILL` at ANY statement between claim and commit
+/// recovers cleanly with zero wedged `pending_commit` namespaces and zero foreign keys touched.
+@derive(Eq, Show, std.Json)
+pub struct FreshRestoreJournalRecord {
+    pub format_version: u32
+    pub operation_id: str
+    pub destination_identity: str
+    pub source_namespace: str
+    pub phase: FreshRestoreJournalPhase
+    pub target_ownership: btm.core.OwnershipMarker
+}
+
+pub fn FreshRestoreJournalRecord.validate(
+    rec: FreshRestoreJournalRecord,
+) fails { btm.core.AdapterError } {
+    if rec.format_version != HANDOFF_JOURNAL_FORMAT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "unsupported fresh restore journal format_version ${rec.format_version}"
+        }
+    }
+    if !bdev.contract.is_valid_opaque_id(rec.operation_id) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "invalid fresh restore journal operation_id '${rec.operation_id}'"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(rec.destination_identity)
+        || is_reserved_global_namespace(rec.destination_identity)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "invalid or reserved destination_identity '${rec.destination_identity}'"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(rec.source_namespace)
+        || is_reserved_global_namespace(rec.source_namespace)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "invalid or reserved source_namespace '${rec.source_namespace}'"
+        }
+    }
+    rec.target_ownership.validate()?
+    if rec.target_ownership.resource_identity != rec.destination_identity {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "target_ownership resource_identity does not match destination_identity '${rec.destination_identity}'"
+        }
+    }
+}
+
 pub fn PendingTombstoneCleanupRecord.validate(
     rec: PendingTombstoneCleanupRecord,
 ) fails { btm.core.AdapterError } {
@@ -333,6 +399,12 @@ pub fn handoff_journal_path(staging_base_dir: str, destination_identity: str) ->
     std.path.join(handoff_journal_dir(staging_base_dir), "handoff_$tag.json")
 }
 
+/// Collision-resistant durable fresh-restore journal file path for `destination_identity`.
+pub fn fresh_restore_journal_path(staging_base_dir: str, destination_identity: str) -> str {
+    let tag = destination_hash_tag(destination_identity)
+    std.path.join(handoff_journal_dir(staging_base_dir), "fresh_restore_$tag.json")
+}
+
 /// Collision-resistant pending tombstone cleanup record path for `destination_identity`.
 pub fn pending_tombstone_cleanup_path(staging_base_dir: str, destination_identity: str) -> str {
     let tag = destination_hash_tag(destination_identity)
@@ -441,6 +513,7 @@ pub linear struct DestinationJournalLock {
     pub staging_base_dir: str
     pub jdir: str
     pub jpath: str
+    pub fresh_jpath: str
     pub tombstone_cleanup_path: str
     priv lock: std.sys.Fs.Lock
 }
@@ -457,6 +530,7 @@ pub fn DestinationJournalLock.acquire(
         staging_base_dir: staging_base_dir.clone()
         jdir
         jpath: handoff_journal_path(staging_base_dir, destination_identity)
+        fresh_jpath: fresh_restore_journal_path(staging_base_dir, destination_identity)
         tombstone_cleanup_path: pending_tombstone_cleanup_path(staging_base_dir, destination_identity)
         lock
     }
@@ -469,6 +543,7 @@ pub fn DestinationJournalLock.release(move g: DestinationJournalLock) needs { st
         staging_base_dir: _,
         jdir: _,
         jpath: _,
+        fresh_jpath: _,
         tombstone_cleanup_path: _,
         lock,
     } = move g
@@ -717,6 +792,160 @@ pub fn clear_handoff_journal_owned(
     clear_handoff_journal_with_lock(guard, expected_operation_id)?
 }
 
+/// Returns true iff a pending fresh-restore journal file exists on disk for `destination_identity`.
+pub fn has_pending_fresh_restore_journal(
+    staging_base_dir: str,
+    destination_identity: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let p = fresh_restore_journal_path(staging_base_dir, destination_identity)
+    try { std.sys.Fs.exists(p)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "fresh_restore_journal_exists"
+            reason: "failed to check pending fresh restore journal: $err"
+        }
+    }
+}
+
+/// Reads and strictly validates a `FreshRestoreJournalRecord` from disk with no-symlink enforcement.
+pub fn read_fresh_restore_journal_file(
+    fpath: str,
+) -> FreshRestoreJournalRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lst = try { std.sys.Fs.lstat(fpath)? } catch {
+        err => fail btm.core.AdapterError.NotFound {
+            resource: "fresh restore journal '$fpath' unreadable: $err"
+        }
+    }
+    if lst.kind is .Symlink || !(lst.kind is .File) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal '$fpath' is a symbolic link or non-regular file"
+        }
+    }
+    let buf = try { std.sys.Fs.read_regular_bounded_nofollow(fpath, 65_536u64)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "fresh_restore_journal_read"
+            reason: "failed to read fresh restore journal '$fpath': $err"
+        }
+    }
+    let raw = buf.into_vec()
+    let text = try { std.bytes.to_str(raw.view_of())? } catch {
+        _ => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal '$fpath' is not valid UTF-8"
+        }
+    }
+    let rec = try { std.json.decode<FreshRestoreJournalRecord>(text)? } catch {
+        err => fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "failed to decode fresh restore journal JSON '$fpath': $err"
+        }
+    }
+    rec.validate()?
+    rec
+}
+
+/// Exclusively creates `<staging_base_dir>/redis_handoff_journal/fresh_restore_<hash>.json`
+/// under caller-held `guard`.
+pub fn create_fresh_restore_journal_with_lock(
+    guard: DestinationJournalLock,
+    record: FreshRestoreJournalRecord,
+) -> JournalCreateResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if record.destination_identity != guard.destination_identity {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "fresh_restore_journal.destination_identity"
+            reason: "record destination_identity does not match held DestinationJournalLock"
+        }
+    }
+    record.validate()?
+    let already_exists = try { std.sys.Fs.exists(guard.fresh_jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "fresh_restore_journal_exists_locked"
+            reason: "failed to check pending fresh restore journal under lock: $err"
+        }
+    }
+    if already_exists {
+        let existing_op = match try read_fresh_restore_journal_file(guard.fresh_jpath) {
+            .Ok(existing) => existing.operation_id
+            .Err(_) => "unreadable_existing_fresh_journal"
+        }
+        return .AlreadyExists { existing_operation_id: existing_op }
+    }
+    let bytes = std.bytes.of_str(std.json.encode(record))
+    write_journal_bytes_atomic_locked(guard.fresh_jpath, bytes.view_of())?
+    let read_back = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    if read_back != record {
+        let _ = (try remove_journal_file_locked(guard.jdir, guard.fresh_jpath)).is_ok()
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "fresh restore journal readback verification diverged before Redis claim"
+        }
+    }
+    .Created { path: guard.fresh_jpath.clone() }
+}
+
+/// Durably advances an existing fresh-restore journal under caller-held `guard` ONLY IF
+/// the on-disk `operation_id` strictly matches `expected_operation_id`.
+pub fn advance_fresh_restore_journal_with_lock(
+    guard: DestinationJournalLock,
+    expected_operation_id: str,
+    updated_record: FreshRestoreJournalRecord,
+) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    if updated_record.destination_identity != guard.destination_identity {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "fresh_restore_journal.destination_identity"
+            reason: "updated fresh restore journal destination_identity does not match held DestinationJournalLock"
+        }
+    }
+    if updated_record.operation_id != expected_operation_id {
+        fail btm.core.AdapterError.InvalidInput {
+            field: "fresh_restore_journal.operation_id"
+            reason: "updated fresh restore journal operation_id does not match expected_operation_id"
+        }
+    }
+    updated_record.validate()?
+    let existing = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    if existing.operation_id != expected_operation_id {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to overwrite fresh restore journal owned by competing operation '${existing.operation_id}'"
+        }
+    }
+    let bytes = std.bytes.of_str(std.json.encode(updated_record))
+    write_journal_bytes_atomic_locked(guard.fresh_jpath, bytes.view_of())?
+    let read_back = read_fresh_restore_journal_file(guard.fresh_jpath)?
+    if read_back != updated_record {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: "redis_fresh_restore_journal"
+            reason: "advanced fresh restore journal readback verification diverged"
+        }
+    }
+}
+
+/// Durably deletes `fresh_restore_<hash>.json` under caller-held `guard` ONLY IF the on-disk
+/// journal's `operation_id` strictly matches `expected_operation_id`.
+pub fn clear_fresh_restore_journal_with_lock(
+    guard: DestinationJournalLock,
+    expected_operation_id: str,
+) -> bool needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let exists_now = try { std.sys.Fs.exists(guard.fresh_jpath)? } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "fresh_restore_journal_clear_check"
+            reason: "failed to inspect fresh restore journal under lock: $err"
+        }
+    }
+    if !exists_now {
+        return false
+    }
+    let existing = match try read_fresh_restore_journal_file(guard.fresh_jpath) {
+        .Ok(rec) => rec
+        .Err(_) => return false
+    }
+    if existing.operation_id != expected_operation_id {
+        return false
+    }
+    remove_journal_file_locked(guard.jdir, guard.fresh_jpath)?
+    true
+}
+
 /// Durably persists a `PendingTombstoneCleanupRecord` under caller-held `guard` when post-commit
 /// `delete_cleaned_tombstone` fails, so startup reconciliation finishes removing the stale tombstone.
 pub fn write_pending_tombstone_cleanup_with_lock(
@@ -838,6 +1067,52 @@ pub fn reconcile_committed_recovery_records_for_cleanup_with_lock(
             }
             .Err(err) => return .DeferCleanup {
                 reason: "failed to delete committed handoff journal before cleanup ($err)"
+            }
+        }
+    }
+
+    let f_exists = match try std.sys.Fs.exists(guard.fresh_jpath) {
+        .Ok(b) => b
+        .Err(err) => return .DeferCleanup {
+            reason: "failed to inspect fresh restore journal before cleanup: $err"
+        }
+    }
+    if f_exists {
+        let frec = match try read_fresh_restore_journal_file(guard.fresh_jpath) {
+            .Ok(r) => r
+            .Err(err) => return .DeferCleanup {
+                reason: "unreadable or invalid fresh restore journal requires reconciliation before cleanup ($err)"
+            }
+        }
+        if fresh_restore_journal_path(guard.staging_base_dir, frec.destination_identity) != guard.fresh_jpath
+            || !frec.target_ownership.matches(committed_ownership)
+        {
+            return .DeferCleanup {
+                reason: "non-matching fresh restore journal (operation_id=${frec.operation_id}) binds destination; deferring cleanup without deleting committed ownership"
+            }
+        }
+        if fail_recovery_clear {
+            return .DeferCleanup {
+                reason: "injected failure reconciling pending committed fresh restore journal before cleanup; preserving committed ownership and journal"
+            }
+        }
+        if (try delete_cleaned_tombstone(mut client, guard.destination_identity)) is .Err(err) {
+            return .DeferCleanup {
+                reason: "failed to delete stale cleaned tombstone while reconciling committed fresh restore journal ($err)"
+            }
+        }
+        if (try clear_pending_tombstone_cleanup_with_lock(guard)) is .Err(err) {
+            return .DeferCleanup {
+                reason: "failed to clear companion pending tombstone cleanup record before cleanup ($err)"
+            }
+        }
+        match try clear_fresh_restore_journal_with_lock(guard, frec.operation_id) {
+            .Ok(true) => ()
+            .Ok(false) => return .DeferCleanup {
+                reason: "committed fresh restore journal remained on disk during cleanup reconciliation; deferring cleanup"
+            }
+            .Err(err) => return .DeferCleanup {
+                reason: "failed to delete committed fresh restore journal before cleanup ($err)"
             }
         }
     }
@@ -1067,13 +1342,19 @@ pub enum HandoffReconcileAction {
     /// Crashed mid-install: rolled back partial keys, restored prior keys + wall-clock-adjusted
     /// TTLs + prior ownership marker, and cleared the durable journal.
     RolledBackToPrior { destination_identity: str, restored_generation: u64 }
-    /// Handoff had already committed in Redis before crash or post-commit cleanup failure:
-    /// cleared any stale tombstone and removed the durable journal.
+    /// Crashed mid-fresh-restore: atomically removed partial keys (only if past Claiming),
+    /// pending owner marker, and registry entry without writing a cleaned tombstone, then cleared journal.
+    RolledBackFreshRestore { destination_identity: str }
+    /// Handoff or fresh restore had already committed in Redis before crash or post-commit cleanup
+    /// failure: cleared any stale tombstone and removed the durable journal.
     CompletedCommittedCleanup { destination_identity: str, committed_generation: u64 }
     /// Finished removing a stale cleaned tombstone recorded after a post-commit cleanup failure.
     CompletedTombstoneCleanup { destination_identity: str, committed_generation: u64 }
     /// Crashed before modifying Redis: prior namespace remained intact; cleared the journal.
     ClearedUnstartedBackup { destination_identity: str }
+    /// Crashed before claiming Redis on fresh restore (or after rollback already removed marker):
+    /// cleared the fresh-restore journal without touching any Redis keys.
+    ClearedUnstartedFreshRestore { destination_identity: str }
     /// Ownership was lost, missing `pending_operation_id`, or taken over externally: preserved
     /// Redis and journal untouched for operator inspection.
     RefusedOwnershipConflict { destination_identity: str, reason: str }
@@ -1119,10 +1400,16 @@ pub fn reconcile_handoff_on_startup_bounded(
         }
     }
     let journal_names: Vec<str> = []
+    let fresh_names: Vec<str> = []
     let tombstone_names: Vec<str> = []
     for entry in entries {
         if entry.name.starts_with("handoff_") && entry.name.ends_with(".json") && entry.name.len() > 13 {
             journal_names.push(entry.name.clone())
+        } else if entry.name.starts_with("fresh_restore_")
+            && entry.name.ends_with(".json")
+            && entry.name.len() > 19
+        {
+            fresh_names.push(entry.name.clone())
         } else if entry.name.starts_with("tombstone_cleanup_")
             && entry.name.ends_with(".json")
             && entry.name.len() > 23
@@ -1130,17 +1417,18 @@ pub fn reconcile_handoff_on_startup_bounded(
             tombstone_names.push(entry.name.clone())
         }
     }
-    if journal_names.is_empty() && tombstone_names.is_empty() {
+    if journal_names.is_empty() && fresh_names.is_empty() && tombstone_names.is_empty() {
         return []
     }
     journal_names.sort()
+    fresh_names.sort()
     tombstone_names.sort()
 
     let client = connect_redis(connection)?
     defer client.close()
     redis_ping(mut client)?
 
-    let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len() + tombstone_names.len())
+    let actions: Vec<HandoffReconcileAction> = Vec.with_capacity(journal_names.len() + fresh_names.len() + tombstone_names.len())
 
     // 1. Reconcile durable handoff journals under the per-destination exclusive POSIX flock.
     for fname in journal_names {
@@ -1291,6 +1579,136 @@ pub fn reconcile_handoff_on_startup_bounded(
                     actions.push(.RefusedOwnershipConflict {
                         destination_identity: dest_id.clone()
                         reason: "live ownership marker is missing exact pending_operation_id '${journal.operation_id}' or does not match InstallingReplacement handoff journal"
+                    })
+                }
+            }
+        }
+    }
+
+    // 1.5. Reconcile durable fresh-restore journals under the same per-destination flock.
+    for fname in fresh_names {
+        let tag = fname[14..fname.len() - 5]
+        let lock_path = std.path.join(jdir, "handoff_${tag}.lock")
+        let lock = acquire_journal_file_lock(lock_path)?
+        defer std.sys.Fs.Lock.release(move lock)
+
+        let fpath = std.path.join(jdir, fname)
+        if (try std.sys.Fs.exists(fpath)) is .Ok(false) {
+            continue
+        }
+        let frec = read_fresh_restore_journal_file(fpath)?
+        let dest_id = frec.destination_identity
+        if fresh_restore_journal_path(staging_base_dir, dest_id) != fpath {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: "redis_fresh_restore_journal"
+                reason: "fresh restore journal filename '$fname' does not match destination_identity '$dest_id'"
+            }
+        }
+        let dest_prefix = namespace_key_prefix(dest_id)
+        if has_live_ownership_lost_marker(mut client, dest_prefix.view_of())? {
+            actions.push(.RefusedOwnershipConflict {
+                destination_identity: dest_id.clone()
+                reason: "destination namespace has persisted ownership_lost marker during fresh-restore reconciliation"
+            })
+            continue
+        }
+        match read_live_ownership_snapshot(mut client, dest_prefix.view_of())? {
+            .None => {
+                // Crashed before atomic Redis claim (or after rollback already removed owner marker).
+                // Touch ZERO Redis keys (preserving any foreign keys) and clear the journal.
+                remove_journal_file_locked(jdir, fpath)?
+                actions.push(.ClearedUnstartedFreshRestore { destination_identity: dest_id.clone() })
+            }
+            .Some(.Err(_)) => {
+                actions.push(.RefusedOwnershipConflict {
+                    destination_identity: dest_id.clone()
+                    reason: "live Redis ownership marker corrupt during fresh-restore reconciliation"
+                })
+            }
+            .Some(.Ok(live_snap)) => {
+                let live_marker = live_snap.record.to_ownership_marker()
+                let pending_op_matches = match live_snap.record.pending_operation_id {
+                    .Some(op_id) => op_id == frec.operation_id
+                    .None => false
+                }
+                if !live_snap.record.pending_commit && live_marker.matches(frec.target_ownership) {
+                    delete_cleaned_tombstone(mut client, dest_id)?
+                    remove_journal_file_locked(jdir, pending_tombstone_cleanup_path(staging_base_dir, dest_id))?
+                    remove_journal_file_locked(jdir, fpath)?
+                    actions.push(.CompletedCommittedCleanup {
+                        destination_identity: dest_id.clone()
+                        committed_generation: frec.target_ownership.generation
+                    })
+                } else if live_snap.record.pending_commit
+                    && live_marker.matches(frec.target_ownership)
+                    && pending_op_matches
+                {
+                    let unlink_ok = match frec.phase {
+                        .Claiming => true
+                        .WritingKeys => {
+                            match unlink_owned_namespace_keys_checked(
+                                mut client,
+                                dest_prefix.view_of(),
+                                live_snap.raw_bytes.view_of(),
+                                false,
+                            )? {
+                                .Ok { .. } => true
+                                .OwnershipLost => {
+                                    actions.push(.RefusedOwnershipConflict {
+                                        destination_identity: dest_id.clone()
+                                        reason: "ownership_lost detected atomically during fresh-restore rollback"
+                                    })
+                                    false
+                                }
+                                .OwnershipMismatch | .PendingCommitActive => {
+                                    actions.push(.RefusedOwnershipConflict {
+                                        destination_identity: dest_id.clone()
+                                        reason: "concurrent ownership change detected during fresh-restore rollback"
+                                    })
+                                    false
+                                }
+                                .NestedNamespaceConflict { detail } => {
+                                    actions.push(.RefusedOwnershipConflict {
+                                        destination_identity: dest_id.clone()
+                                        reason: "nested namespace conflict during fresh-restore rollback: $detail"
+                                    })
+                                    false
+                                }
+                            }
+                        }
+                    }
+                    if !unlink_ok {
+                        continue
+                    }
+                    match eval_checked_finalize_cleanup(
+                        mut client,
+                        dest_prefix.view_of(),
+                        dest_id,
+                        live_snap.raw_bytes.view_of(),
+                        .None,
+                        false,
+                    )? {
+                        .Ok { .. } => {
+                            remove_journal_file_locked(jdir, fpath)?
+                            actions.push(.RolledBackFreshRestore { destination_identity: dest_id.clone() })
+                        }
+                        .OwnershipLost => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "ownership_lost detected during fresh-restore marker cleanup"
+                        })
+                        .OwnershipMismatch | .PendingCommitActive => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "concurrent ownership change detected during fresh-restore marker cleanup"
+                        })
+                        .NestedNamespaceConflict { detail } => actions.push(.RefusedOwnershipConflict {
+                            destination_identity: dest_id.clone()
+                            reason: "nested namespace conflict during fresh-restore marker cleanup: $detail"
+                        })
+                    }
+                } else {
+                    actions.push(.RefusedOwnershipConflict {
+                        destination_identity: dest_id.clone()
+                        reason: "live ownership marker missing exact pending_operation_id '${frec.operation_id}' or diverged from fresh restore journal"
                     })
                 }
             }

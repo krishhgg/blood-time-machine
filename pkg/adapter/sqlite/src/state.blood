@@ -6,6 +6,18 @@ pub const OWNERSHIP_SIDECAR_VERSION: u32 = 1
 /// Current schema version for persisted freeze-to-capture write watermark records.
 pub const FREEZE_WATERMARK_STORE_VERSION: u32 = 1
 
+/// Current schema version for durable SQLite capture staging intent journals.
+pub const CAPTURE_INTENT_VERSION: u32 = 1
+
+/// Current schema version for durable SQLite restore/handoff intent journals.
+pub const RESTORE_INTENT_VERSION: u32 = 1
+
+/// Filename suffix for durable SQLite capture staging intent journals.
+pub const CAPTURE_INTENT_SUFFIX: str = ".btm-capture-intent.json"
+
+/// Filename suffix for durable SQLite restore/handoff intent journals.
+pub const RESTORE_INTENT_SUFFIX: str = ".btm-restore-intent.json"
+
 /// Portable filesystem identity captured from `std.sys.Stat.file_id()` so ownership sidecars
 /// bind strictly to the exact `(dev, ino)` created by Blood Time Machine.
 @derive(Copy, Eq, Show, std.Json)
@@ -41,6 +53,8 @@ pub struct OwnershipSidecar {
     @std.Json(omit_empty) pub source_file_id: Option<BoundFileId> = .None
     @std.Json(omit_empty) pub source_baseline_fingerprint: Option<str> = .None
     @std.Json(omit_empty) pub owned_staging_files: Vec<OwnedStagingFile> = []
+    @std.Json(omit_empty) pub staging_dir_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub staging_sub_dir_id: Option<BoundFileId> = .None
 }
 
 pub fn OwnershipSidecar.validate(s: OwnershipSidecar) fails { btm.core.AdapterError } {
@@ -117,6 +131,195 @@ pub struct FreezeWatermarkStore {
     pub entries: Map<str, BoundFreezeWatermark>
 }
 
+/// Deterministic crash-injection points for testing startup reconciliation after abrupt
+/// process termination (`SIGKILL`) without running inline cleanup/rollback.
+@derive(Copy, Eq, Show)
+pub enum CrashPoint {
+    None
+    CaptureAfterIntentBeforeBackup
+    CaptureAfterBackupBeforeLink
+    CaptureAfterLinkBeforeMarker
+    CaptureAfterMarkerBeforeIntentRemove
+    RestoreFirstAfterTempWriteBeforeMarker
+    RestoreFirstAfterLinkBeforeFinalize
+    RestoreHandoffAfterTempWriteBeforeBackup
+    RestoreHandoffAfterMovePriorBeforePromote
+    RestoreHandoffAfterPromoteBeforeMarker
+    RestoreHandoffAfterMarkerBeforeRbkCleanup
+}
+
+/// Durable ownership-marked capture staging intent persisted BEFORE creating staging
+/// subdirectories or copying database bytes so interrupted (`SIGKILL`) captures can be
+/// safely identified and reconciled by `reconcile_on_startup` without touching foreign files.
+@derive(Eq, Show, std.Json)
+pub struct CaptureIntentJournal {
+    pub version: u32 = CAPTURE_INTENT_VERSION
+    pub ownership: btm.core.OwnershipMarker
+    pub source_identity: str
+    pub staging_dir: str
+    pub backup_dir: str
+    pub staging_dir_existed: bool = false
+    pub planned_backup_rel: str
+    pub planned_backup_path: str
+    @std.Json(omit_empty) pub staging_dir_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub backup_dir_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub temp_backup_rel: Option<str> = .None
+    @std.Json(omit_empty) pub temp_backup_path: Option<str> = .None
+    @std.Json(omit_empty) pub temp_backup_fid: Option<BoundFileId> = .None
+}
+
+pub fn CaptureIntentJournal.validate(j: CaptureIntentJournal) fails { btm.core.AdapterError } {
+    if j.version != CAPTURE_INTENT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.ownership.resource_identity.clone()
+            reason: "unsupported SQLite capture intent journal version ${j.version}"
+        }
+    }
+    j.ownership.validate()?
+    if !(j.ownership.resource_kind is .StagingDir) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.ownership.resource_identity.clone()
+            reason: "capture intent journal must have resource_kind StagingDir"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(j.source_identity) {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.ownership.resource_identity.clone()
+            reason: "capture intent journal contains invalid source_identity '${j.source_identity}'"
+        }
+    }
+    if j.staging_dir.is_empty() || j.backup_dir.is_empty() || j.planned_backup_path.is_empty() {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.ownership.resource_identity.clone()
+            reason: "capture intent journal contains empty staging path"
+        }
+    }
+    if !btm.core.is_safe_relative_artifact_path(j.planned_backup_rel)
+        || !j.planned_backup_rel.starts_with("db/sqlite_backup_")
+        || !j.planned_backup_rel.ends_with(".sqlite")
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.ownership.resource_identity.clone()
+            reason: "capture intent journal contains invalid planned_backup_rel '${j.planned_backup_rel}'"
+        }
+    }
+    if j.temp_backup_rel is .Some(trel) {
+        if !btm.core.is_safe_relative_artifact_path(trel)
+            || !trel.starts_with("db/.btm-cap-")
+            || !trel.ends_with(".tmp")
+        {
+            fail btm.core.AdapterError.CorruptArtifact {
+                artifact_id: j.ownership.resource_identity.clone()
+                reason: "capture intent journal contains invalid temp_backup_rel '$trel'"
+            }
+        }
+    }
+}
+
+/// Discriminator between first-time restore and higher-generation handoff in `RestoreIntentJournal`.
+@derive(Copy, Eq, Show, std.Json)
+@std.Json(rename_all: "snake_case")
+pub enum RestoreIntentKind {
+    FirstRestore
+    OwnershipHandoff
+}
+
+/// Durable ownership-marked restore/handoff intent persisted BEFORE writing restore temp
+/// database bytes so interrupted (`SIGKILL`) restores and handoffs can be safely reconciled
+/// by `reconcile_on_startup` with strict `(dev, ino)` identity verification.
+@derive(Eq, Show, std.Json)
+pub struct RestoreIntentJournal {
+    pub version: u32 = RESTORE_INTENT_VERSION
+    pub kind: RestoreIntentKind
+    pub source_identity: str
+    pub destination_identity: str
+    pub dest_path: str
+    pub marker_path: str
+    pub parent_dir: str
+    pub parent_dir_id: BoundFileId
+    pub new_ownership: btm.core.OwnershipMarker
+    pub tmp_path: str
+    @std.Json(omit_empty) pub tmp_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub pending_marker_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub rbk_dir: Option<str> = .None
+    @std.Json(omit_empty) pub rbk_dir_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub prior_ownership: Option<btm.core.OwnershipMarker> = .None
+    @std.Json(omit_empty) pub prior_main_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub moved_wal_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub moved_shm_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub moved_journal_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub prior_marker_fid: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub rbk_marker_fid: Option<BoundFileId> = .None
+    pub handoff_backup_started: bool = false
+    pub handoff_promote_started: bool = false
+    pub handoff_marker_committed: bool = false
+}
+
+pub fn RestoreIntentJournal.validate(j: RestoreIntentJournal) fails { btm.core.AdapterError } {
+    if j.version != RESTORE_INTENT_VERSION {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.destination_identity.clone()
+            reason: "unsupported SQLite restore intent journal version ${j.version}"
+        }
+    }
+    if !bdev.contract.is_valid_target_identity(j.source_identity)
+        || !bdev.contract.is_valid_target_identity(j.destination_identity)
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.destination_identity.clone()
+            reason: "restore intent journal contains invalid source or destination identity"
+        }
+    }
+    j.new_ownership.validate()?
+    if !(j.new_ownership.resource_kind is .SqliteClone)
+        || j.new_ownership.resource_identity != j.destination_identity
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.destination_identity.clone()
+            reason: "restore intent journal new_ownership does not match SqliteClone destination_identity"
+        }
+    }
+    if j.dest_path.is_empty()
+        || j.marker_path.is_empty()
+        || j.parent_dir.is_empty()
+        || j.tmp_path.is_empty()
+    {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.destination_identity.clone()
+            reason: "restore intent journal contains empty path"
+        }
+    }
+    let tmp_name_ok = match std.path.file_name_view_in(std.path.host_flavor(), j.tmp_path) {
+        .Some(seg) => {
+            let name = seg.to_owned()
+            name.starts_with(".btm-rst-") && name.ends_with(".tmp")
+        }
+        .None => false
+    }
+    if !tmp_name_ok {
+        fail btm.core.AdapterError.CorruptArtifact {
+            artifact_id: j.destination_identity.clone()
+            reason: "restore intent journal tmp_path '${j.tmp_path}' is not a valid .btm-rst-*.tmp path"
+        }
+    }
+    if j.prior_ownership is .Some(po) {
+        po.validate()?
+    }
+}
+
+/// Typed action reported by `AdapterState.reconcile_on_startup` / `reconcile_on_startup`.
+@derive(Eq, Show, std.Json)
+pub enum StartupReconcileAction {
+    Clean
+    InterruptedCaptureCleaned { staging_identity: str }
+    CaptureIntentFinalized { staging_identity: str }
+    InterruptedRestoreCleaned { destination_identity: str }
+    RestoreCommittedCleaned { destination_identity: str }
+    HandoffRolledBack { destination_identity: str }
+    HandoffFinalized { destination_identity: str }
+    NeedsManualInspection { resource_identity: str, reason: str }
+}
+
 /// Outcome of a kernel-enforced non-overwriting file commit (`link(2)` + unlink temp).
 @derive(Copy, Eq, Show)
 pub enum ExclusiveCommitResult {
@@ -159,6 +362,7 @@ pub struct AdapterState {
     pub fork_source_baselines: Map<str, str>
     pub staged_dirs: Map<str, str>
     pub cleaned_history: Set<str>
+    pub crash_point: CrashPoint = .None
 }
 
 /// Resolves the single canonical freeze watermark ledger path for an `AdapterConfig`.
@@ -255,6 +459,7 @@ pub fn AdapterState.new(
         fork_source_baselines: Map.new()
         staged_dirs: Map.new()
         cleaned_history: Set.new()
+        crash_point: .None
     }
 }
 
@@ -279,6 +484,121 @@ pub fn AdapterState.register_published_store_root(
 /// Returns the deterministic sidecar ownership marker path `<dest>.btm-owner.json`.
 pub fn ownership_sidecar_path(dest_path: str) -> str {
     "${dest_path}.btm-owner.json"
+}
+
+/// Returns the dedicated directory under `staging_root_dir` holding durable SQLite capture
+/// and restore/handoff operation intent journals.
+pub fn intents_root_dir(staging_root_dir: str) -> str {
+    std.path.normalize("${staging_root_dir}/.btm-sqlite-intents")
+}
+
+/// Returns the deterministic durable capture staging intent path inside `intents_root_dir`.
+pub fn capture_intent_path(staging_root_dir: str, staging_dir: str) -> str {
+    let seg = safe_identity_segment(std.path.normalize(staging_dir))
+    std.path.normalize("${intents_root_dir(staging_root_dir)}/cap_${seg}${CAPTURE_INTENT_SUFFIX}")
+}
+
+/// Returns the deterministic durable restore/handoff intent path inside `intents_root_dir`.
+pub fn restore_intent_path(staging_root_dir: str, dest_path: str) -> str {
+    let seg = safe_identity_segment(std.path.normalize(dest_path))
+    std.path.normalize("${intents_root_dir(staging_root_dir)}/rst_${seg}${RESTORE_INTENT_SUFFIX}")
+}
+
+/// Exclusively creates a brand-new durable intent journal file at `intent_path` using direct
+/// kernel `O_CREAT | O_EXCL` (`OpenHow.ReadWriteCreateNew`) without invoking `link(2)` and
+/// without touching destination directories. Returns `Some(fid)` on commit, or `None` if
+/// `intent_path` already exists.
+pub fn create_exclusive_intent_file_bound(
+    intent_path: str,
+    bytes: [u8],
+    source_db_path: str,
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm = std.path.normalize(intent_path)
+    if has_untrusted_symlink_component(norm)
+        || path_family_aliases_source_family(norm, source_db_path)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing exclusive intent creation at symlink or source-aliased path '$norm'"
+        }
+    }
+    let parent_dir = match try std.path.parent(norm) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+    if has_untrusted_symlink_component(parent_dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing exclusive intent creation inside symlink directory '$parent_dir'"
+        }
+    }
+    try {
+        std.sys.Fs.make_dir_all(parent_dir)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_intent.mkdir"
+            reason: "failed creating intent directory '$parent_dir': $err"
+        }
+    }
+    let fd = match try std.sys.Fs.open(norm, std.sys.OpenHow.ReadWriteCreateNew) {
+        .Ok(f) => move f
+        .Err(std.sys.IoError { kind: .Exists, .. }) => return .None
+        .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_intent.open"
+            reason: "failed creating intent file '$norm': $io_err"
+        }
+    }
+    let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(st) = fd_stat_res else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed stating exclusive intent file '$norm'"
+        }
+    }
+    let .Some(id) = st.file_id() else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "filesystem did not report file_id for exclusive intent file '$norm'"
+        }
+    }
+    let fid = BoundFileId { dev: id.dev, ino_low: id.low, ino_high: id.high }
+    let write_res = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    }
+    if write_res is .Err(io_err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try_remove_if_file_id(norm, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_intent.write"
+            reason: "failed writing intent file '$norm': $io_err"
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        io_err => {
+            let _ = try_remove_if_file_id(norm, fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "create_exclusive_intent.close"
+                reason: "failed closing intent file '$norm': $io_err"
+            }
+        }
+    }
+    let _ = sync_dir_best_effort(parent_dir)
+    .Some(fid)
 }
 
 /// Default freeze watermark ledger path under an adapter's staging root directory.
@@ -706,6 +1026,287 @@ pub fn stat_bound_file_id(
         ino_low: fid.low
         ino_high: fid.high
     }
+}
+
+/// Captures the exact `(dev, ino)` filesystem identity of a non-symlink directory on disk.
+pub fn stat_bound_dir_id(
+    path: str,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lst = try {
+        std.sys.Fs.lstat(path)?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed to stat directory identity for '$path': $err"
+        }
+    }
+    if !(lst.kind is .Dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "path '$path' is not a directory (refusing symlink or file)"
+        }
+    }
+    let .Some(fid) = lst.file_id() else {
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "filesystem did not report a stable file_id (dev/ino) for directory '$path'"
+        }
+    }
+    BoundFileId {
+        dev: fid.dev
+        ino_low: fid.low
+        ino_high: fid.high
+    }
+}
+
+/// Plans a unique temporary filename inside `dir` (not yet created on disk) so a durable intent
+/// journal can record its exact path BEFORE creating any directory or file.
+pub fn plan_exclusive_temp_path(
+    dir: str,
+    prefix: str,
+    salt: u64,
+    source_db_path: str,
+) -> (str, str) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_dir = std.path.normalize(dir)
+    if has_untrusted_symlink_component(norm_dir)
+        || path_family_aliases_source_family(norm_dir, source_db_path)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to plan temp file inside symbolic link or source-aliased directory '$norm_dir'"
+        }
+    }
+    for attempt in 0u64..32u64 {
+        let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+        let tag = btm.core.sha256_str_digest("btm.sqlite.plan_tmp.v1|$prefix|$pid|$seed|$salt|$attempt")
+        let token = tag[7..27]
+        let basename = ".${prefix}-${token}.tmp"
+        let candidate = std.path.normalize("${norm_dir}/$basename")
+        if has_untrusted_symlink_component(candidate)
+            || path_family_aliases_source_family(candidate, source_db_path)
+        {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "planned temp file path '$candidate' traverses a symlink or aliases live source SQLite database family"
+            }
+        }
+        if !path_present_or_dangling(candidate) {
+            return (candidate, basename)
+        }
+    }
+    fail btm.core.AdapterError.TransientFailure {
+        operation: "plan_exclusive_temp_path"
+        reason: "exhausted unique temporary path planning attempts in '$norm_dir'"
+    }
+}
+
+/// Exclusively creates a regular file at the exact pre-planned `candidate` path using
+/// `O_CREAT | O_EXCL` (`OpenHow.ReadWriteCreateNew`), captures its `(dev, ino)` directly from
+/// `stat_fd(fd)`, verifies it does not alias the live source DB, optionally writes and syncs
+/// `initial_bytes`, and closes the descriptor.
+pub fn create_exclusive_temp_file_at_exact_bound(
+    candidate: str,
+    source_db_path: str,
+    initial_bytes: Option<Vec<u8>>,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm = std.path.normalize(candidate)
+    if has_untrusted_symlink_component(norm)
+        || path_family_aliases_source_family(norm, source_db_path)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to create temp file at symlink or source-aliased path '$norm'"
+        }
+    }
+    let src_file_id: Option<std.sys.FileId> = match try std.sys.Fs.stat(source_db_path) {
+        .Ok(s) => s.file_id()
+        .Err(_) => .None
+    }
+    let fd = match try std.sys.Fs.open(norm, std.sys.OpenHow.ReadWriteCreateNew) {
+        .Ok(f) => move f
+        .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_temp_file_at_exact.open"
+            reason: "failed creating planned exclusive temp file '$norm': $io_err"
+        }
+    }
+    let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(fs) = fd_stat_res else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed stating exclusively allocated temp descriptor '$norm'"
+        }
+    }
+    let .Some(raw_fid) = fs.file_id() else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "filesystem did not report file_id for exclusive temp descriptor '$norm'"
+        }
+    }
+    if src_file_id == .Some(raw_fid) {
+        std.sys.Fs.close_quiet(move fd)
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "allocated temp descriptor aliases live source SQLite database"
+        }
+    }
+    let bound_fid = BoundFileId {
+        dev: raw_fid.dev
+        ino_low: raw_fid.low
+        ino_high: raw_fid.high
+    }
+    if initial_bytes is .Some(bytes) {
+        let write_res = try {
+            std.sys.Fs.write_all(fd, bytes)?
+            std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+        }
+        if write_res is .Err(io_err) {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try_remove_if_file_id(norm, bound_fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "create_exclusive_temp_file_at_exact.write"
+                reason: "failed writing planned exclusive temp file '$norm': $io_err"
+            }
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        io_err => {
+            let _ = try_remove_if_file_id(norm, bound_fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "create_exclusive_temp_file_at_exact.close"
+                reason: "failed closing planned exclusive temp file '$norm': $io_err"
+            }
+        }
+    }
+    bound_fid
+}
+
+/// Exclusively opens `candidate` (`O_CREAT | O_EXCL`), captures its `(dev, ino)` directly from
+/// `stat_fd(fd)`, persists `tmp_fid` into `intent_path` BEFORE writing a single payload byte,
+/// and then writes, syncs, and closes `initial_bytes` so a `SIGKILL` mid-write ALWAYS has the
+/// exact temp `(dev, ino)` recorded durably on disk.
+pub fn create_exclusive_restore_temp_bound_with_intent(
+    candidate: str,
+    source_db_path: str,
+    initial_bytes: Vec<u8>,
+    intent_path: str,
+    intent_fid: BoundFileId,
+    intent_bytes: Vec<u8>,
+    journal: RestoreIntentJournal,
+) -> (BoundFileId, BoundFileId, Vec<u8>) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm = std.path.normalize(candidate)
+    if has_untrusted_symlink_component(norm)
+        || path_family_aliases_source_family(norm, source_db_path)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing to create restore temp file at symlink or source-aliased path '$norm'"
+        }
+    }
+    let src_file_id: Option<std.sys.FileId> = match try std.sys.Fs.stat(source_db_path) {
+        .Ok(s) => s.file_id()
+        .Err(_) => .None
+    }
+    let fd = match try std.sys.Fs.open(norm, std.sys.OpenHow.ReadWriteCreateNew) {
+        .Ok(f) => move f
+        .Err(io_err) => fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_restore_temp.open"
+            reason: "failed creating exclusive restore temp file '$norm': $io_err"
+        }
+    }
+    let fd_stat_res = try std.sys.Fs.stat_fd(fd)
+    let .Ok(fs) = fd_stat_res else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "failed stating exclusive restore temp descriptor '$norm'"
+        }
+    }
+    let .Some(raw_fid) = fs.file_id() else {
+        std.sys.Fs.close_quiet(move fd)
+        if !is_symlink_path(norm) {
+            match try std.sys.Fs.remove(norm) {
+                .Ok(_) => ()
+                .Err(_) => ()
+            }
+        }
+        fail btm.core.AdapterError.Unavailable {
+            provider: "sqlite"
+            reason: "filesystem did not report file_id for exclusive restore temp descriptor '$norm'"
+        }
+    }
+    if src_file_id == .Some(raw_fid) {
+        std.sys.Fs.close_quiet(move fd)
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "allocated restore temp descriptor aliases live source SQLite database"
+        }
+    }
+    let bound_fid = BoundFileId {
+        dev: raw_fid.dev
+        ino_low: raw_fid.low
+        ino_high: raw_fid.high
+    }
+
+    // Durably persist `tmp_fid` into `intent_path` BEFORE writing ANY database payload bytes!
+    let bound_journal = RestoreIntentJournal {
+        tmp_fid: .Some(bound_fid)
+        ..journal.clone()
+    }
+    let updated_bytes = std.bytes.of_str(std.json.encode(bound_journal))
+    let updated_fid = match try replace_bound_file_atomic(
+        intent_path,
+        source_db_path,
+        intent_fid,
+        intent_bytes,
+        updated_bytes,
+    ) {
+        .Ok(fid) => fid
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            let _ = try_remove_if_file_id(norm, bound_fid)
+            fail err.clone()
+        }
+    }
+
+    let write_res = try {
+        std.sys.Fs.write_all(fd, initial_bytes)?
+        std.sys.Fs.sync(fd, std.os.SyncMode.Ordered)?
+    }
+    if write_res is .Err(io_err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try_remove_if_file_id(norm, bound_fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_restore_temp.write"
+            reason: "failed writing exclusive restore temp file '$norm': $io_err"
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        io_err => {
+            let _ = try_remove_if_file_id(norm, bound_fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "create_exclusive_restore_temp.close"
+                reason: "failed closing exclusive restore temp file '$norm': $io_err"
+            }
+        }
+    }
+    (bound_fid, updated_fid, updated_bytes)
 }
 
 /// Exclusively creates a brand-new regular file at `dest_path` using kernel `O_CREAT | O_EXCL`
@@ -1573,4 +2174,15 @@ pub fn try_remove_empty_dir(path: str) -> bool needs { std.sys.Fs } {
         .Ok(_) => true
         .Err(_) => false
     }
+}
+
+/// Remove an empty directory ONLY if its live `(dev, ino)` directory identity matches `expected_dir_id`.
+pub fn try_remove_empty_dir_bound(path: str, expected_dir_id: BoundFileId) -> bool needs { std.sys.Fs } {
+    if is_symlink_path(path) {
+        return false
+    }
+    if (try stat_bound_dir_id(path)) != .Ok(expected_dir_id) {
+        return false
+    }
+    try_remove_empty_dir(path)
 }

@@ -784,16 +784,1258 @@ priv fn open_owned_temp(path: str, fid: BoundFileId) -> btm.adapter.sqlite_ffi.S
 priv fn cleanup_failed_capture_staging(
     tmp_backup_path: str,
     tmp_backup_fid: Option<BoundFileId>,
+    backup_path: str,
     backup_dir: str,
+    backup_dir_id: Option<BoundFileId>,
     staging_dir: str,
+    staging_dir_id: Option<BoundFileId>,
     staging_dir_existed: bool,
+    intent_path: str,
+    intent_bound: Option<(BoundFileId, Vec<u8>)>,
 ) needs { std.sys.Fs } {
     if tmp_backup_fid is .Some(fid) {
-        let _ = try_remove_if_file_id(tmp_backup_path, fid)
+        if !tmp_backup_path.is_empty() {
+            let _ = try_remove_if_file_id(tmp_backup_path, fid)
+        }
+        if !backup_path.is_empty() {
+            let _ = try_remove_if_file_id(backup_path, fid)
+        }
     }
-    let _ = try_remove_empty_dir(backup_dir)
+    if backup_dir_id is .Some(bdid) {
+        let _ = try_remove_empty_dir_bound(backup_dir, bdid)
+    } else {
+        let _ = try_remove_empty_dir(backup_dir)
+    }
     if !staging_dir_existed {
-        let _ = try_remove_empty_dir(staging_dir)
+        if staging_dir_id is .Some(sdid) {
+            let _ = try_remove_empty_dir_bound(staging_dir, sdid)
+        } else {
+            let _ = try_remove_empty_dir(staging_dir)
+        }
+    }
+    // Remove our capture intent ONLY if no owned temp/backup inode remains on disk!
+    let own_file_remains = if tmp_backup_fid is .Some(fid) {
+        (!tmp_backup_path.is_empty() && (try stat_bound_file_id(tmp_backup_path)) == .Ok(fid))
+            || (!backup_path.is_empty() && (try stat_bound_file_id(backup_path)) == .Ok(fid))
+    } else {
+        false
+    }
+    if !own_file_remains {
+        if intent_bound is .Some((ifid, ibytes)) && !intent_path.is_empty() {
+            let _ = remove_matching_marker(intent_path, ifid, ibytes)
+            if (try std.path.parent(intent_path)) is .Ok(idir) && !idir.is_empty() {
+                let _ = try_remove_empty_dir(idir)
+            }
+        }
+    }
+}
+
+priv fn remove_intent_and_prune_dir(
+    intent_path: str,
+    intent_fid: BoundFileId,
+    intent_bytes: Vec<u8>,
+) -> bool needs { std.sys.Fs } {
+    let ok = remove_matching_marker(intent_path, intent_fid, intent_bytes)
+    if ok {
+        if (try std.path.parent(intent_path)) is .Ok(idir) && !idir.is_empty() {
+            let _ = sync_dir_best_effort(idir)
+            let _ = try_remove_empty_dir(idir)
+        }
+    }
+    ok
+}
+
+priv fn cleanup_restore_temp_and_intent(
+    tmp_path: str,
+    tmp_fid: BoundFileId,
+    intent_path: str,
+    intent_fid: BoundFileId,
+    intent_bytes: Vec<u8>,
+) needs { std.sys.Fs } {
+    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+    let still_ours = (try stat_bound_file_id(tmp_path)) == .Ok(tmp_fid)
+    if !still_ours {
+        let _ = remove_intent_and_prune_dir(intent_path, intent_fid, intent_bytes)
+    }
+}
+
+priv fn read_any_marker_snapshot(path: str) -> Option<MarkerSnapshot> needs { std.sys.Fs } {
+    if has_untrusted_symlink_component(path) { return .None }
+    let .Ok(fid) = try stat_bound_file_id(path) else { return .None }
+    let text: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(raw) = text else { return .None }
+    let .Ok(sc) = try decode_ownership_sidecar(path, raw) else { return .None }
+    let bytes = std.bytes.of_str(raw)
+    if !marker_matches(path, fid, bytes) {
+        return .None
+    }
+    .Some(MarkerSnapshot { fid, bytes, sidecar: sc })
+}
+
+priv fn probe_interrupted_sqlite_not_busy(
+    path: str,
+) -> Result<(), str> needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let lst = match try std.sys.Fs.lstat(path) {
+        .Ok(s) => s
+        .Err(std.sys.IoError { kind: .NotFound, .. }) => return .Ok(())
+        .Err(err) => return .Err("failed stating '$path' before interrupted cleanup: $err")
+    }
+    if !(lst.kind is .File) {
+        return .Err("path '$path' is not a regular file")
+    }
+    if lst.len == 0 {
+        return .Ok(())
+    }
+    match btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(path, 0i32) {
+        .Idle | .Corrupt { .. } | .NotFound { .. } => .Ok(())
+        .ActiveWriter { detail, .. } => {
+            // A real OS `SIGKILL` mid-backup leaves a dead hot rollback `-journal` on our own
+            // disposable temp file. Distinguish a dead hot journal from a live writer by trying a
+            // zero-timeout `BEGIN EXCLUSIVE` on a separate ReadWrite connection: a live reader or
+            // writer still fails with `Busy`, whereas a dead `SIGKILL` journal succeeds (or reports
+            // `Corrupt` if truncated), proving zero active processes hold locks on the temp file.
+            if detail.contains("hot rollback journal") {
+                let probe_rw = try {
+                    let conn = btm.adapter.sqlite_ffi.SqliteEngine.open(path, .ReadWrite, 0i32)?
+                    defer btm.adapter.sqlite_ffi.SqliteEngine.close_quiet(move conn)
+                    btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(
+                        conn,
+                        "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE; ROLLBACK;",
+                    )?
+                }
+                match probe_rw {
+                    .Ok(_) | .Err(.Corrupt { .. }) | .Err(.NotFound { .. }) => .Ok(())
+                    .Err(.Busy { detail: busy_d, .. }) => .Err("SQLite file '$path' is actively open by another connection: $busy_d")
+                    .Err(err) => .Err("exclusive-access verification failed on hot-journal temp file '$path': $err")
+                }
+            } else {
+                .Err("SQLite file '$path' is actively open by another connection: $detail")
+            }
+        }
+        .Error { detail, .. } => .Err("exclusive-access probe failed for '$path': $detail")
+    }
+}
+
+priv fn remove_verified_temp_companions(
+    base_path: str,
+    source_db_path: str,
+) -> Result<(), str> needs { std.sys.Fs } {
+    for suffix in ["-journal", "-wal", "-shm"] {
+        let comp = "$base_path$suffix"
+        if has_untrusted_symlink_component(comp)
+            || path_family_aliases_source_family(comp, source_db_path)
+        {
+            return .Err("companion '$comp' traverses a symlink or aliases source SQLite family")
+        }
+        match try std.sys.Fs.lstat(comp) {
+            .Err(std.sys.IoError { kind: .NotFound, .. }) => ()
+            .Err(err) => return .Err("failed stating companion '$comp': $err")
+            .Ok(st) => {
+                if !(st.kind is .File) || st.nlink > 1 {
+                    return .Err("companion '$comp' is not a single-linked regular file; refusing deletion")
+                }
+                let .Some(raw_fid) = st.file_id() else {
+                    return .Err("filesystem did not report file_id for companion '$comp'")
+                }
+                let cfid = BoundFileId { dev: raw_fid.dev, ino_low: raw_fid.low, ino_high: raw_fid.high }
+                match remove_if_file_id_strict(comp, cfid) {
+                    .Removed | .AlreadyAbsent => ()
+                    .InodeMismatch { detail } | .IoFailed { detail } => {
+                        return .Err("failed removing companion '$comp': $detail")
+                    }
+                }
+            }
+        }
+    }
+    .Ok(())
+}
+
+priv fn file_basename_owned(path: str) -> Option<str> {
+    match std.path.file_name_view_in(std.path.host_flavor(), path) {
+        .Some(seg) if !seg.is_empty() => .Some(seg.to_owned())
+        _ => .None
+    }
+}
+
+priv fn reconcile_single_capture_intent(
+    st: AdapterState,
+    intent_path: str,
+    scan_dir: str,
+) -> Option<StartupReconcileAction> needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    if has_untrusted_symlink_component(intent_path)
+        || path_family_aliases_source_family(intent_path, st.source_db_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "capture intent journal '$intent_path' traverses a symlink or aliases source SQLite family"
+        })
+    }
+    let .Ok(intent_fid) = try stat_bound_file_id(intent_path) else {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "capture intent journal '$intent_path' is not a readable regular file"
+        })
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(intent_path)
+    let .Some(raw) = raw_opt else {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "failed reading capture intent journal '$intent_path'"
+        })
+    }
+    let intent_bytes = std.bytes.of_str(raw)
+    if !file_matches_bound(intent_path, intent_fid, intent_bytes) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "capture intent journal '$intent_path' changed during read"
+        })
+    }
+    let intent = match try std.json.decode<CaptureIntentJournal>(raw) {
+        .Ok(j) => j
+        .Err(err) => {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: intent_path.clone()
+                reason: "corrupt capture intent journal '$intent_path': $err"
+            })
+        }
+    }
+    if (try intent.validate()) is .Err(err) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "invalid capture intent journal '$intent_path': $err"
+        })
+    }
+    // Skip capture intents belonging to a different SQLite source sharing the same staging root.
+    if intent.source_identity != st.source_identity {
+        return .None
+    }
+
+    let rid = intent.ownership.resource_identity.clone()
+    let staging_dir = std.path.normalize(intent.staging_dir)
+    let backup_dir = std.path.normalize(intent.backup_dir)
+    let planned_backup = std.path.normalize(intent.planned_backup_path)
+    let stage_marker_path = ownership_sidecar_path(staging_dir)
+    if std.path.normalize(capture_intent_path(st.staging_root_dir, staging_dir)) != std.path.normalize(intent_path) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "capture intent path '$intent_path' does not match recorded staging_dir '$staging_dir'"
+        })
+    }
+    if has_untrusted_symlink_component(staging_dir)
+        || has_untrusted_symlink_component(backup_dir)
+        || has_untrusted_symlink_component(planned_backup)
+        || has_untrusted_symlink_component(stage_marker_path)
+        || path_family_aliases_source_family(staging_dir, st.source_db_path)
+        || path_family_aliases_source_family(backup_dir, st.source_db_path)
+        || path_family_aliases_source_family(planned_backup, st.source_db_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "capture intent paths traverse a symlink or alias source SQLite database family; preserving intact"
+        })
+    }
+    if intent.temp_backup_path is .Some(tp) {
+        let norm_tp = std.path.normalize(tp)
+        if has_untrusted_symlink_component(norm_tp)
+            || path_family_aliases_source_family(norm_tp, st.source_db_path)
+        {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "capture intent temp_backup_path '$norm_tp' traverses a symlink or aliases source DB family; preserving intact"
+            })
+        }
+    }
+
+    // Case 1: Capture ALREADY committed `<staging_dir>.btm-owner.json` before crash!
+    // Preserve the committed staged backup; only remove any lingering temp link (if same inode) and the intent journal.
+    if path_present_or_dangling(stage_marker_path) {
+        let .Some(ms) = read_active_marker(stage_marker_path) else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "staging ownership marker '$stage_marker_path' is unreadable, pending, or ownership_lost alongside capture intent; preserving intact"
+            })
+        }
+        let committed_matches = ms.sidecar.ownership.matches(intent.ownership)
+            && intent.temp_backup_fid is .Some(tfid)
+            && ms.sidecar.owned_staging_files.len() == 1
+            && ms.sidecar.owned_staging_files[0].relative_path == intent.planned_backup_rel
+            && ms.sidecar.owned_staging_files[0].file_id == tfid
+            && (try stat_bound_file_id(planned_backup)) == .Ok(tfid)
+        if !committed_matches {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "staging ownership marker '$stage_marker_path' does not match capture intent; refusing modification"
+            })
+        }
+        if intent.temp_backup_path is .Some(tp) && intent.temp_backup_fid is .Some(tfid) {
+            let norm_tp = std.path.normalize(tp)
+            if norm_tp != planned_backup && (try stat_bound_file_id(norm_tp)) == .Ok(tfid) {
+                let _ = remove_if_file_id_strict(norm_tp, tfid)
+            }
+        }
+        if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "capture intent '$intent_path' drifted before removal"
+            })
+        }
+        let _ = sync_dir_best_effort(scan_dir)
+        return .Some(StartupReconcileAction.CaptureIntentFinalized { staging_identity: rid })
+    }
+
+    // Case 2: Capture was interrupted BEFORE committing `<staging_dir>.btm-owner.json`.
+    // Verify exact `(dev, ino)` directory and file identities before removing a single byte!
+    let staging_present = match try probe_path_exists_strict(staging_dir) {
+        .Ok(b) => b
+        .Err(err) => {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "strict probe failed on staging_dir '$staging_dir': $err"
+            })
+        }
+    }
+    if staging_present {
+        let .Ok(live_sdir_id) = try stat_bound_dir_id(staging_dir) else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "staging_dir '$staging_dir' is not a regular directory; preserving intact"
+            })
+        }
+        if intent.staging_dir_id is .Some(exp_sdir_id) && live_sdir_id != exp_sdir_id {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "staging_dir '$staging_dir' (dev, ino) drifted from recorded capture intent; preserving foreign directory"
+            })
+        }
+        let .Ok(top_entries) = try std.sys.Fs.list(staging_dir) else {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: rid
+                reason: "failed listing staging_dir '$staging_dir'; preserving intact"
+            })
+        }
+        for ent in top_entries {
+            if ent.name != "db" {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "unexpected foreign entry '${ent.name}' inside interrupted staging_dir '$staging_dir'; preserving all files"
+                })
+            }
+        }
+
+        let bdir_present = match try probe_path_exists_strict(backup_dir) {
+            .Ok(b) => b
+            .Err(err) => {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "strict probe failed on backup_dir '$backup_dir': $err"
+                })
+            }
+        }
+        if bdir_present {
+            let .Ok(live_bdir_id) = try stat_bound_dir_id(backup_dir) else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "backup_dir '$backup_dir' is not a regular directory; preserving intact"
+                })
+            }
+            if intent.backup_dir_id is .Some(exp_bdir_id) && live_bdir_id != exp_bdir_id {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "backup_dir '$backup_dir' (dev, ino) drifted from recorded capture intent; preserving foreign directory"
+                })
+            }
+            let .Ok(db_entries) = try std.sys.Fs.list(backup_dir) else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "failed listing backup_dir '$backup_dir'; preserving intact"
+                })
+            }
+            let tmp_name_opt: Option<str> = match intent.temp_backup_path {
+                .Some(tp) => file_basename_owned(tp)
+                .None => .None
+            }
+            let bak_name_opt = file_basename_owned(planned_backup)
+
+            let verified_files: Vec<(str, BoundFileId)> = []
+            let companion_files: Vec<(str, BoundFileId)> = []
+            for ent in db_entries {
+                let full = std.path.normalize("${backup_dir}/${ent.name}")
+                if has_untrusted_symlink_component(full)
+                    || path_family_aliases_source_family(full, st.source_db_path)
+                {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "entry '$full' traverses a symlink or aliases source DB family; preserving intact"
+                    })
+                }
+                let is_tmp = tmp_name_opt == .Some(ent.name.clone())
+                let is_bak = bak_name_opt == .Some(ent.name.clone())
+                let is_tmp_comp = if tmp_name_opt is .Some(tn) && intent.temp_backup_fid.is_some() {
+                    ent.name == "${tn}-journal" || ent.name == "${tn}-wal" || ent.name == "${tn}-shm"
+                } else {
+                    false
+                }
+                if !is_tmp && !is_bak && !is_tmp_comp {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "unexpected foreign file '${ent.name}' inside interrupted backup_dir '$backup_dir'; preserving all files"
+                    })
+                }
+                let .Ok(live_fid) = try stat_bound_file_id(full) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "entry '$full' inside backup_dir is not a regular file; preserving intact"
+                    })
+                }
+                if is_tmp {
+                    if intent.temp_backup_fid is .Some(exp_fid) {
+                        if live_fid != exp_fid {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "staged temp file '$full' (dev, ino) drifted from recorded capture intent; preserving foreign replacement"
+                            })
+                        }
+                    } else {
+                        // Crash occurred strictly between O_CREAT|O_EXCL and binding fid (0 bytes written).
+                        let .Ok(lst) = try std.sys.Fs.lstat(full) else {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "failed lstat on pre-bound temp file '$full'; preserving intact"
+                            })
+                        }
+                        if lst.len != 0 || lst.nlink != 1 {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "pre-bound temp file '$full' is non-empty or multi-linked without recorded fid; preserving intact"
+                            })
+                        }
+                    }
+                    verified_files.push((full, live_fid))
+                } else if is_bak {
+                    let .Some(exp_fid) = intent.temp_backup_fid else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "planned backup '$full' exists without recorded temp_backup_fid; preserving intact"
+                        })
+                    }
+                    if live_fid != exp_fid {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "planned backup '$full' (dev, ino) does not match recorded temp_backup_fid; preserving foreign file"
+                        })
+                    }
+                    verified_files.push((full, live_fid))
+                } else {
+                    // SQLite rollback/WAL companion for our verified temp DB file.
+                    let .Ok(lst) = try std.sys.Fs.lstat(full) else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "failed lstat on temp companion '$full'; preserving intact"
+                        })
+                    }
+                    if lst.nlink != 1 {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "temp companion '$full' has nlink=${lst.nlink}; preserving intact"
+                        })
+                    }
+                    companion_files.push((full, live_fid))
+                }
+            }
+
+            // Probe exclusive access AFTER validating and statting all entries (because verifying
+            // a dead hot `-journal` via `BEGIN EXCLUSIVE; ROLLBACK;` may remove the `-journal` file).
+            for (full, _) in verified_files {
+                if probe_interrupted_sqlite_not_busy(full) is .Err(reason) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason
+                    })
+                }
+            }
+
+            // Re-verify intent file hasn't drifted before deleting any verified entry.
+            if !file_matches_bound(intent_path, intent_fid, intent_bytes) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "capture intent '$intent_path' changed during verification; preserving staging files"
+                })
+            }
+            for (full, fid) in verified_files {
+                match remove_if_file_id_strict(full, fid) {
+                    .Removed | .AlreadyAbsent => ()
+                    .InodeMismatch { detail } | .IoFailed { detail } => {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "failed verified removal of interrupted capture file '$full': $detail"
+                        })
+                    }
+                }
+            }
+            for (full, fid) in companion_files {
+                match remove_if_file_id_strict(full, fid) {
+                    .Removed | .AlreadyAbsent => ()
+                    .InodeMismatch { detail } | .IoFailed { detail } => {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "failed verified removal of interrupted capture companion '$full': $detail"
+                        })
+                    }
+                }
+            }
+            let bdir_removed = if intent.backup_dir_id is .Some(exp_bdir_id) {
+                try_remove_empty_dir_bound(backup_dir, exp_bdir_id)
+            } else {
+                try_remove_empty_dir(backup_dir)
+            }
+            if !bdir_removed {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "failed removing verified empty backup_dir '$backup_dir'"
+                })
+            }
+        }
+
+        if !intent.staging_dir_existed {
+            let sdir_removed = if intent.staging_dir_id is .Some(exp_sdir_id) {
+                try_remove_empty_dir_bound(staging_dir, exp_sdir_id)
+            } else {
+                try_remove_empty_dir(staging_dir)
+            }
+            if !sdir_removed {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "failed removing verified empty staging_dir '$staging_dir'"
+                })
+            }
+        }
+    }
+
+    if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "capture intent '$intent_path' drifted before removal"
+        })
+    }
+    let _ = sync_dir_best_effort(scan_dir)
+    .Some(StartupReconcileAction.InterruptedCaptureCleaned { staging_identity: rid })
+}
+
+priv fn remove_verified_restore_tmp(
+    tmp_path: str,
+    tmp_fid_opt: Option<BoundFileId>,
+    source_db_path: str,
+) -> Result<(), str> needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    let norm = std.path.normalize(tmp_path)
+    if has_untrusted_symlink_component(norm)
+        || path_family_aliases_source_family(norm, source_db_path)
+    {
+        return .Err("restore temp path '$norm' traverses a symlink or aliases source DB family")
+    }
+    match try probe_path_exists_strict(norm) {
+        .Ok(false) => return .Ok(())
+        .Ok(true) => ()
+        .Err(err) => return .Err("strict probe failed on restore temp '$norm': $err")
+    }
+    let live_fid = match try stat_bound_file_id(norm) {
+        .Ok(f) => f
+        .Err(err) => return .Err("restore temp '$norm' is not a regular file: $err")
+    }
+    if tmp_fid_opt is .Some(exp_fid) {
+        if live_fid != exp_fid {
+            return .Err("restore temp '$norm' (dev, ino) drifted from recorded intent; preserving foreign file")
+        }
+    } else {
+        let .Ok(lst) = try std.sys.Fs.lstat(norm) else {
+            return .Err("failed lstat on pre-bound restore temp '$norm'")
+        }
+        if lst.len != 0 || lst.nlink != 1 {
+            return .Err("pre-bound restore temp '$norm' is non-empty or multi-linked without recorded fid; preserving intact")
+        }
+    }
+    probe_interrupted_sqlite_not_busy(norm)?
+    match remove_if_file_id_strict(norm, live_fid) {
+        .Removed | .AlreadyAbsent => ()
+        .InodeMismatch { detail } | .IoFailed { detail } => {
+            return .Err("failed verified removal of restore temp '$norm': $detail")
+        }
+    }
+    remove_verified_temp_companions(norm, source_db_path)?
+    .Ok(())
+}
+
+priv fn reconcile_single_restore_intent(
+    st: AdapterState,
+    intent_path: str,
+    scan_dir: str,
+) -> Option<StartupReconcileAction> needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine } {
+    if has_untrusted_symlink_component(intent_path)
+        || path_family_aliases_source_family(intent_path, st.source_db_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "restore intent journal '$intent_path' traverses a symlink or aliases source SQLite family"
+        })
+    }
+    let .Ok(intent_fid) = try stat_bound_file_id(intent_path) else {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "restore intent journal '$intent_path' is not a readable regular file"
+        })
+    }
+    let raw_opt: Option<str> = try std.sys.Fs.read_text(intent_path)
+    let .Some(raw) = raw_opt else {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "failed reading restore intent journal '$intent_path'"
+        })
+    }
+    let intent_bytes = std.bytes.of_str(raw)
+    if !file_matches_bound(intent_path, intent_fid, intent_bytes) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "restore intent journal '$intent_path' changed during read"
+        })
+    }
+    let j = match try std.json.decode<RestoreIntentJournal>(raw) {
+        .Ok(v) => v
+        .Err(err) => {
+            return .Some(StartupReconcileAction.NeedsManualInspection {
+                resource_identity: intent_path.clone()
+                reason: "corrupt restore intent journal '$intent_path': $err"
+            })
+        }
+    }
+    if (try j.validate()) is .Err(err) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: intent_path.clone()
+            reason: "invalid restore intent journal '$intent_path': $err"
+        })
+    }
+    if j.source_identity != st.source_identity {
+        return .None
+    }
+
+    let rid = j.destination_identity.clone()
+    let dest_path = std.path.normalize(j.dest_path)
+    let marker_path = std.path.normalize(j.marker_path)
+    let parent_dir = std.path.normalize(j.parent_dir)
+    if std.path.normalize(restore_intent_path(st.staging_root_dir, dest_path)) != std.path.normalize(intent_path) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "restore intent path '$intent_path' does not match recorded dest_path '$dest_path'"
+        })
+    }
+    if has_untrusted_symlink_component(parent_dir)
+        || has_untrusted_symlink_component(dest_path)
+        || has_untrusted_symlink_component(marker_path)
+        || path_family_aliases_source_family(dest_path, st.source_db_path)
+        || path_family_aliases_source_family(marker_path, st.source_db_path)
+    {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "restore intent paths traverse a symlink or alias source SQLite database family; preserving intact"
+        })
+    }
+    if (try stat_bound_dir_id(parent_dir)) != .Ok(j.parent_dir_id) {
+        return .Some(StartupReconcileAction.NeedsManualInspection {
+            resource_identity: rid
+            reason: "restore parent directory '$parent_dir' (dev, ino) drifted from recorded intent; preserving intact"
+        })
+    }
+
+    match j.kind {
+        .FirstRestore => {
+            let marker_present = match try probe_path_exists_strict(marker_path) {
+                .Ok(b) => b
+                .Err(err) => {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "strict probe failed on marker '$marker_path': $err"
+                    })
+                }
+            }
+            if marker_present {
+                let .Some(ms) = read_any_marker_snapshot(marker_path) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "marker '$marker_path' is unreadable or invalid alongside first-restore intent; preserving intact"
+                    })
+                }
+                if ms.sidecar.ownership_lost {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "marker '$marker_path' has ownership_lost=true; preserving fork and marker for operator reclaim"
+                    })
+                }
+                if !ms.sidecar.ownership.matches(j.new_ownership) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "marker '$marker_path' belongs to a different owner/generation than restore intent; preserving intact"
+                    })
+                }
+                if !ms.sidecar.pending_commit {
+                    // Restore ALREADY committed before crash! Verify dest_path matches tmp_fid and remove only lingering tmp + intent.
+                    let .Some(exp_fid) = j.tmp_fid else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "committed marker '$marker_path' exists without recorded tmp_fid in intent; preserving intact"
+                        })
+                    }
+                    if ms.sidecar.file_id != .Some(exp_fid)
+                        || (try stat_bound_file_id(dest_path)) != .Ok(exp_fid)
+                    {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "committed fork '$dest_path' does not match recorded tmp_fid; preserving intact"
+                        })
+                    }
+                    if (try stat_bound_file_id(j.tmp_path)) == .Ok(exp_fid) {
+                        let _ = remove_if_file_id_strict(j.tmp_path, exp_fid)
+                    }
+                    if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "restore intent '$intent_path' drifted before removal"
+                        })
+                    }
+                    let _ = sync_dir_best_effort(scan_dir)
+                    return .Some(StartupReconcileAction.RestoreCommittedCleaned { destination_identity: rid })
+                }
+
+                // Pending first-restore marker (`pending_commit == true`): verify marker fid if recorded,
+                // then clean ONLY verified `tmp_fid` at `dest_path` and `tmp_path`, then pending marker + intent.
+                if j.pending_marker_fid is .Some(exp_mfid) && ms.fid != exp_mfid {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "pending marker '$marker_path' (dev, ino) drifted from recorded intent; preserving intact"
+                    })
+                }
+                let dest_present = match try probe_path_exists_strict(dest_path) {
+                    .Ok(b) => b
+                    .Err(err) => {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "strict probe failed on dest_path '$dest_path': $err"
+                        })
+                    }
+                }
+                if dest_present {
+                    let .Some(exp_fid) = j.tmp_fid else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "dest_path '$dest_path' exists while restore intent has no recorded tmp_fid; preserving foreign file"
+                        })
+                    }
+                    if (try stat_bound_file_id(dest_path)) != .Ok(exp_fid) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "dest_path '$dest_path' (dev, ino) does not match recorded tmp_fid; preserving foreign file"
+                        })
+                    }
+                    if probe_interrupted_sqlite_not_busy(dest_path) is .Err(reason) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason
+                        })
+                    }
+                    match remove_if_file_id_strict(dest_path, exp_fid) {
+                        .Removed | .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "failed verified removal of interrupted dest '$dest_path': $detail"
+                            })
+                        }
+                    }
+                    if remove_verified_temp_companions(dest_path, st.source_db_path) is .Err(reason) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason
+                        })
+                    }
+                }
+                if remove_verified_restore_tmp(j.tmp_path, j.tmp_fid, st.source_db_path) is .Err(reason) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason
+                    })
+                }
+                if !remove_matching_marker(marker_path, ms.fid, ms.bytes) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "pending marker '$marker_path' drifted before removal"
+                    })
+                }
+                if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "restore intent '$intent_path' drifted before removal"
+                    })
+                }
+                let _ = sync_dir_best_effort(scan_dir)
+                return .Some(StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: rid })
+            }
+
+            // Marker was never created -> dest_path was never published by us (NEVER touch dest_path!).
+            if remove_verified_restore_tmp(j.tmp_path, j.tmp_fid, st.source_db_path) is .Err(reason) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason
+                })
+            }
+            if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "restore intent '$intent_path' drifted before removal"
+                })
+            }
+            let _ = sync_dir_best_effort(scan_dir)
+            .Some(StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: rid })
+        }
+
+        .OwnershipHandoff => {
+            // Subcase A: Prior fork was NEVER moved aside -> only clean verified tmp_path + intent!
+            if !j.handoff_backup_started {
+                if remove_verified_restore_tmp(j.tmp_path, j.tmp_fid, st.source_db_path) is .Err(reason) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason
+                    })
+                }
+                if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "handoff intent '$intent_path' drifted before removal"
+                    })
+                }
+                let _ = sync_dir_best_effort(scan_dir)
+                return .Some(StartupReconcileAction.InterruptedRestoreCleaned { destination_identity: rid })
+            }
+
+            let .Some(rbk_dir_raw) = j.rbk_dir else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff intent has handoff_backup_started=true without rbk_dir; preserving intact"
+                })
+            }
+            let rbk_dir = std.path.normalize(rbk_dir_raw)
+            if has_untrusted_symlink_component(rbk_dir)
+                || path_family_aliases_source_family(rbk_dir, st.source_db_path)
+            {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff rollback dir '$rbk_dir' traverses a symlink or aliases source DB family"
+                })
+            }
+
+            let .Some(ms) = read_any_marker_snapshot(marker_path) else {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff marker '$marker_path' is missing or unreadable; preserving rollback dir '$rbk_dir'"
+                })
+            }
+            if ms.sidecar.ownership_lost {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff marker '$marker_path' has ownership_lost=true; preserving target and rollback dir '$rbk_dir'"
+                })
+            }
+
+            let new_committed = !ms.sidecar.pending_commit
+                && ms.sidecar.ownership.matches(j.new_ownership)
+                && j.tmp_fid.is_some()
+                && ms.sidecar.file_id == j.tmp_fid
+
+            // Subcase B: New ownership marker ALREADY committed -> finalize by verifying dest & cleaning rbk_dir + lingering tmp!
+            if new_committed {
+                let .Some(new_fid) = j.tmp_fid else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "handoff intent missing tmp_fid for committed handoff"
+                    })
+                }
+                if (try stat_bound_file_id(dest_path)) != .Ok(new_fid) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "committed handoff dest '$dest_path' does not match recorded tmp_fid; preserving rollback dir '$rbk_dir'"
+                    })
+                }
+                if (try stat_bound_file_id(j.tmp_path)) == .Ok(new_fid) {
+                    let _ = remove_if_file_id_strict(j.tmp_path, new_fid)
+                }
+                if (try probe_path_exists_strict(rbk_dir)) is .Ok(true) {
+                    if j.rbk_dir_id is .Some(exp_rdid) && (try stat_bound_dir_id(rbk_dir)) != .Ok(exp_rdid) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "handoff rollback dir '$rbk_dir' (dev, ino) drifted; preserving intact"
+                        })
+                    }
+                    let .Ok(rbk_entries) = try std.sys.Fs.list(rbk_dir) else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "failed listing handoff rollback dir '$rbk_dir'"
+                        })
+                    }
+                    let rbk_verified: Vec<(str, BoundFileId)> = []
+                    for ent in rbk_entries {
+                        let full = std.path.normalize("${rbk_dir}/${ent.name}")
+                        let exp_fid_opt: Option<BoundFileId> = match ent.name {
+                            "main.sqlite" => j.prior_main_fid
+                            "main.sqlite-wal" => j.moved_wal_fid
+                            "main.sqlite-shm" => j.moved_shm_fid
+                            "main.sqlite-journal" => j.moved_journal_fid
+                            "owner.json" => j.rbk_marker_fid
+                            _ => .None
+                        }
+                        let .Some(exp_fid) = exp_fid_opt else {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "unexpected entry '${ent.name}' inside committed handoff rollback dir '$rbk_dir'; preserving intact"
+                            })
+                        }
+                        if (try stat_bound_file_id(full)) != .Ok(exp_fid) {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "entry '${ent.name}' inside rollback dir '$rbk_dir' (dev, ino) drifted; preserving intact"
+                            })
+                        }
+                        rbk_verified.push((full, exp_fid))
+                    }
+                    for (full, fid) in rbk_verified {
+                        match remove_if_file_id_strict(full, fid) {
+                            .Removed | .AlreadyAbsent => ()
+                            .InodeMismatch { detail } | .IoFailed { detail } => {
+                                return .Some(StartupReconcileAction.NeedsManualInspection {
+                                    resource_identity: rid
+                                    reason: "failed verified removal of rollback entry '$full': $detail"
+                                })
+                            }
+                        }
+                    }
+                    let rbk_removed = if j.rbk_dir_id is .Some(exp_rdid) {
+                        try_remove_empty_dir_bound(rbk_dir, exp_rdid)
+                    } else {
+                        try_remove_empty_dir(rbk_dir)
+                    }
+                    if !rbk_removed {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "failed removing verified empty rollback dir '$rbk_dir'"
+                        })
+                    }
+                }
+                if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "handoff intent '$intent_path' drifted before removal"
+                    })
+                }
+                let _ = sync_dir_best_effort(scan_dir)
+                return .Some(StartupReconcileAction.HandoffFinalized { destination_identity: rid })
+            }
+
+            // Subcase C: Marker still belongs to prior owner -> roll back cleanly to prior fork!
+            let prior_matches = j.prior_ownership is .Some(po)
+                && !ms.sidecar.pending_commit
+                && ms.sidecar.ownership.matches(po)
+                && (j.prior_marker_fid.is_none() || j.prior_marker_fid == .Some(ms.fid))
+            if !prior_matches {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff marker '$marker_path' matches neither prior nor new ownership; preserving rollback dir '$rbk_dir'"
+                })
+            }
+            if j.handoff_marker_committed {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff intent indicates marker commit but live marker still shows prior owner; preserving rollback dir '$rbk_dir'"
+                })
+            }
+
+            // Remove unpromoted tmp_path if present.
+            if remove_verified_restore_tmp(j.tmp_path, j.tmp_fid, st.source_db_path) is .Err(reason) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason
+                })
+            }
+
+            // If dest_path currently holds the promoted new_fid, unlink it (only if not busy!).
+            if (try probe_path_exists_strict(dest_path)) is .Ok(true) {
+                let .Ok(live_dest_fid) = try stat_bound_file_id(dest_path) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "dest_path '$dest_path' is not a regular file during handoff rollback; preserving rollback dir '$rbk_dir'"
+                    })
+                }
+                if j.tmp_fid == .Some(live_dest_fid) {
+                    if probe_interrupted_sqlite_not_busy(dest_path) is .Err(reason) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason
+                        })
+                    }
+                    match remove_if_file_id_strict(dest_path, live_dest_fid) {
+                        .Removed | .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "failed removing promoted new fork '$dest_path': $detail"
+                            })
+                        }
+                    }
+                } else if j.prior_main_fid != .Some(live_dest_fid) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "dest_path '$dest_path' holds foreign (dev, ino) during handoff rollback; preserving destination and rollback dir '$rbk_dir'"
+                    })
+                }
+            }
+
+            if (try probe_path_exists_strict(rbk_dir)) is .Ok(true) {
+                if j.rbk_dir_id is .Some(exp_rdid) && (try stat_bound_dir_id(rbk_dir)) != .Ok(exp_rdid) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "handoff rollback dir '$rbk_dir' (dev, ino) drifted before restore; preserving intact"
+                    })
+                }
+                // Restore companions BEFORE main so dest_path is never exposed main-only without WAL!
+                let rbk_main = std.path.normalize("${rbk_dir}/main.sqlite")
+                let restore_pairs: Vec<(str, str, BoundFileId)> = []
+                if j.moved_wal_fid is .Some(fid) {
+                    restore_pairs.push(("${rbk_main}-wal", "${dest_path}-wal", fid))
+                }
+                if j.moved_shm_fid is .Some(fid) {
+                    restore_pairs.push(("${rbk_main}-shm", "${dest_path}-shm", fid))
+                }
+                if j.moved_journal_fid is .Some(fid) {
+                    restore_pairs.push(("${rbk_main}-journal", "${dest_path}-journal", fid))
+                }
+                if j.prior_main_fid is .Some(fid) {
+                    restore_pairs.push((rbk_main.clone(), dest_path.clone(), fid))
+                }
+                for (bak_p, orig_p, exp_fid) in restore_pairs {
+                    let orig_present = match try probe_path_exists_strict(orig_p) {
+                        .Ok(b) => b
+                        .Err(err) => {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "strict probe failed on '$orig_p' during handoff rollback: $err"
+                            })
+                        }
+                    }
+                    if orig_present {
+                        if (try stat_bound_file_id(orig_p)) != .Ok(exp_fid) {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "destination '$orig_p' occupied by different inode during handoff rollback; preserving rollback dir '$rbk_dir'"
+                            })
+                        }
+                    } else {
+                        if (try stat_bound_file_id(bak_p)) != .Ok(exp_fid) {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "rollback backup '$bak_p' missing or inode mismatch; preserving rollback dir '$rbk_dir'"
+                            })
+                        }
+                        if (try hard_link_no_clobber(bak_p, orig_p)) != .Ok(.Committed) {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "failed hard-linking '$bak_p' -> '$orig_p' during handoff rollback; preserving rollback dir '$rbk_dir'"
+                            })
+                        }
+                    }
+                    if (try stat_bound_file_id(orig_p)) != .Ok(exp_fid) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "post-link inode check failed for '$orig_p'; preserving rollback dir '$rbk_dir'"
+                        })
+                    }
+                }
+                if (try sync_dir(parent_dir)) is .Err(err) {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "failed syncing parent dir '$parent_dir' after handoff rollback: $err"
+                    })
+                }
+
+                // Phase 2: strictly verify every entry in rbk_dir before removing backups!
+                let .Ok(rbk_entries) = try std.sys.Fs.list(rbk_dir) else {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "failed listing rollback dir '$rbk_dir' in Phase 2"
+                    })
+                }
+                let rbk_cleanup: Vec<(str, BoundFileId)> = []
+                for ent in rbk_entries {
+                    let full = std.path.normalize("${rbk_dir}/${ent.name}")
+                    let exp_fid_opt: Option<BoundFileId> = match ent.name {
+                        "main.sqlite" => j.prior_main_fid
+                        "main.sqlite-wal" => j.moved_wal_fid
+                        "main.sqlite-shm" => j.moved_shm_fid
+                        "main.sqlite-journal" => j.moved_journal_fid
+                        "owner.json" => j.rbk_marker_fid
+                        _ => .None
+                    }
+                    let .Some(exp_fid) = exp_fid_opt else {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "unexpected entry '${ent.name}' in rollback dir '$rbk_dir' after restore; preserving rollback dir"
+                        })
+                    }
+                    if (try stat_bound_file_id(full)) != .Ok(exp_fid) {
+                        return .Some(StartupReconcileAction.NeedsManualInspection {
+                            resource_identity: rid
+                            reason: "rollback entry '$full' (dev, ino) drifted before discard; preserving rollback dir"
+                        })
+                    }
+                    rbk_cleanup.push((full, exp_fid))
+                }
+                for (full, fid) in rbk_cleanup {
+                    match remove_if_file_id_strict(full, fid) {
+                        .Removed | .AlreadyAbsent => ()
+                        .InodeMismatch { detail } | .IoFailed { detail } => {
+                            return .Some(StartupReconcileAction.NeedsManualInspection {
+                                resource_identity: rid
+                                reason: "failed removing verified rollback entry '$full': $detail"
+                            })
+                        }
+                    }
+                }
+                let rbk_removed = if j.rbk_dir_id is .Some(exp_rdid) {
+                    try_remove_empty_dir_bound(rbk_dir, exp_rdid)
+                } else {
+                    try_remove_empty_dir(rbk_dir)
+                }
+                if !rbk_removed {
+                    return .Some(StartupReconcileAction.NeedsManualInspection {
+                        resource_identity: rid
+                        reason: "failed removing verified empty rollback dir '$rbk_dir'"
+                    })
+                }
+            }
+
+            if !remove_matching_marker(intent_path, intent_fid, intent_bytes) {
+                return .Some(StartupReconcileAction.NeedsManualInspection {
+                    resource_identity: rid
+                    reason: "handoff intent '$intent_path' drifted before removal"
+                })
+            }
+            let _ = sync_dir_best_effort(scan_dir)
+            .Some(StartupReconcileAction.HandoffRolledBack { destination_identity: rid })
+        }
+    }
+}
+
+/// Scans owned staging and restore/handoff directories (`staging_root_dir`, `forks_root_dir`,
+/// and parent directories of any registered explicit/staged/fork paths) to cleanly reconcile
+/// interrupted SQLite captures, restores, and higher-generation handoffs left by abrupt process
+/// termination (`SIGKILL`). Strictly verifies `(dev, ino)` directory/file identities and
+/// ownership markers so foreign/unowned files and the live source DB are NEVER touched.
+pub fn AdapterState.reconcile_on_startup(
+    mut st: AdapterState,
+    fencing: btm.core.FencingToken,
+) -> Vec<StartupReconcileAction>
+    needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { btm.core.AdapterError }
+{
+    fencing.verify_against(st.source_identity, st.current_generation)?
+    let scan_dirs: Vec<str> = []
+    let seen_dirs: Set<str> = Set.new()
+    for base in [intents_root_dir(st.staging_root_dir), st.staging_root_dir.clone(), st.forks_root_dir.clone()] {
+        let nb = std.path.normalize(base)
+        if !nb.is_empty() && seen_dirs.insert(nb.clone()) {
+            scan_dirs.push(nb)
+        }
+    }
+    for k in st.explicit_paths.keys_view() {
+        if st.explicit_paths.lookup(k) is .Some(p) {
+            if (try std.path.parent(p)) is .Ok(par) && !par.is_empty() {
+                let np = std.path.normalize(par)
+                if seen_dirs.insert(np.clone()) {
+                    scan_dirs.push(np)
+                }
+            }
+        }
+    }
+    for k in st.staged_dirs.keys_view() {
+        if st.staged_dirs.lookup(k) is .Some(p) {
+            if (try std.path.parent(p)) is .Ok(par) && !par.is_empty() {
+                let np = std.path.normalize(par)
+                if seen_dirs.insert(np.clone()) {
+                    scan_dirs.push(np)
+                }
+            }
+        }
+    }
+    for k in st.fork_paths.keys_view() {
+        if st.fork_paths.lookup(k) is .Some(p) {
+            if (try std.path.parent(p)) is .Ok(par) && !par.is_empty() {
+                let np = std.path.normalize(par)
+                if seen_dirs.insert(np.clone()) {
+                    scan_dirs.push(np)
+                }
+            }
+        }
+    }
+    scan_dirs.sort()
+
+    let actions: Vec<StartupReconcileAction> = []
+    for dir in scan_dirs {
+        if !path_exists_safe(dir) || has_untrusted_symlink_component(dir) {
+            continue
+        }
+        let .Ok(entries) = try std.sys.Fs.list(dir) else {
+            continue
+        }
+        let names: Vec<str> = []
+        for ent in entries {
+            names.push(ent.name.clone())
+        }
+        names.sort()
+        for name in names {
+            if name.ends_with(CAPTURE_INTENT_SUFFIX) && name.len() > CAPTURE_INTENT_SUFFIX.len() {
+                let j_path = std.path.normalize("${dir}/${name}")
+                if reconcile_single_capture_intent(st, j_path, dir) is .Some(act) {
+                    if act is .InterruptedCaptureCleaned { staging_identity } {
+                        let _ = st.staged_dirs.remove(staging_identity)
+                    }
+                    actions.push(act)
+                }
+            } else if name.ends_with(RESTORE_INTENT_SUFFIX) && name.len() > RESTORE_INTENT_SUFFIX.len() {
+                let j_path = std.path.normalize("${dir}/${name}")
+                if reconcile_single_restore_intent(st, j_path, dir) is .Some(act) {
+                    if act is .InterruptedRestoreCleaned { destination_identity } {
+                        let _ = st.fork_paths.remove(destination_identity)
+                        let _ = st.fork_source_baselines.remove(destination_identity)
+                    }
+                    actions.push(act)
+                }
+            }
+        }
+    }
+
+    let idir = intents_root_dir(st.staging_root_dir)
+    if path_exists_safe(idir) && !has_untrusted_symlink_component(idir) {
+        let _ = try_remove_empty_dir(idir)
+    }
+    if actions.is_empty() {
+        return [StartupReconcileAction.Clean]
+    }
+    actions
+}
+
+/// Runs startup reconciliation on a shared `DbAdapter.Sqlite` state handle under its mutex.
+pub fn reconcile_on_startup(
+    state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
+    fencing: btm.core.FencingToken,
+) -> Vec<StartupReconcileAction>
+    needs { std.sys.Fs, btm.adapter.sqlite_ffi.SqliteEngine }
+    fails { btm.core.AdapterError }
+{
+    std.sync.Shared.with_mutex(state) { mut st =>
+        st.reconcile_on_startup(fencing)?
     }
 }
 
@@ -1453,9 +2695,12 @@ pub layer DbAdapter.Sqlite(
             let staging_id = req.staging_destination.destination_identity
             let staging_dir = resolve_staging_dir_path(st, staging_id)
             let stage_marker_path = ownership_sidecar_path(staging_dir)
+            let cap_intent_path = capture_intent_path(st.staging_root_dir, staging_dir)
             if has_untrusted_symlink_component(staging_dir)
                 || has_untrusted_symlink_component(stage_marker_path)
+                || has_untrusted_symlink_component(cap_intent_path)
                 || path_family_aliases_source_family(staging_dir, st.source_db_path)
+                || path_family_aliases_source_family(cap_intent_path, st.source_db_path)
             {
                 fail btm.core.AdapterError.PreconditionFailed {
                     reason: "staging destination path '$staging_dir' is a symlink or aliases live source SQLite database family"
@@ -1470,6 +2715,13 @@ pub layer DbAdapter.Sqlite(
                     destination_identity: staging_id.clone()
                     current_owner_id: occ_owner
                     reason: "staging destination '$staging_id' already occupied"
+                }
+            }
+            if path_present_or_dangling(cap_intent_path) {
+                return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                    destination_identity: staging_id.clone()
+                    current_owner_id: "pending_reconcile"
+                    reason: "interrupted capture intent '$cap_intent_path' exists for staging destination '$staging_id'; run reconcile_on_startup before retrying"
                 }
             }
 
@@ -1535,31 +2787,162 @@ pub layer DbAdapter.Sqlite(
                 return refusal
             }
 
-            // 2. Create staging backup directory and allocate an EXCLUSIVE (O_CREAT | O_EXCL) temp file.
-            // Track whether staging_dir already existed (verified empty) so any failure or refusal
-            // removes the empty directories we created and keeps the staging destination retryable.
+            // Consume any capture-scoped crash-injection point once.
+            let cap_crash = match st.crash_point {
+                .CaptureAfterIntentBeforeBackup
+                | .CaptureAfterBackupBeforeLink
+                | .CaptureAfterLinkBeforeMarker
+                | .CaptureAfterMarkerBeforeIntentRemove => {
+                    let cp = st.crash_point
+                    st.crash_point = .None
+                    cp
+                }
+                _ => CrashPoint.None
+            }
+
+            // 2. Persist a durable ownership-marked CaptureIntentJournal BEFORE creating
+            //    staging directories, temp files, or copying a single byte of database data!
             let staging_dir_existed = path_exists_safe(staging_dir)
+            let pre_staging_dir_id: Option<BoundFileId> = if staging_dir_existed {
+                .Some(stat_bound_dir_id(staging_dir)?)
+            } else {
+                .None
+            }
+            let staging_parent = match try std.path.parent(staging_dir) {
+                .Ok(p) if !p.is_empty() => p
+                _ => st.staging_root_dir.clone()
+            }
+            if has_untrusted_symlink_component(staging_parent) {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "staging parent directory '$staging_parent' contains a symbolic link"
+                }
+            }
             try {
-                std.sys.Fs.make_dir_all(backup_dir)?
+                std.sys.Fs.make_dir_all(staging_parent)?
             } catch {
                 err => fail btm.core.AdapterError.TransientFailure {
-                    operation: "capture.make_staging_dir"
-                    reason: "failed to create staging directory '$backup_dir': $err"
+                    operation: "capture.make_staging_parent"
+                    reason: "failed to create staging parent directory '$staging_parent': $err"
                 }
             }
             let tmp_seq = st.next_tmp_seq
             st.next_tmp_seq = tmp_seq + 1
-            let (tmp_backup_path, tmp_backup_fid) = match try allocate_exclusive_temp_file_bound(
+            let (tmp_backup_path, tmp_basename) = plan_exclusive_temp_path(
                 backup_dir,
                 "btm-cap",
                 tmp_seq,
                 st.source_db_path,
+            )?
+            let tmp_rel = "db/$tmp_basename"
+            let cap_intent = CaptureIntentJournal {
+                version: CAPTURE_INTENT_VERSION
+                ownership: req.staging_destination.ownership.clone()
+                source_identity: st.source_identity.clone()
+                staging_dir: staging_dir.clone()
+                backup_dir: backup_dir.clone()
+                staging_dir_existed
+                planned_backup_rel: rel.clone()
+                planned_backup_path: backup_path.clone()
+                staging_dir_id: pre_staging_dir_id
+                backup_dir_id: .None
+                temp_backup_rel: .Some(tmp_rel.clone())
+                temp_backup_path: .Some(tmp_backup_path.clone())
+                temp_backup_fid: .None
+            }
+            cap_intent.validate()?
+            let cap_intent_bytes = std.bytes.of_str(std.json.encode(cap_intent))
+            let cap_intent_fid = match create_exclusive_intent_file_bound(cap_intent_path, cap_intent_bytes, st.source_db_path)? {
+                .Some(fid) => fid
+                .None => {
+                    return btm.core.CaptureOutcome.RefusedStagingOccupied {
+                        destination_identity: staging_id.clone()
+                        current_owner_id: "pending_reconcile"
+                        reason: "capture intent '$cap_intent_path' appeared before start; refusing overwrite"
+                    }
+                }
+            }
+
+            // Create staging_dir (if absent), backup_dir, and 0-byte exclusive temp file, then
+            // IMMEDIATELY bind their exact `(dev, ino)` identities in `cap_intent_path` BEFORE copying DB bytes!
+            if !staging_dir_existed {
+                try {
+                    std.sys.Fs.create_dir(staging_dir)?
+                } catch {
+                    err => {
+                        let _ = remove_intent_and_prune_dir(cap_intent_path, cap_intent_fid, cap_intent_bytes)
+                        fail btm.core.AdapterError.TransientFailure {
+                            operation: "capture.make_staging_dir"
+                            reason: "failed to create staging directory '$staging_dir': $err"
+                        }
+                    }
+                }
+            }
+            let staging_dir_id = match try stat_bound_dir_id(staging_dir) {
+                .Ok(id) => id
+                .Err(err) => {
+                    cleanup_failed_capture_staging("", .None, "", backup_dir, .None, staging_dir, .None, staging_dir_existed, cap_intent_path, .Some((cap_intent_fid, cap_intent_bytes)))
+                    fail err.clone()
+                }
+            }
+            try {
+                std.sys.Fs.create_dir(backup_dir)?
+            } catch {
+                err => {
+                    cleanup_failed_capture_staging("", .None, "", backup_dir, .None, staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, .Some((cap_intent_fid, cap_intent_bytes)))
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "capture.make_backup_dir"
+                        reason: "failed to create staging backup directory '$backup_dir': $err"
+                    }
+                }
+            }
+            let backup_dir_id = match try stat_bound_dir_id(backup_dir) {
+                .Ok(id) => id
+                .Err(err) => {
+                    cleanup_failed_capture_staging("", .None, "", backup_dir, .None, staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, .Some((cap_intent_fid, cap_intent_bytes)))
+                    fail err.clone()
+                }
+            }
+            let tmp_backup_fid = match try create_exclusive_temp_file_at_exact_bound(
+                tmp_backup_path,
+                st.source_db_path,
                 .None,
             ) {
-                .Ok(p) => p
+                .Ok(fid) => fid
                 .Err(err) => {
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .None, "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, .Some((cap_intent_fid, cap_intent_bytes)))
                     fail err.clone()
+                }
+            }
+
+            let bound_cap_intent = CaptureIntentJournal {
+                staging_dir_id: .Some(staging_dir_id)
+                backup_dir_id: .Some(backup_dir_id)
+                temp_backup_fid: .Some(tmp_backup_fid)
+                ..cap_intent
+            }
+            let bound_cap_intent_bytes = std.bytes.of_str(std.json.encode(bound_cap_intent))
+            let bound_cap_intent_fid = match try replace_bound_file_atomic(
+                cap_intent_path,
+                st.source_db_path,
+                cap_intent_fid,
+                cap_intent_bytes,
+                bound_cap_intent_bytes,
+            ) {
+                .Ok(fid) => fid
+                .Err(err) => {
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, .Some((cap_intent_fid, cap_intent_bytes)))
+                    fail err.clone()
+                }
+            }
+            let cap_intent_bound: Option<(BoundFileId, Vec<u8>)> = .Some((bound_cap_intent_fid, bound_cap_intent_bytes.clone()))
+            let _ = sync_dir_best_effort(backup_dir)
+            let _ = sync_dir_best_effort(staging_dir)
+            let _ = sync_dir_best_effort(staging_parent)
+
+            if cap_crash is .CaptureAfterIntentBeforeBackup {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.injected_crash"
+                    reason: "simulated abrupt crash after durable capture intent and exclusive temp allocation (no inline cleanup); run reconcile_on_startup"
                 }
             }
 
@@ -1573,7 +2956,7 @@ pub layer DbAdapter.Sqlite(
                     btm.adapter.sqlite_ffi.SqliteEngine.open(st.source_db_path, .ReadOnlyWalSafe, 50i32)?
                 } catch {
                     err => {
-                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                         fail map_ffi_error("capture.open_source", err)
                     }
                 }
@@ -1583,7 +2966,7 @@ pub layer DbAdapter.Sqlite(
                     open_owned_temp(tmp_backup_path, tmp_backup_fid)?
                 } catch {
                     err => {
-                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                        cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                         fail err.clone()
                     }
                 }
@@ -1592,11 +2975,11 @@ pub layer DbAdapter.Sqlite(
                 // A WAL source can otherwise leave a temporary -shm when SQLite switches
                 // the backup to DELETE mode. Keep its WAL index in memory on this private DB.
                 if (try btm.adapter.sqlite_ffi.SqliteEngine.exec_sql(dst_conn, "PRAGMA locking_mode=EXCLUSIVE;")) is .Err(err) {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail map_ffi_error("capture.configure_dest", err)
                 }
                 if !write_target_matches(dst_conn, tmp_backup_path, tmp_backup_fid) {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "capture.verify_temp"
                         reason: "temporary database changed before online backup"
@@ -1611,8 +2994,15 @@ pub layer DbAdapter.Sqlite(
                 )
             }
 
+            if cap_crash is .CaptureAfterBackupBeforeLink {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.injected_crash"
+                    reason: "simulated abrupt crash after copying database bytes into staged temp file (no inline cleanup); run reconcile_on_startup"
+                }
+            }
+
             if !backup_report.is_complete_success() {
-                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 let step_primary = backup_report.step_rc & 255i32
                 let fin_primary = backup_report.finish_rc & 255i32
                 if step_primary == btm.adapter.sqlite_ffi.SQLITE_BUSY
@@ -1645,24 +3035,24 @@ pub layer DbAdapter.Sqlite(
             match btm.adapter.sqlite_ffi.SqliteEngine.probe_active_writer(st.source_db_path, st.probe_busy_timeout_ms) {
                 .Idle => ()
                 .ActiveWriter { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     return btm.core.CaptureOutcome.RefusedActiveWriters {
                         active_writer_count: 1
                         reason: "active SQLite writer detected immediately after online backup: $detail"
                     }
                 }
                 .Corrupt { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     return btm.core.CaptureOutcome.CorruptSource {
                         reason: "source SQLite database reported corrupt on post-backup writer probe: $detail"
                     }
                 }
                 .NotFound { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail btm.core.AdapterError.NotFound { resource: detail }
                 }
                 .Error { detail, .. } => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail btm.core.AdapterError.Unavailable {
                         provider: "sqlite"
                         reason: "post-backup SQLite writer probe failed: $detail"
@@ -1675,22 +3065,22 @@ pub layer DbAdapter.Sqlite(
             let wm_after_full = match try btm.adapter.sqlite_ffi.SqliteEngine.read_write_watermark_with_digests(st.source_db_path) {
                 .Ok(w) => w
                 .Err(.NotFound { detail, .. }) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail btm.core.AdapterError.NotFound { resource: detail }
                 }
                 .Err(.Corrupt { detail, .. }) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     return btm.core.CaptureOutcome.CorruptSource { reason: detail }
                 }
                 .Err(err) => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail map_ffi_error("capture.read_watermark_after", err)
                 }
             }
             let wm_after = wm_after_full.watermark.clone()
             let digest_after = format_source_content_digest(wm_after_full)
             if wm_after != wm_before || digest_after != digest_before {
-                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 return btm.core.CaptureOutcome.RefusedActiveWriters {
                     active_writer_count: 1
                     reason: "source SQLite database changed during online backup (change_counter ${wm_before.file_change_counter}->${wm_after.file_change_counter}, wal_commits ${wm_before.wal_commit_frames}->${wm_after.wal_commit_frames})"
@@ -1701,7 +3091,7 @@ pub layer DbAdapter.Sqlite(
             //    on the self-contained temporary backup file BEFORE committing to backup_path.
             let check_res = try check_integrity_and_schema_ro(tmp_backup_path, true)
             let .Ok((_, schema_fp)) = check_res else {
-                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup failed PRAGMA integrity_check"
                 }
@@ -1717,7 +3107,7 @@ pub layer DbAdapter.Sqlite(
                 )?
             } catch {
                 err => {
-                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "capture.read_backup"
                         reason: "failed to read captured backup '$tmp_backup_path': $err"
@@ -1725,7 +3115,7 @@ pub layer DbAdapter.Sqlite(
                 }
             }
             if !has_sqlite3_header_magic(backup_bytes) {
-                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 return btm.core.CaptureOutcome.CorruptSource {
                     reason: "captured SQLite backup file is empty or missing SQLite 3 header magic"
                 }
@@ -1736,6 +3126,7 @@ pub layer DbAdapter.Sqlite(
             // 6. Atomically commit temp backup -> final backup_path WITHOUT overwriting any existing file,
             //    pre-binding tmp_backup_fid BEFORE link(2) so we can never claim or delete a foreign file.
             if !temp_is_owned(tmp_backup_path, tmp_backup_fid) {
+                cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "capture.verify_temp"
                     reason: "temporary backup identity changed before publication"
@@ -1744,7 +3135,7 @@ pub layer DbAdapter.Sqlite(
             match try hard_link_no_clobber(tmp_backup_path, backup_path) {
                 .Ok(.Committed) => {
                     if !try_remove_if_file_id(tmp_backup_path, tmp_backup_fid) {
-                        let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
+                        cleanup_failed_capture_staging("", .Some(tmp_backup_fid), backup_path, backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "capture.unlink_temp"
                             reason: "cannot safely unlink temporary backup '$tmp_backup_path'"
@@ -1752,8 +3143,7 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 .Ok(.AlreadyExists) => {
-                    let _ = try_remove_if_file_id(tmp_backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "foreign"
@@ -1761,23 +3151,29 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 .Err(err) => {
-                    let _ = try_remove_if_file_id(tmp_backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging(tmp_backup_path, .Some(tmp_backup_fid), "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail err.clone()
                 }
             }
             let backup_fid = match try stat_bound_file_id(backup_path) {
                 .Ok(fid) => fid
                 .Err(err) => {
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .Some(tmp_backup_fid), backup_path, backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail err.clone()
                 }
             }
             if backup_fid != tmp_backup_fid {
-                cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                cleanup_failed_capture_staging("", .None, "", backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "capture.published_inode_drift"
                     reason: "staged backup '$backup_path' (dev, ino) drifted from pre-bound temp inode; refusing to claim or delete foreign file"
+                }
+            }
+
+            if cap_crash is .CaptureAfterLinkBeforeMarker {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.injected_crash"
+                    reason: "simulated abrupt crash after linking staged backup before writing ownership marker (no inline cleanup); run reconcile_on_startup"
                 }
             }
 
@@ -1798,13 +3194,14 @@ pub layer DbAdapter.Sqlite(
                             file_id: tmp_backup_fid
                         },
                     ]
+                    staging_dir_id: .Some(staging_dir_id)
+                    staging_sub_dir_id: .Some(backup_dir_id)
                 },
                 st.source_db_path,
             ) {
                 .Ok(.Committed) => ()
                 .Ok(.AlreadyExists) => {
-                    let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .Some(tmp_backup_fid), backup_path, backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     return btm.core.CaptureOutcome.RefusedStagingOccupied {
                         destination_identity: staging_id.clone()
                         current_owner_id: "foreign"
@@ -1812,11 +3209,19 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 .Err(err) => {
-                    let _ = try_remove_if_file_id(backup_path, tmp_backup_fid)
-                    cleanup_failed_capture_staging("", .None, backup_dir, staging_dir, staging_dir_existed)
+                    cleanup_failed_capture_staging("", .Some(tmp_backup_fid), backup_path, backup_dir, .Some(backup_dir_id), staging_dir, .Some(staging_dir_id), staging_dir_existed, cap_intent_path, cap_intent_bound)
                     fail err.clone()
                 }
             }
+            let _ = sync_dir_best_effort(staging_parent)
+            if cap_crash is .CaptureAfterMarkerBeforeIntentRemove {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "capture.injected_crash"
+                    reason: "simulated abrupt crash after committing staging ownership marker before removing capture intent; run reconcile_on_startup"
+                }
+            }
+            let _ = remove_intent_and_prune_dir(cap_intent_path, bound_cap_intent_fid, bound_cap_intent_bytes)
+            let _ = sync_dir_best_effort(staging_parent)
             st.next_art_seq = seq + 1
             st.staged_dirs.insert(staging_id.clone(), staging_dir)
             let _ = st.cleaned_history.remove(staging_id)
@@ -1991,16 +3396,25 @@ pub layer DbAdapter.Sqlite(
             let dest_id = req.destination.destination_identity
             let dest_path = resolve_fork_file_path(st, dest_id)
             let dest_marker_path = ownership_sidecar_path(dest_path)
+            let r_intent_path = restore_intent_path(st.staging_root_dir, dest_path)
             if has_untrusted_symlink_component(dest_path)
                 || has_untrusted_symlink_component(dest_marker_path)
+                || has_untrusted_symlink_component(r_intent_path)
                 || is_symlink_path("${dest_path}-wal")
                 || is_symlink_path("${dest_path}-shm")
                 || is_symlink_path("${dest_path}-journal")
                 || path_family_aliases_source_family(dest_path, st.source_db_path)
+                || path_family_aliases_source_family(r_intent_path, st.source_db_path)
             {
                 return btm.core.RestoreOutcome.RefusedNotDisposable {
                     destination_identity: dest_id.clone()
                     reason: "disposable restore path '$dest_path' traverses a symbolic link or aliases live source SQLite database family"
+                }
+            }
+            if path_present_or_dangling(r_intent_path) {
+                return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                    destination_identity: dest_id.clone()
+                    reason: "unfinished restore intent journal '$r_intent_path' exists for '$dest_id'; run reconcile_on_startup before retrying"
                 }
             }
 
@@ -2090,8 +3504,24 @@ pub layer DbAdapter.Sqlite(
                 }
             }
 
-            // Ensure parent directory exists (rejecting symlinks) and write verified bytes into an
-            // EXCLUSIVE (O_CREAT | O_EXCL) unique temp file — never clobbering foreign files.
+            // Consume any restore-scoped crash-injection point once.
+            let rst_crash = match st.crash_point {
+                .RestoreFirstAfterTempWriteBeforeMarker
+                | .RestoreFirstAfterLinkBeforeFinalize
+                | .RestoreHandoffAfterTempWriteBeforeBackup
+                | .RestoreHandoffAfterMovePriorBeforePromote
+                | .RestoreHandoffAfterPromoteBeforeMarker
+                | .RestoreHandoffAfterMarkerBeforeRbkCleanup => {
+                    let cp = st.crash_point
+                    st.crash_point = .None
+                    cp
+                }
+                _ => CrashPoint.None
+            }
+
+            // Ensure parent directory exists (rejecting symlinks), persist a durable
+            // RestoreIntentJournal BEFORE creating the temp file or writing DB bytes, and bind
+            // `tmp_fid` into the journal BEFORE writing payload bytes to disk.
             let parent_dir = match try std.path.parent(dest_path) {
                 .Ok(p) if !p.is_empty() => p
                 _ => st.forks_root_dir.clone()
@@ -2110,18 +3540,79 @@ pub layer DbAdapter.Sqlite(
                     reason: "failed to create disposable fork directory '$parent_dir': $err"
                 }
             }
+            let parent_dir_id = stat_bound_dir_id(parent_dir)?
             let tmp_seq = st.next_tmp_seq
             st.next_tmp_seq = tmp_seq + 1
-            let (tmp_path, tmp_fid) = allocate_exclusive_temp_file_bound(
+            let (tmp_path, _) = plan_exclusive_temp_path(
                 parent_dir,
                 "btm-rst",
                 tmp_seq,
                 st.source_db_path,
-                .Some(backup_bytes),
             )?
+            let is_handoff = req.ownership_handoff.is_some()
+            let prior_own_for_intent: Option<btm.core.OwnershipMarker> = match req.ownership_handoff {
+                .Some(h) => .Some(h.previous_ownership.clone())
+                .None => .None
+            }
+            let r_journal = RestoreIntentJournal {
+                version: RESTORE_INTENT_VERSION
+                kind: if is_handoff { .OwnershipHandoff } else { .FirstRestore }
+                source_identity: st.source_identity.clone()
+                destination_identity: dest_id.clone()
+                dest_path: dest_path.clone()
+                marker_path: dest_marker_path.clone()
+                parent_dir: parent_dir.clone()
+                parent_dir_id
+                new_ownership: req.destination.ownership.clone()
+                tmp_path: tmp_path.clone()
+                prior_ownership: prior_own_for_intent
+            }
+            r_journal.validate()?
+            let r_intent_bytes = std.bytes.of_str(std.json.encode(r_journal))
+            let r_intent_fid = match create_exclusive_intent_file_bound(r_intent_path, r_intent_bytes, st.source_db_path)? {
+                .Some(fid) => fid
+                .None => {
+                    return btm.core.RestoreOutcome.RefusedOwnershipLost {
+                        destination_identity: dest_id.clone()
+                        reason: "unfinished restore intent journal '$r_intent_path' appeared before start; run reconcile_on_startup"
+                    }
+                }
+            }
+
+            let (tmp_fid, bound_r_fid, bound_r_bytes) = match try create_exclusive_restore_temp_bound_with_intent(
+                tmp_path,
+                st.source_db_path,
+                backup_bytes,
+                r_intent_path,
+                r_intent_fid,
+                r_intent_bytes,
+                r_journal.clone(),
+            ) {
+                .Ok(t) => t
+                .Err(err) => {
+                    let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    fail err.clone()
+                }
+            }
+            r_journal = RestoreIntentJournal { tmp_fid: .Some(tmp_fid), ..r_journal }
+            r_intent_fid = bound_r_fid
+            r_intent_bytes = bound_r_bytes
+
+            if !is_handoff && rst_crash is .RestoreFirstAfterTempWriteBeforeMarker {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "restore.injected_crash"
+                    reason: "simulated abrupt crash after writing first-restore temp DB (no inline cleanup); run reconcile_on_startup"
+                }
+            }
+            if is_handoff && rst_crash is .RestoreHandoffAfterTempWriteBeforeBackup {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "restore.injected_crash"
+                    reason: "simulated abrupt crash after writing handoff temp DB before backing up prior fork (no inline cleanup); run reconcile_on_startup"
+                }
+            }
 
             if !temp_is_owned(tmp_path, tmp_fid) {
-                let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "restore.verify_temp"
                     reason: "temporary restore file changed after allocation"
@@ -2130,14 +3621,14 @@ pub layer DbAdapter.Sqlite(
             // Run strictly SQLITE_OPEN_READONLY PRAGMA integrity_check and canonical schema check on temp file.
             let check_res = try check_integrity_and_schema_ro(tmp_path, true)
             let .Ok((_, actual_schema_fp)) = check_res else {
-                let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
                     reason: "restored SQLite backup failed PRAGMA integrity_check"
                 }
             }
             if actual_schema_fp != art_schema {
-                let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                 return btm.core.RestoreOutcome.IntegrityFailed {
                     artifact_id: art.artifact_id.clone()
                     reason: "restored SQLite schema_fingerprint diverges from artifact metadata"
@@ -2161,7 +3652,7 @@ pub layer DbAdapter.Sqlite(
                     )?
                 }
                 if write_res.is_none() {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "failed to persist isolation sentinel into disposable SQLite fork"
@@ -2173,7 +3664,7 @@ pub layer DbAdapter.Sqlite(
                     btm.adapter.sqlite_ffi.SqliteEngine.read_sentinel(rconn, s.sentinel_key)?
                 }
                 let .Ok(.Some(rec)) = verify_read else {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "isolation sentinel could not be read back from disposable SQLite fork"
@@ -2183,7 +3674,7 @@ pub layer DbAdapter.Sqlite(
                     || rec.source_identity != s.source_identity
                     || rec.fork_identity != s.fork_identity
                 {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: "read-back isolation sentinel record did not match expected values"
@@ -2198,7 +3689,7 @@ pub layer DbAdapter.Sqlite(
                     .Err(_) => false
                 }
                 if src_has_sent_after || !src_phys_matches || !src_fp_matches {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.SentinelMismatch {
                         sentinel_key: s.sentinel_key.clone()
                         reason: if src_has_sent_after {
@@ -2215,6 +3706,7 @@ pub layer DbAdapter.Sqlite(
 
             // Never publish a replacement, or unlink an unrecorded companion.
             if !temp_is_owned(tmp_path, tmp_fid) {
+                cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                 fail btm.core.AdapterError.TransientFailure {
                     operation: "restore.verify_temp"
                     reason: "temporary restore file identity changed before publication"
@@ -2227,11 +3719,11 @@ pub layer DbAdapter.Sqlite(
                 // 1. Bind the live marker identity and bytes, verify the prior database,
                 //    and refuse if the existing fork is actively in use (reader, writer, or WAL conn).
                 let .Some(prior) = authorized else {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     fail btm.core.AdapterError.PreconditionFailed { reason: "missing authorized handoff marker" }
                 }
                 if read_active_marker(marker_path) != .Some(prior.clone()) {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.RefusedOwnershipLost {
                         destination_identity: dest_id.clone()
                         reason: "ownership marker changed after occupancy verification"
@@ -2243,7 +3735,7 @@ pub layer DbAdapter.Sqlite(
                 let prior_main_fid = match try stat_bound_file_id(dest_path) {
                     .Ok(fid) => fid
                     .Err(_) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "failed verifying prior fork (dev, ino) before handoff; preserving prior fork"
@@ -2251,14 +3743,14 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 if prior_sidecar.file_id != .Some(prior_main_fid) {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.RefusedOwnershipLost {
                         destination_identity: dest_id.clone()
                         reason: "prior fork (dev, ino) drifted before handoff backup; refusing handoff"
                     }
                 }
                 let .Some(companions) = bound_companions(dest_path) else {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.RefusedOwnershipLost {
                         destination_identity: dest_id.clone()
                         reason: "could not bind SQLite companions before handoff"
@@ -2268,7 +3760,7 @@ pub layer DbAdapter.Sqlite(
                 match btm.adapter.sqlite_ffi.SqliteEngine.probe_exclusive_access(dest_path, 0i32) {
                     .Idle => ()
                     .ActiveWriter { detail, .. } => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: prior_sidecar.ownership.owner.owner_id.clone()
@@ -2276,7 +3768,7 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                     .Corrupt { detail, .. } | .NotFound { detail, .. } | .Error { detail, .. } => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         return btm.core.RestoreOutcome.RefusedOwnershipLost {
                             destination_identity: dest_id.clone()
                             reason: "existing disposable SQLite fork '$dest_id' failed pre-handoff exclusive-access check; preserving prior fork: $detail"
@@ -2285,7 +3777,7 @@ pub layer DbAdapter.Sqlite(
                 }
 
                 if !family_matches(dest_path, prior_main_fid, companions, prior) {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.RefusedOwnershipLost {
                         destination_identity: dest_id.clone()
                         reason: "previous fork family or marker changed during exclusive-access probe"
@@ -2305,10 +3797,52 @@ pub layer DbAdapter.Sqlite(
                 ) {
                     .Ok(d) => d
                     .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
                 }
+                let rbk_dir_id = match try stat_bound_dir_id(rbk_dir) {
+                    .Ok(id) => id
+                    .Err(err) => {
+                        let _ = try_remove_empty_dir(rbk_dir)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
+                        fail err.clone()
+                    }
+                }
+                let comp_wal: Option<BoundFileId> = .None
+                let comp_shm: Option<BoundFileId> = .None
+                let comp_jrn: Option<BoundFileId> = .None
+                for (csuf, cfid) in companions {
+                    match csuf {
+                        "-wal" => comp_wal = .Some(cfid)
+                        "-shm" => comp_shm = .Some(cfid)
+                        _ => comp_jrn = .Some(cfid)
+                    }
+                }
+                r_journal = RestoreIntentJournal {
+                    rbk_dir: .Some(rbk_dir.clone())
+                    rbk_dir_id: .Some(rbk_dir_id)
+                    prior_main_fid: .Some(prior_main_fid)
+                    moved_wal_fid: comp_wal
+                    moved_shm_fid: comp_shm
+                    moved_journal_fid: comp_jrn
+                    prior_marker_fid: .Some(prior_marker_fid)
+                    handoff_backup_started: true
+                    ..r_journal
+                }
+                let next_rb_bytes = std.bytes.of_str(std.json.encode(r_journal))
+                r_intent_fid = match try replace_bound_file_atomic(
+                    r_intent_path, st.source_db_path, r_intent_fid, r_intent_bytes, next_rb_bytes,
+                ) {
+                    .Ok(fid) => fid
+                    .Err(err) => {
+                        let _ = try_remove_empty_dir_bound(rbk_dir, rbk_dir_id)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
+                        fail err.clone()
+                    }
+                }
+                r_intent_bytes = next_rb_bytes
+
                 let rbk_main = std.path.normalize("${rbk_dir}/main.sqlite")
                 let rbk_marker = std.path.normalize("${rbk_dir}/owner.json")
                 let rbk_ctx = HandoffRollbackCtx {
@@ -2333,9 +3867,17 @@ pub layer DbAdapter.Sqlite(
                     promoted_new: false
                 }
                 match try create_exclusive_file_bytes_bound(rbk_marker, prior_marker_bytes) {
-                    .Ok(.Some(fid)) => rbk_ctx.rbk_marker_fid = .Some(fid)
+                    .Ok(.Some(fid)) => {
+                        rbk_ctx.rbk_marker_fid = .Some(fid)
+                        r_journal = RestoreIntentJournal { rbk_marker_fid: .Some(fid), ..r_journal }
+                        let nb = std.bytes.of_str(std.json.encode(r_journal))
+                        if (try replace_bound_file_atomic(r_intent_path, st.source_db_path, r_intent_fid, r_intent_bytes, nb)) is .Ok(nfid) {
+                            r_intent_fid = nfid
+                            r_intent_bytes = nb
+                        }
+                    }
                     .Ok(.None) => {
-                        fail fail_handoff_with_rollback(
+                        let e = fail_handoff_with_rollback(
                             rbk_ctx,
                             "restore.backup_prior_marker",
                             btm.core.AdapterError.TransientFailure {
@@ -2343,31 +3885,55 @@ pub layer DbAdapter.Sqlite(
                                 reason: "unexpected file collision inside fresh handoff rollback directory '$rbk_dir'"
                             },
                         )
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                     .Err(err) => {
-                        fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_marker", err.clone())
+                        let e = fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_marker", err.clone())
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                 }
                 if !family_matches(dest_path, prior_main_fid, companions, prior) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.before_move", btm.core.AdapterError.TransientFailure {
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.before_move", btm.core.AdapterError.TransientFailure {
                         operation: "restore.before_move"
                         reason: "prior fork or marker changed before backup"
                     })
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 if (try move_prior_member(dest_path, rbk_main, prior_main_fid, rbk_ctx)) is .Err(err) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_main", err.clone())
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.backup_prior_main", err.clone())
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 rbk_ctx.prior_main_fid = .Some(prior_main_fid)
                 for (suffix, fid) in companions {
                     let from = "$dest_path$suffix"
                     if !marker_matches(marker_path, prior_marker_fid, prior_marker_bytes) {
-                        fail fail_handoff_with_rollback(rbk_ctx, "restore.before_companion", btm.core.AdapterError.TransientFailure {
+                        let e = fail_handoff_with_rollback(rbk_ctx, "restore.before_companion", btm.core.AdapterError.TransientFailure {
                             operation: "restore.before_companion"
                             reason: "authorization changed while backing up prior fork"
                         })
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                     if (try move_prior_member(from, "$rbk_main$suffix", fid, rbk_ctx)) is .Err(err) {
-                        fail fail_handoff_with_rollback(rbk_ctx, "restore.backup_companion", err.clone())
+                        let e = fail_handoff_with_rollback(rbk_ctx, "restore.backup_companion", err.clone())
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                     match suffix {
                         "-wal" => rbk_ctx.moved_wal = .Some(fid)
@@ -2376,7 +3942,7 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 if (try sync_dir(rbk_dir)) is .Err(io_err) {
-                    fail fail_handoff_with_rollback(
+                    let e = fail_handoff_with_rollback(
                         rbk_ctx,
                         "restore.sync_rollback_dir",
                         btm.core.AdapterError.TransientFailure {
@@ -2384,9 +3950,13 @@ pub layer DbAdapter.Sqlite(
                             reason: "failed syncing handoff rollback backup directory '$rbk_dir': $io_err"
                         },
                     )
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 if (try sync_dir(parent_dir)) is .Err(io_err) {
-                    fail fail_handoff_with_rollback(
+                    let e = fail_handoff_with_rollback(
                         rbk_ctx,
                         "restore.sync_parent_pre_promote",
                         btm.core.AdapterError.TransientFailure {
@@ -2394,22 +3964,43 @@ pub layer DbAdapter.Sqlite(
                             reason: "failed syncing parent directory '$parent_dir' before handoff promotion: $io_err"
                         },
                     )
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
+                }
+
+                if rst_crash is .RestoreHandoffAfterMovePriorBeforePromote {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.injected_crash"
+                        reason: "simulated abrupt crash after moving prior fork to rollback dir before promoting new fork (no inline rollback); run reconcile_on_startup"
+                    }
                 }
 
                 // 3. Promote tmp_path -> dest_path via NO-CLOBBER hard_link (never overwriting a
                 //    concurrent file created during the vacancy window!), unlink tmp_path ONLY
                 //    after hard_link succeeds, update marker, and run final PRAGMA integrity_check.
                 if !temp_is_owned(tmp_path, tmp_fid) || !marker_matches(marker_path, prior_marker_fid, prior_marker_bytes) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.before_promote", btm.core.AdapterError.TransientFailure {
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.before_promote", btm.core.AdapterError.TransientFailure {
                         operation: "restore.before_promote"
                         reason: "authorization or temporary file changed before promotion"
                     })
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
+                }
+                r_journal = RestoreIntentJournal { handoff_promote_started: true, ..r_journal }
+                let nb_prom = std.bytes.of_str(std.json.encode(r_journal))
+                if (try replace_bound_file_atomic(r_intent_path, st.source_db_path, r_intent_fid, r_intent_bytes, nb_prom)) is .Ok(nfid) {
+                    r_intent_fid = nfid
+                    r_intent_bytes = nb_prom
                 }
                 match try hard_link_no_clobber(tmp_path, dest_path) {
                     .Ok(.Committed) => {
                         rbk_ctx.promoted_new = true
                         if !try_remove_if_file_id(tmp_path, tmp_fid) {
-                            fail fail_handoff_with_rollback(
+                            let e = fail_handoff_with_rollback(
                                 rbk_ctx,
                                 "restore.unlink_promoted_tmp",
                                 btm.core.AdapterError.TransientFailure {
@@ -2417,6 +4008,10 @@ pub layer DbAdapter.Sqlite(
                                     reason: "failed unlinking temporary handoff link '$tmp_path' after hard_link: identity changed or unlink failed"
                                 },
                             )
+                            if !path_present_or_dangling(rbk_dir) {
+                                let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                            }
+                            fail e
                         }
                     }
                     .Ok(.AlreadyExists) => {
@@ -2430,11 +4025,15 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                     .Err(err) => {
-                        fail fail_handoff_with_rollback(rbk_ctx, "restore.commit_file", err.clone())
+                        let e = fail_handoff_with_rollback(rbk_ctx, "restore.commit_file", err.clone())
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                 }
                 if (try sync_dir(parent_dir)) is .Err(io_err) {
-                    fail fail_handoff_with_rollback(
+                    let e = fail_handoff_with_rollback(
                         rbk_ctx,
                         "restore.sync_parent_post_promote",
                         btm.core.AdapterError.TransientFailure {
@@ -2442,12 +4041,26 @@ pub layer DbAdapter.Sqlite(
                             reason: "failed syncing parent directory '$parent_dir' after handoff promotion: $io_err"
                         },
                     )
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
+                }
+                if rst_crash is .RestoreHandoffAfterPromoteBeforeMarker {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.injected_crash"
+                        reason: "simulated abrupt crash after promoting new handoff fork before committing new marker (no inline rollback); run reconcile_on_startup"
+                    }
                 }
                 if (try stat_bound_file_id(dest_path)) != .Ok(new_fid) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.verify_promotion", btm.core.AdapterError.TransientFailure {
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.verify_promotion", btm.core.AdapterError.TransientFailure {
                         operation: "restore.verify_promotion"
                         reason: "promoted file identity changed before marker publication"
                     })
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 let new_marker = OwnershipSidecar {
                     ownership: req.destination.ownership.clone()
@@ -2458,26 +4071,41 @@ pub layer DbAdapter.Sqlite(
                     source_baseline_fingerprint: .Some(src_baseline.clone())
                 }
                 if (try new_marker.validate()) is .Err(err) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.validate_marker", err.clone())
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.validate_marker", err.clone())
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 rbk_ctx.new_marker_bytes = std.bytes.of_str(std.json.encode(new_marker))
                 let marker_fid = match try replace_owned_marker(
                     parent_dir, st.source_db_path, dest_path, new_fid, prior_marker_fid, prior_marker_bytes, rbk_ctx.new_marker_bytes,
                 ) {
                     .Ok(fid) => fid
-                    .Err(err) => fail fail_handoff_with_rollback(rbk_ctx, "restore.write_handoff_marker", err.clone())
+                    .Err(err) => {
+                        let e = fail_handoff_with_rollback(rbk_ctx, "restore.write_handoff_marker", err.clone())
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
+                    }
                 }
                 rbk_ctx.new_marker_fid = .Some(marker_fid)
                 if (try sync_dir(parent_dir)) is .Err(err) {
-                    fail fail_handoff_with_rollback(rbk_ctx, "restore.sync_marker", btm.core.AdapterError.TransientFailure {
+                    let e = fail_handoff_with_rollback(rbk_ctx, "restore.sync_marker", btm.core.AdapterError.TransientFailure {
                         operation: "restore.sync_marker"
                         reason: "failed syncing updated marker: $err"
                     })
+                    if !path_present_or_dangling(rbk_dir) {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
+                    fail e
                 }
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
                     match rollback_handoff(rbk_ctx) {
                         .RestoredIntact => {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                             return btm.core.RestoreOutcome.IntegrityFailed {
                                 artifact_id: art.artifact_id.clone()
                                 reason: "promoted disposable SQLite fork failed final PRAGMA integrity_check; rolled back prior fork intact"
@@ -2494,6 +4122,7 @@ pub layer DbAdapter.Sqlite(
                 if f_schema != art_schema {
                     match rollback_handoff(rbk_ctx) {
                         .RestoredIntact => {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                             return btm.core.RestoreOutcome.IntegrityFailed {
                                 artifact_id: art.artifact_id.clone()
                                 reason: "promoted disposable SQLite fork schema diverged on final check; rolled back prior fork intact"
@@ -2575,7 +4204,7 @@ pub layer DbAdapter.Sqlite(
                         _ => false
                     }
                     if !sent_matches {
-                        fail fail_handoff_with_rollback(
+                        let e = fail_handoff_with_rollback(
                             rbk_ctx,
                             "restore.handoff_post_promote_sentinel_drift",
                             btm.core.AdapterError.TransientFailure {
@@ -2583,6 +4212,10 @@ pub layer DbAdapter.Sqlite(
                                 reason: "promoted '$dest_path' failed post-promote sentinel verification; rollback_dir='$rbk_dir'"
                             },
                         )
+                        if !path_present_or_dangling(rbk_dir) {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
+                        fail e
                     }
                     if (try stat_bound_file_id(dest_path)) != .Ok(new_fid) {
                         fail btm.core.AdapterError.TransientFailure {
@@ -2592,15 +4225,29 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
 
-                // 5. All post-promote checks passed: re-verify EVERY entry inside rollback_dir
-                //    against its recorded prior (dev, ino) & marker bytes BEFORE discarding!
+                // 5. All post-promote checks passed: record handoff_marker_committed, re-verify
+                //    EVERY entry inside rollback_dir against its recorded prior (dev, ino) &
+                //    marker bytes BEFORE discarding, then remove the restore intent journal!
                 if !marker_matches(marker_path, marker_fid, rbk_ctx.new_marker_bytes) {
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.handoff_marker_drift"
                         reason: "ownership marker replaced after publication; preserving rollback_dir='$rbk_dir'"
                     }
                 }
+                r_journal = RestoreIntentJournal { handoff_marker_committed: true, ..r_journal }
+                let nb_comm = std.bytes.of_str(std.json.encode(r_journal))
+                if (try replace_bound_file_atomic(r_intent_path, st.source_db_path, r_intent_fid, r_intent_bytes, nb_comm)) is .Ok(nfid) {
+                    r_intent_fid = nfid
+                    r_intent_bytes = nb_comm
+                }
+                if rst_crash is .RestoreHandoffAfterMarkerBeforeRbkCleanup {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.injected_crash"
+                        reason: "simulated abrupt crash after committing new handoff marker before cleaning rollback_dir; run reconcile_on_startup"
+                    }
+                }
                 verify_and_cleanup_handoff_rollback_dir(rbk_ctx, true)?
+                let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                 let _ = sync_dir_best_effort(parent_dir)
                 f_schema
             } else {
@@ -2608,26 +4255,26 @@ pub layer DbAdapter.Sqlite(
                 let wal_p = match try probe_path_exists_strict("${dest_path}-wal") {
                     .Ok(b) => b
                     .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
                 }
                 let shm_p = match try probe_path_exists_strict("${dest_path}-shm") {
                     .Ok(b) => b
                     .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
                 }
                 let jrn_p = match try probe_path_exists_strict("${dest_path}-journal") {
                     .Ok(b) => b
                     .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
                 }
                 if wal_p || shm_p || jrn_p {
-                    let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                    cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                     return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                         destination_identity: dest_id.clone()
                         current_owner_id: "foreign"
@@ -2652,7 +4299,7 @@ pub layer DbAdapter.Sqlite(
                 ) {
                     .Ok(.Some(fid)) => fid
                     .Ok(.None) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "foreign"
@@ -2660,14 +4307,21 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                     .Err(err) => {
-                        let _ = try_remove_if_file_id(tmp_path, tmp_fid)
+                        cleanup_restore_temp_and_intent(tmp_path, tmp_fid, r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
+                }
+                r_journal = RestoreIntentJournal { pending_marker_fid: .Some(pending_fid), ..r_journal }
+                let nb_pm = std.bytes.of_str(std.json.encode(r_journal))
+                if (try replace_bound_file_atomic(r_intent_path, st.source_db_path, r_intent_fid, r_intent_bytes, nb_pm)) is .Ok(nfid) {
+                    r_intent_fid = nfid
+                    r_intent_bytes = nb_pm
                 }
 
                 if !marker_matches(marker_path, pending_fid, pending_bytes) || !temp_is_owned(tmp_path, tmp_fid) {
                     let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                     let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                    let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.first_before_publish"
                         reason: "pending marker or temporary database changed before publication"
@@ -2678,7 +4332,10 @@ pub layer DbAdapter.Sqlite(
                 match try hard_link_no_clobber(tmp_path, dest_path) {
                     .Ok(.Committed) => {
                         if !try_remove_if_file_id(tmp_path, tmp_fid) {
-                            let _ = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                            let removed = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                            if removed {
+                                let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                            }
                             fail btm.core.AdapterError.TransientFailure {
                                 operation: "restore.first_unlink_tmp"
                                 reason: "failed removing temporary restore link '$tmp_path' after hard_link: identity changed or unlink failed"
@@ -2688,6 +4345,7 @@ pub layer DbAdapter.Sqlite(
                     .Ok(.AlreadyExists) => {
                         let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                         return btm.core.RestoreOutcome.RefusedDestinationOccupied {
                             destination_identity: dest_id.clone()
                             current_owner_id: "foreign"
@@ -2697,14 +4355,25 @@ pub layer DbAdapter.Sqlite(
                     .Err(err) => {
                         let _ = try_remove_if_file_id(tmp_path, tmp_fid)
                         let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                         fail err.clone()
                     }
                 }
                 if (try sync_dir(parent_dir)) is .Err(io_err) {
-                    let _ = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                    let removed = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                    if removed {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    }
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.first_sync_parent_post_link"
                         reason: "failed syncing parent directory '$parent_dir' after publication: $io_err"
+                    }
+                }
+
+                if rst_crash is .RestoreFirstAfterLinkBeforeFinalize {
+                    fail btm.core.AdapterError.TransientFailure {
+                        operation: "restore.injected_crash"
+                        reason: "simulated abrupt crash after publishing first-restore DB before finalizing ownership marker (no inline cleanup); run reconcile_on_startup"
                     }
                 }
 
@@ -2714,6 +4383,7 @@ pub layer DbAdapter.Sqlite(
                     .Ok(fid) => fid
                     .Err(err) => {
                         let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_verify_published_inode"
                             reason: "published '$dest_path' failed (dev, ino) verification after hard_link ($err); preserving destination untouched"
@@ -2722,6 +4392,7 @@ pub layer DbAdapter.Sqlite(
                 }
                 if live_after_link != tmp_fid {
                     let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                    let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.first_published_inode_drift"
                         reason: "published '$dest_path' (dev, ino) drifted from pre-bound temp inode after hard_link; refusing to claim or delete foreign replacement"
@@ -2733,7 +4404,9 @@ pub layer DbAdapter.Sqlite(
                 let ready_res = try check_integrity_and_schema_ro(dest_path, true)
                 let .Ok((_, f_schema)) = ready_res else {
                     let removed_ours = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
-                    if !removed_ours {
+                    if removed_ours {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    } else {
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_integrity_inode_drift"
                             reason: "published '$dest_path' failed final integrity check and no longer matched pre-bound temp inode; preserved destination untouched"
@@ -2746,7 +4419,9 @@ pub layer DbAdapter.Sqlite(
                 }
                 if f_schema != art_schema {
                     let removed_ours = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
-                    if !removed_ours {
+                    if removed_ours {
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                    } else {
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_schema_inode_drift"
                             reason: "published '$dest_path' schema diverged and no longer matched pre-bound temp inode; preserved destination untouched"
@@ -2770,7 +4445,10 @@ pub layer DbAdapter.Sqlite(
                         _ => false
                     }
                     if !sent_matches {
-                        let _ = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                        let removed = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                        if removed {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_post_publish_sentinel_drift"
                             reason: "published '$dest_path' failed post-publish sentinel verification; refused claiming destination"
@@ -2784,6 +4462,7 @@ pub layer DbAdapter.Sqlite(
                     .Ok(fid) => fid
                     .Err(err) => {
                         let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_pre_marker_verify_inode"
                             reason: "published '$dest_path' failed pre-marker (dev, ino) verification ($err); preserving destination untouched"
@@ -2792,6 +4471,7 @@ pub layer DbAdapter.Sqlite(
                 }
                 if pre_marker_fid != tmp_fid {
                     let _ = remove_matching_marker(marker_path, pending_fid, pending_bytes)
+                    let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.first_pre_marker_inode_drift"
                         reason: "published '$dest_path' (dev, ino) drifted from pre-bound temp inode before marker finalization; refusing to claim or delete foreign replacement"
@@ -2811,7 +4491,10 @@ pub layer DbAdapter.Sqlite(
                 ) {
                     .Ok(fid) => fid
                     .Err(err) => {
-                        let _ = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                        let removed = remove_pending_publication(dest_path, tmp_fid, marker_path, pending_fid, pending_bytes)
+                        if removed {
+                            let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                        }
                         fail err.clone()
                     }
                 }
@@ -2823,6 +4506,7 @@ pub layer DbAdapter.Sqlite(
                     .Ok(fid) => fid
                     .Err(err) => {
                         let _ = remove_matching_marker(marker_path, final_fid, final_bytes)
+                        let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                         fail btm.core.AdapterError.TransientFailure {
                             operation: "restore.first_post_marker_verify_inode"
                             reason: "published '$dest_path' failed post-marker (dev, ino) verification ($err); refusing to report Restored"
@@ -2831,6 +4515,7 @@ pub layer DbAdapter.Sqlite(
                 }
                 if post_marker_fid != tmp_fid {
                     let _ = remove_matching_marker(marker_path, final_fid, final_bytes)
+                    let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
                     fail btm.core.AdapterError.TransientFailure {
                         operation: "restore.first_post_marker_inode_drift"
                         reason: "published '$dest_path' (dev, ino) drifted from pre-bound temp inode after marker finalization; preserved foreign replacement untouched"
@@ -2842,6 +4527,8 @@ pub layer DbAdapter.Sqlite(
                         reason: "finalized ownership marker '$marker_path' drifted after write; refusing to report Restored"
                     }
                 }
+                let _ = remove_intent_and_prune_dir(r_intent_path, r_intent_fid, r_intent_bytes)
+                let _ = sync_dir_best_effort(parent_dir)
                 f_schema
             }
 
@@ -3175,6 +4862,36 @@ pub layer DbAdapter.Sqlite(
                     || path_present_or_dangling("${target_path}-journal"))
 
             if !marker_exists {
+                if is_staging && path_present_or_dangling(capture_intent_path(st.staging_root_dir, target_path)) {
+                    return btm.core.CleanupOutcome.TransientFailure {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: req.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: req.ownership.owner.clone()
+                            generation: req.ownership.generation
+                            reason: "interrupted capture intent exists for staging directory '$rid' without a committed ownership marker; run reconcile_on_startup first"
+                            cause: .TransientFailure {
+                                retryable: true
+                                retry_count: req.attempt_number
+                            }
+                        }
+                    }
+                }
+                if !is_staging && path_present_or_dangling(restore_intent_path(st.staging_root_dir, target_path)) {
+                    return btm.core.CleanupOutcome.TransientFailure {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: req.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: req.ownership.owner.clone()
+                            generation: req.ownership.generation
+                            reason: "interrupted restore intent exists for '$rid'; run reconcile_on_startup first"
+                            cause: .TransientFailure {
+                                retryable: true
+                                retry_count: req.attempt_number
+                            }
+                        }
+                    }
+                }
                 if target_exists || is_symlink_path(target_path) || any_companion_present {
                     // Foreign/unowned file or orphaned SQLite companion on disk with no ownership sidecar: refuse without touching!
                     return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
@@ -3233,6 +4950,36 @@ pub layer DbAdapter.Sqlite(
                     }
                 }
                 let marker_fid = snapshot.fid
+                if sidecar.staging_dir_id is .Some(exp_sdir_id)
+                    && (try probe_path_exists_strict(target_path)) is .Ok(true)
+                    && (try stat_bound_dir_id(target_path)) != .Ok(exp_sdir_id)
+                {
+                    return btm.core.CleanupOutcome.OwnershipLost {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: sidecar.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: sidecar.ownership.owner.clone()
+                            generation: sidecar.ownership.generation
+                            reason: "staging directory '$target_path' (dev, ino) drifted from ownership sidecar; preserving directory"
+                            cause: .OwnershipLost { requires_operator_reclaim: true }
+                        }
+                    }
+                }
+                if sidecar.staging_sub_dir_id is .Some(exp_bdir_id)
+                    && (try probe_path_exists_strict("$target_path/db")) is .Ok(true)
+                    && (try stat_bound_dir_id("$target_path/db")) != .Ok(exp_bdir_id)
+                {
+                    return btm.core.CleanupOutcome.OwnershipLost {
+                        record: btm.core.UnresolvedCleanupRecord {
+                            resource_kind: sidecar.ownership.resource_kind
+                            resource_identity: rid.clone()
+                            owner: sidecar.ownership.owner.clone()
+                            generation: sidecar.ownership.generation
+                            reason: "staging backup subdirectory '$target_path/db' (dev, ino) drifted from ownership sidecar; preserving directory"
+                            cause: .OwnershipLost { requires_operator_reclaim: true }
+                        }
+                    }
+                }
                 if !staging_contents_owned(target_path, sidecar.owned_staging_files) {
                     return btm.core.CleanupOutcome.RefusedForeignOrUnowned {
                         resource_identity: rid.clone()
@@ -3396,8 +5143,16 @@ pub layer DbAdapter.Sqlite(
                         }
                     }
                 }
-                let _ = try_remove_empty_dir("$target_path/db")
-                let _ = try_remove_empty_dir(target_path)
+                if sidecar.staging_sub_dir_id is .Some(exp_bdir_id) {
+                    let _ = try_remove_empty_dir_bound("$target_path/db", exp_bdir_id)
+                } else {
+                    let _ = try_remove_empty_dir("$target_path/db")
+                }
+                if sidecar.staging_dir_id is .Some(exp_sdir_id) {
+                    let _ = try_remove_empty_dir_bound(target_path, exp_sdir_id)
+                } else {
+                    let _ = try_remove_empty_dir(target_path)
+                }
                 if (try probe_path_exists_strict(target_path)) != .Ok(false)
                     || !remove_matching_marker(marker_path, marker_fid, snapshot.bytes)
                 {

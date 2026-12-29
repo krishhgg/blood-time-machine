@@ -152,7 +152,7 @@ priv fn cleanup_failed_capture_staging(
 priv fn handle_capture_snapshot(
     mut st: AdapterState,
     req: btm.core.WorkspaceCaptureRequest,
-) -> btm.core.CaptureOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> btm.core.CaptureOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     req.validate()?
     btm.core.validate_adapter_capture_binding(
         st.source_identity,
@@ -162,6 +162,18 @@ priv fn handle_capture_snapshot(
         st.current_generation,
         [.StagingDir],
     )?
+    let op_lock = match acquire_workspace_op_lock_within(
+        st.recovery_root_dir,
+        st.canonical_source_root,
+        st.lock_timeout_ms,
+    )? {
+        .Acquired { guard } => move guard
+        .Busy { path } => fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.lock_timeout"
+            reason: "timed out waiting for cross-process workspace lock '$path'"
+        }
+    }
+    defer release_workspace_op_lock(move op_lock)
 
     let wt_path = resolve_worktree_path(st, req.worktree_id)?
     let (canon_wt, _) = verify_canonical_git_worktree(wt_path, st.git_timeout_ns)?
@@ -233,9 +245,14 @@ priv fn handle_capture_snapshot(
     let rel_path = "workspace/snapshot_$seq.json"
     let ws_subdir = std.path.normalize("$staging_dir/workspace")
     let blob_path = std.path.normalize("$staging_dir/$rel_path")
+    let tmp_salt = st.next_tmp_seq
+    st.next_tmp_seq = tmp_salt + 1
+    let marker_temp_path = allocate_journaled_temp_path(parent_dir, "btm-ws-excl", tmp_salt)
+    let blob_temp_path = allocate_journaled_temp_path(ws_subdir, "btm-ws-excl", tmp_salt + 1)
 
-    // Persist durable operation intent BEFORE creating staging directory or marker so a hard
-    // `kill -9` at any step is cleanly rolled back by `reconcile_on_startup`.
+    // Persist durable operation intent (including the exact pre-allocated staging temp filenames)
+    // BEFORE creating staging directory, marker, or temp files so a hard `kill -9` at ANY step
+    // (including mid-write of `.btm-ws-excl-*.tmp`) is cleanly rolled back by `reconcile_on_startup`!
     let (op_bound, next_op) = create_exclusive_op_journal(
         st.recovery_root_dir,
         st.next_op_seq,
@@ -253,6 +270,8 @@ priv fn handle_capture_snapshot(
                 ws_subdir: ws_subdir.clone()
                 blob_path: blob_path.clone()
                 ownership: req.staging_destination.ownership.clone()
+                marker_temp_path: .Some(marker_temp_path.clone())
+                blob_temp_path: .Some(blob_temp_path.clone())
             }
             record_digest: ""
         },
@@ -299,6 +318,8 @@ priv fn handle_capture_snapshot(
                 blob_path: blob_path.clone()
                 ownership: req.staging_destination.ownership.clone()
                 staging_dir_id: .Some(staging_dir_id)
+                marker_temp_path: .Some(marker_temp_path.clone())
+                blob_temp_path: .Some(blob_temp_path.clone())
             }
             ..op_bound.rec.clone()
         },
@@ -318,7 +339,12 @@ priv fn handle_capture_snapshot(
         owned_staging_files: []
     }
     let pending_bytes = std.bytes.of_str(std.json.encode(pending_sidecar))
-    let marker_fid = match try create_exclusive_file_bytes_bound(marker_path, pending_bytes, .Some(0o600u32)) {
+    let marker_fid = match try create_exclusive_file_at_temp_path(
+        marker_path,
+        marker_temp_path,
+        pending_bytes,
+        .Some(0o600u32),
+    ) {
         .Ok(.Some(fid)) => fid
         .Ok(.None) => {
             let _ = try_remove_empty_dir(staging_dir)
@@ -349,6 +375,8 @@ priv fn handle_capture_snapshot(
                 ownership: req.staging_destination.ownership.clone()
                 staging_dir_id: .Some(staging_dir_id)
                 marker_file_id: .Some(marker_fid)
+                marker_temp_path: .Some(marker_temp_path.clone())
+                blob_temp_path: .Some(blob_temp_path.clone())
             }
             ..op_bound.rec.clone()
         },
@@ -363,8 +391,30 @@ priv fn handle_capture_snapshot(
         }
     }
 
-    // Publish snapshot blob atomically via exclusive temp file + no-clobber link.
-    let blob_fid = match try create_exclusive_file_bytes_bound(blob_path, bundle_bytes, .Some(0o644u32)) {
+    // Hard crash simulation mid-blob write (NO inline cleanup!): leaves our exact recorded
+    // `.btm-ws-excl-*.tmp` temp file inside `ws_subdir` so `reconcile_on_startup` proves
+    // clean removal of recorded temp files while continuing to preserve foreign files!
+    if st.fault_point is .HardCrashCaptureMidBlobWrite {
+        st.fault_point = .None
+        let _ = stage_exclusive_temp_file_at_path(
+            blob_temp_path,
+            std.bytes.of_str("{\"partial_capture_write\":true"),
+            0o644u32,
+            .Ordered,
+        )?
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "capture_snapshot.hard_crash_mid_blob_write"
+            reason: "simulated hard kill -9 mid-write leaving recorded temp file '$blob_temp_path'; run reconcile_on_startup"
+        }
+    }
+
+    // Publish snapshot blob atomically via pre-journaled exclusive temp file + no-clobber link.
+    let blob_fid = match try create_exclusive_file_at_temp_path(
+        blob_path,
+        blob_temp_path,
+        bundle_bytes,
+        .Some(0o644u32),
+    ) {
         .Ok(.Some(fid)) => fid
         .Ok(.None) => {
             cleanup_failed_capture_staging(blob_path, .None, ws_subdir, staging_dir, marker_path, .Some(marker_fid))
@@ -396,6 +446,8 @@ priv fn handle_capture_snapshot(
                 staging_dir_id: .Some(staging_dir_id)
                 marker_file_id: .Some(marker_fid)
                 blob_file_id: .Some(blob_fid)
+                marker_temp_path: .Some(marker_temp_path.clone())
+                blob_temp_path: .Some(blob_temp_path.clone())
             }
             ..op_bound.rec.clone()
         },
@@ -494,7 +546,7 @@ priv fn handle_capture_snapshot(
 priv fn handle_restore_disposable(
     mut st: AdapterState,
     req: btm.core.WorkspaceRestoreRequest,
-) -> btm.core.RestoreOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> btm.core.RestoreOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     if btm.core.check_adapter_restore_preconditions(
         st.source_identity,
         req.expected_source_identity,
@@ -507,6 +559,18 @@ priv fn handle_restore_disposable(
         return refusal
     }
     btm.core.validate_artifact_for_adapter(req.materialized.artifact, [.WorkspaceSnapshot])?
+    let op_lock = match acquire_workspace_op_lock_within(
+        st.recovery_root_dir,
+        st.canonical_source_root,
+        st.lock_timeout_ms,
+    )? {
+        .Acquired { guard } => move guard
+        .Busy { path } => fail btm.core.AdapterError.TransientFailure {
+            operation: "restore_disposable.lock_timeout"
+            reason: "timed out waiting for cross-process workspace lock '$path'"
+        }
+    }
+    defer release_workspace_op_lock(move op_lock)
 
     let dest_id = req.destination.destination_identity
     let dest_dir = resolve_fork_dir_path(st, dest_id)
@@ -593,7 +657,11 @@ priv fn handle_restore_disposable(
             st.git_timeout_ns,
             st.max_file_bytes,
         )) is .Err(err) {
-            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
+            let reg_res = try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)
+            if !path_present_or_dangling(stage_dir) && reg_res == .Ok(false) {
+                remove_bound_op_journal(st.recovery_root_dir, op_bound)
+            }
             fail err
         }
         let stage_dir_id = stat_bound_dir_id(stage_dir)?
@@ -862,7 +930,11 @@ priv fn handle_restore_disposable(
         st.max_file_bytes,
     )) is .Err(err) {
         let _ = try_remove_empty_dir(rbk_dir)
-        remove_bound_op_journal(st.recovery_root_dir, op_bound)
+        let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
+        let reg_res = try is_worktree_registered(st.canonical_source_root, stage_dir, cleanup_timeout)
+        if !path_present_or_dangling(stage_dir) && reg_res == .Ok(false) {
+            remove_bound_op_journal(st.recovery_root_dir, op_bound)
+        }
         fail err
     }
     let stage_dir_id = stat_bound_dir_id(stage_dir)?
@@ -1140,13 +1212,17 @@ priv fn handle_restore_disposable(
         }
     }
 
+    let cleanup_timeout = std.num.max<u64>(st.git_timeout_ns, 10_000_000_000u64)
     if (try stat_bound_dir_id(rbk_wt)) == .Ok(prior_dir_id) {
-        let _ = remove_git_worktree_best_effort(st.canonical_source_root, rbk_wt, st.git_timeout_ns)
+        let _ = remove_git_worktree_best_effort(st.canonical_source_root, rbk_wt, cleanup_timeout)
     }
     let _ = try_remove_if_file_id(rbk_marker, rbk_marker_fid)
     let _ = try_remove_empty_dir(rbk_dir)
     let _ = sync_dir_best_effort(parent_dir)
-    remove_bound_op_journal(st.recovery_root_dir, op_bound)
+    let rbk_reg = try is_worktree_registered(st.canonical_source_root, rbk_wt, cleanup_timeout)
+    if !path_present_or_dangling(rbk_wt) && rbk_reg == .Ok(false) {
+        remove_bound_op_journal(st.recovery_root_dir, op_bound)
+    }
 
     st.fork_paths.insert(dest_id.clone(), dest_dir)
     let _ = st.cleaned_history.remove(dest_id)
@@ -1167,9 +1243,21 @@ priv fn handle_restore_disposable(
 priv fn handle_cleanup_owned(
     mut st: AdapterState,
     req: btm.core.CleanupRequest,
-) -> btm.core.CleanupOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> btm.core.CleanupOutcome needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     req.validate()?
     req.fencing.verify_against(st.source_identity, st.current_generation)?
+    let op_lock = match acquire_workspace_op_lock_within(
+        st.recovery_root_dir,
+        st.canonical_source_root,
+        st.lock_timeout_ms,
+    )? {
+        .Acquired { guard } => move guard
+        .Busy { path } => fail btm.core.AdapterError.TransientFailure {
+            operation: "cleanup_owned.lock_timeout"
+            reason: "timed out waiting for cross-process workspace lock '$path'"
+        }
+    }
+    defer release_workspace_op_lock(move op_lock)
 
     let rid = req.ownership.resource_identity
     let target_path: str = match req.ownership.resource_kind {
@@ -1376,7 +1464,7 @@ priv fn handle_cleanup_owned(
 /// Real Git and filesystem `btm.core.WorkspaceAdapter` implementation (zero FFI).
 pub layer WorkspaceAdapter.Git(
     move state: std.sync.Shared<std.sync.Mutex<AdapterState>>,
-): btm.core.WorkspaceAdapter needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+): btm.core.WorkspaceAdapter needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process } {
     defer release_ws_adapter_mutex(move state)
 
     fn inspect(

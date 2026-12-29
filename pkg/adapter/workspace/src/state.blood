@@ -24,6 +24,9 @@ pub const DEFAULT_GIT_TIMEOUT_NS: u64 = 30000000000u64
 /// Default per-file safety cap when capturing workspace files (16 MiB).
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 16777216u64
 
+/// Default bounded timeout waiting for the cross-process advisory workspace operation lock (5 s).
+pub const DEFAULT_OP_LOCK_TIMEOUT_MS: u64 = 5000u64
+
 /// Portable filesystem `(dev, ino)` identity captured from `std.sys.Stat.file_id()`.
 @derive(Copy, Eq, Show, std.Json)
 pub struct BoundFileId {
@@ -214,6 +217,7 @@ pub struct RecoveryFileEntry {
     pub write_pending: bool = false
     pub written: bool = false
     @std.Json(omit_empty) pub written_file_id: Option<BoundFileId> = .None
+    @std.Json(omit_empty) pub active_temp_path: Option<str> = .None
 }
 
 /// Live watch digest on an independent human-edited file captured before selective undo starts.
@@ -285,6 +289,7 @@ pub struct UndoDiffFallback {
 pub enum FaultPoint {
     None
     FailCaptureBeforeCommit
+    HardCrashCaptureMidBlobWrite
     HardCrashCaptureAfterStagingDir
     FailRestoreBeforePublish
     FailRestoreAfterMoveBeforeMarkerCommit
@@ -295,6 +300,7 @@ pub enum FaultPoint {
     HardCrashHandoffAfterSwapBeforeMarkerCommit
     HardCrashHandoffAfterMarkerCommitBeforeCleanup
     FailUndoBeforeRecoveryAck
+    CrashUndoMidTempStage { file_index: u64 }
     CrashUndoAfterFileWriteBeforeJournalCommit { file_index: u64 }
     CrashUndoAfterFileWrite { file_index: u64 }
     CrashUndoRollbackAfterFileRestore { file_index: u64 }
@@ -338,6 +344,8 @@ pub enum OperationKind {
         @std.Json(omit_empty) staging_dir_id: Option<BoundFileId> = .None
         @std.Json(omit_empty) marker_file_id: Option<BoundFileId> = .None
         @std.Json(omit_empty) blob_file_id: Option<BoundFileId> = .None
+        @std.Json(omit_empty) marker_temp_path: Option<str> = .None
+        @std.Json(omit_empty) blob_temp_path: Option<str> = .None
     }
     RestoreDisposable {
         destination_identity: str
@@ -462,6 +470,7 @@ pub struct AdapterConfig {
     pub recovery_root_dir: Option<str> = .None
     pub git_timeout_ns: u64 = DEFAULT_GIT_TIMEOUT_NS
     pub max_file_bytes: u64 = DEFAULT_MAX_FILE_BYTES
+    pub lock_timeout_ms: u64 = DEFAULT_OP_LOCK_TIMEOUT_MS
 }
 
 /// Mutable runtime state behind `WorkspaceAdapter.Git` (guarded by `Shared<Mutex<...>>`).
@@ -476,6 +485,7 @@ pub struct AdapterState {
     pub source_worktree_id: Option<bdev.contract.WorktreeId>
     pub git_timeout_ns: u64
     pub max_file_bytes: u64
+    pub lock_timeout_ms: u64
     pub next_art_seq: u64
     pub next_tmp_seq: u64
     pub next_recovery_seq: u64
@@ -606,6 +616,7 @@ pub fn AdapterState.new(
         source_worktree_id: config.source_worktree_id.clone()
         git_timeout_ns: if config.git_timeout_ns == 0 { DEFAULT_GIT_TIMEOUT_NS } else { config.git_timeout_ns }
         max_file_bytes: if config.max_file_bytes == 0 { DEFAULT_MAX_FILE_BYTES } else { config.max_file_bytes }
+        lock_timeout_ms: config.lock_timeout_ms
         next_art_seq: 1
         next_tmp_seq: 1
         next_recovery_seq: 1
@@ -1228,6 +1239,294 @@ pub fn stage_exclusive_temp_file_with_mode(
     fail btm.core.AdapterError.TransientFailure {
         operation: "stage_exclusive_temp_file_with_mode.open"
         reason: "exhausted staged temp file allocation attempts in '$parent_dir'"
+    }
+}
+
+/// Allocates a unique hidden temp filename inside `parent_dir` with the given `prefix`
+/// without creating it yet (so its exact path can be durably journaled BEFORE creation).
+pub fn allocate_journaled_temp_path(
+    parent_dir: str,
+    prefix: str,
+    salt: u64,
+) -> str needs { std.sys.Fs } {
+    let (pid, seed) = std.sys.Fs.temp_seed(prefix)
+    let tag = btm.core.sha256_str_digest("btm.ws.jtmp.v1|$parent_dir|$prefix|$pid|$seed|$salt")
+    std.path.normalize("${parent_dir}/.${prefix}-${tag[7..27]}.tmp")
+}
+
+/// Writes and syncs `bytes` into an exact caller-allocated exclusive temp file path `tmp_path`
+/// (`O_CREAT | O_EXCL`) with POSIX `mode`, rejecting symlinks, and returns its `(dev, ino)`.
+pub fn stage_exclusive_temp_file_at_path(
+    tmp_path: str,
+    bytes: [u8],
+    mode: u32,
+    sync_mode: std.os.SyncMode,
+) -> BoundFileId needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_tmp = std.path.normalize(tmp_path)
+    if has_untrusted_symlink_component(norm_tmp) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing staged temp file through symbolic link '$norm_tmp'"
+        }
+    }
+    let create_mode = mode & 0o777u32
+    let fd = try {
+        std.sys.Fs.open_mode_os(
+            std.path.OsPath.from_str(norm_tmp),
+            std.sys.OpenHow.ReadWriteCreateNew,
+            create_mode,
+        )?
+    } catch {
+        io_err => fail btm.core.AdapterError.TransientFailure {
+            operation: "stage_exclusive_temp_file_at_path.open"
+            reason: "failed creating exclusive temp file '$norm_tmp': $io_err"
+        }
+    }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = remove_temp_best_effort(norm_tmp)
+        fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "failed stating exclusive temp file '$norm_tmp'"
+        }
+    }
+    let .Some(id) = st.file_id() else {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = remove_temp_best_effort(norm_tmp)
+        fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "missing file_id on exclusive temp file '$norm_tmp'"
+        }
+    }
+    let fid = BoundFileId { dev: id.dev, ino_low: id.low, ino_high: id.high }
+    let wres = try {
+        if !bytes.is_empty() {
+            std.sys.Fs.write_all(fd, bytes)?
+        }
+        std.sys.Fs.sync(fd, sync_mode)?
+    }
+    if wres is .Err(io_err) {
+        std.sys.Fs.close_quiet(move fd)
+        let _ = try_remove_if_file_id(norm_tmp, fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "stage_exclusive_temp_file_at_path.write"
+            reason: "failed writing exclusive temp file '$norm_tmp': $io_err"
+        }
+    }
+    try {
+        std.sys.Fs.close(move fd)?
+    } catch {
+        io_err => {
+            let _ = try_remove_if_file_id(norm_tmp, fid)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "stage_exclusive_temp_file_at_path.close"
+                reason: "failed closing exclusive temp file '$norm_tmp': $io_err"
+            }
+        }
+    }
+    fid
+}
+
+/// Atomically creates a brand-new regular file at `dest_path` using an exact pre-journaled
+/// exclusive sibling temp path `temp_path` (`O_CREAT | O_EXCL`), then publishing via no-clobber
+/// `hard_link(2)` and identity-checked temp unlink.
+pub fn create_exclusive_file_at_temp_path(
+    dest_path: str,
+    temp_path: str,
+    bytes: [u8],
+    mode: Option<u32>,
+) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let norm_dest = std.path.normalize(dest_path)
+    let norm_tmp = std.path.normalize(temp_path)
+    if has_untrusted_symlink_component(norm_dest) || has_untrusted_symlink_component(norm_tmp) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing exclusive file creation through symbolic link ('$norm_dest' / '$norm_tmp')"
+        }
+    }
+    if norm_tmp == norm_dest {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "temporary file path '$norm_tmp' aliases destination '$norm_dest'"
+        }
+    }
+    if probe_path_exists_strict(norm_dest)? {
+        return .None
+    }
+    let parent_dir = match try std.path.parent(norm_dest) {
+        .Ok(p) if !p.is_empty() => p
+        _ => "."
+    }
+    let create_mode: u32 = match mode {
+        .Some(m) => m & 0o777u32
+        .None => 0o644u32
+    }
+    let tmp_fid = stage_exclusive_temp_file_at_path(norm_tmp, bytes, create_mode, .Ordered)?
+    let payload: Vec<u8> = Vec.with_capacity(bytes.len())
+    for b in bytes {
+        payload.push(b)
+    }
+    if !file_matches_bound(norm_tmp, tmp_fid, payload) {
+        let _ = try_remove_if_file_id(norm_tmp, tmp_fid)
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "create_exclusive_file_at_temp_path.verify_temp"
+            reason: "temporary file '$norm_tmp' drifted before publication to '$norm_dest'"
+        }
+    }
+    match try hard_link_no_clobber(norm_tmp, norm_dest) {
+        .Ok(.Committed) => {
+            if !try_remove_if_file_id(norm_tmp, tmp_fid) {
+                let _ = try_remove_if_file_id(norm_dest, tmp_fid)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "create_exclusive_file_at_temp_path.unlink_temp"
+                    reason: "cannot safely remove temporary file '$norm_tmp' after linking '$norm_dest'"
+                }
+            }
+            let _ = sync_dir_best_effort(parent_dir)
+            .Some(tmp_fid)
+        }
+        .Ok(.AlreadyExists) => {
+            let _ = try_remove_if_file_id(norm_tmp, tmp_fid)
+            .None
+        }
+        .Err(err) => {
+            let _ = try_remove_if_file_id(norm_tmp, tmp_fid)
+            fail err.clone()
+        }
+    }
+}
+
+/// Deterministic cross-process advisory `flock` lock file path under `recovery_root_dir`.
+pub fn workspace_operation_lock_path(recovery_root_dir: str) -> str {
+    std.path.normalize("$recovery_root_dir/.btm-workspace-op.lock")
+}
+
+/// Linear guard holding an exclusive cross-process `flock` lock on `.btm-workspace-op.lock`.
+/// Zero `.Ffi` (pure `std.sys.Fs.lock`). Released deterministically on scope exit or kernel
+/// process death (`kill -9`).
+pub linear struct OpLockGuard {
+    fd: std.os.Fd
+}
+
+/// Releases a held `OpLockGuard` cleanly.
+pub fn release_workspace_op_lock(move guard: OpLockGuard) needs { std.sys.Fs } {
+    let OpLockGuard { fd } = move guard
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.Unlock) {
+        .Ok(_) => ()
+        .Err(_) => ()
+    }
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Linear outcome of attempting to acquire the cross-process workspace operation lock.
+pub linear enum LockAcquireResult {
+    Acquired { guard: OpLockGuard }
+    Busy { path: str }
+}
+
+priv fn open_workspace_lock_fd(
+    recovery_root_dir: str,
+    canonical_source_root: str,
+) -> (str, std.os.Fd) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let lock_path = workspace_operation_lock_path(recovery_root_dir)
+    if has_untrusted_symlink_component(recovery_root_dir)
+        || has_untrusted_symlink_component(lock_path)
+        || path_aliases_or_contains_source(lock_path, canonical_source_root)
+    {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "workspace operation lock path '$lock_path' traverses a symlink or overlaps source worktree '$canonical_source_root'"
+        }
+    }
+    ensure_real_dir_all(recovery_root_dir)?
+    let fd = try {
+        std.sys.Fs.open(lock_path, std.sys.OpenHow.ReadWriteCreateNoFollow)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "workspace_op_lock.open"
+            reason: "failed opening cross-process lock file '$lock_path': $err"
+        }
+    }
+    let .Ok(st) = try std.sys.Fs.stat_fd(fd) else {
+        std.sys.Fs.close_quiet(move fd)
+        fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "failed stating cross-process lock file '$lock_path'"
+        }
+    }
+    if !(st.kind is .File) {
+        std.sys.Fs.close_quiet(move fd)
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "cross-process lock path '$lock_path' is not a regular file"
+        }
+    }
+    (lock_path, move fd)
+}
+
+/// Non-blocking cross-process `flock(LOCK_EX | LOCK_NB)` acquisition (used by
+/// `reconcile_on_startup` so concurrent reconciliation immediately skips/refuses while another
+/// process holds an active workspace mutation lock).
+pub fn try_acquire_workspace_op_lock_nonblocking(
+    recovery_root_dir: str,
+    canonical_source_root: str,
+) -> LockAcquireResult needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let (lock_path, fd) = open_workspace_lock_fd(recovery_root_dir, canonical_source_root)?
+    match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+        .Ok(_) => LockAcquireResult.Acquired {
+            guard: OpLockGuard { fd: move fd }
+        }
+        .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+            std.sys.Fs.close_quiet(move fd)
+            LockAcquireResult.Busy { path: lock_path }
+        }
+        .Err(err) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "workspace_op_lock.acquire"
+                reason: "failed acquiring non-blocking cross-process lock '$lock_path': $err"
+            }
+        }
+    }
+}
+
+/// Bounded cross-process `flock(LOCK_EX | LOCK_NB)` acquisition with exponential backoff up to
+/// `timeout_ms` (matching `pkg/adapter/sqlite`'s quiescence lock pattern, zero `.Ffi`).
+pub fn acquire_workspace_op_lock_within(
+    recovery_root_dir: str,
+    canonical_source_root: str,
+    timeout_ms: u64,
+) -> LockAcquireResult needs { std.sys.Clock, std.sys.Fs } fails { btm.core.AdapterError } {
+    let (lock_path, fd) = open_workspace_lock_fd(recovery_root_dir, canonical_source_root)?
+    let deadline_ns: Option<u64> = if timeout_ms == 0 {
+        .None
+    } else {
+        .Some(std.sys.Clock.now() + timeout_ms * 1_000_000u64)
+    }
+    let max_backoff_ns: u64 = 16_000_000u64
+    loop (wait_ns: u64 = 1_000_000u64) {
+        match try std.sys.Fs.lock(fd, std.os.FlockMode.ExclusiveNonBlocking) {
+            .Ok(_) => break LockAcquireResult.Acquired {
+                guard: OpLockGuard { fd: move fd }
+            }
+            .Err(std.sys.IoError { kind: .WouldBlock, .. }) => {
+                let .Some(limit) = deadline_ns else {
+                    std.sys.Fs.close_quiet(move fd)
+                    break LockAcquireResult.Busy { path: lock_path.clone() }
+                }
+                let now = std.sys.Clock.now()
+                if now >= limit {
+                    std.sys.Fs.close_quiet(move fd)
+                    break LockAcquireResult.Busy { path: lock_path.clone() }
+                }
+                let step = std.num.min<u64>(wait_ns, limit - now)
+                std.sys.Clock.sleep(std.time.nanos(step))
+                let next_wait = if wait_ns >= max_backoff_ns / 2 { max_backoff_ns } else { wait_ns * 2 }
+                continue(next_wait)
+            }
+            .Err(err) => {
+                std.sys.Fs.close_quiet(move fd)
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "workspace_op_lock.acquire"
+                    reason: "failed acquiring cross-process lock '$lock_path': $err"
+                }
+            }
+        }
     }
 }
 

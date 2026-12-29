@@ -540,6 +540,27 @@ pub fn build_workspace_snapshot_bundle(
         }
     }
 
+    // 0. Refuse tracked files with Git `assume-unchanged` (lowercase tag) or `skip-worktree`
+    //    (`S`) index flags, because Git hides live working-tree edits on those paths and would
+    //    otherwise produce a silently incomplete snapshot.
+    let verbose_index = git_ls_files_verbose(canonical_root, timeout_ns)?
+    for (tag, rel_path) in verbose_index {
+        if tag >= 'a' && tag <= 'z' {
+            return BuildSnapshotResult.RefusedUnsupported {
+                unsupported_item: rel_path.clone()
+                required: true
+                reason: "tracked file '$rel_path' has Git assume-unchanged index flag set; refusing incomplete workspace capture"
+            }
+        }
+        if tag == 'S' {
+            return BuildSnapshotResult.RefusedUnsupported {
+                unsupported_item: rel_path.clone()
+                required: true
+                reason: "tracked file '$rel_path' has Git skip-worktree index flag set; refusing incomplete workspace capture"
+            }
+        }
+    }
+
     // 1. Capture exact staged changes (`HEAD` -> index).
     // Never silently drop a modified tracked file matching an exclusion rule: fail closed!
     let raw_staged = git_diff_cached_raw(canonical_root, timeout_ns)?
@@ -1094,14 +1115,85 @@ priv fn verify_payload_in_worktree(
     }
 }
 
-/// Best-effort `git worktree prune` for cleanup paths.
-pub fn prune_git_worktrees_best_effort(
+/// Targeted removal of ONLY the single `<git-common-dir>/worktrees/<entry>` admin directory
+/// whose `gitdir` file resolves strictly to `<worktree_dir>/.git`. NEVER invokes repo-wide
+/// `git worktree prune` and NEVER touches unrelated user worktree entries (even temporarily
+/// missing/unmounted ones).
+priv fn remove_targeted_worktree_admin_entry(
     source_repo_root: str,
+    worktree_dir: str,
     timeout_ns: u64,
-) -> bool needs { std.sys.Env, std.sys.Process } {
-    match try run_git_raw(source_repo_root, ["worktree", "prune"], false, timeout_ns) {
-        .Ok(_) => true
-        .Err(_) => false
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+    if path_aliases_or_contains_source(worktree_dir, source_repo_root) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing targeted worktree metadata removal for source-aliased path '$worktree_dir'"
+        }
+    }
+    let common_dir = git_common_dir(source_repo_root, timeout_ns)?
+    let worktrees_admin = std.path.normalize("$common_dir/worktrees")
+    if !path_present_or_dangling(worktrees_admin) {
+        return
+    }
+    if has_untrusted_symlink_component(worktrees_admin) || is_symlink_path(worktrees_admin) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "git worktrees admin directory '$worktrees_admin' traverses a symbolic link"
+        }
+    }
+    let entries = try {
+        std.sys.Fs.list(worktrees_admin)?
+    } catch {
+        err => fail btm.core.AdapterError.TransientFailure {
+            operation: "worktree.list_admin"
+            reason: "failed listing '$worktrees_admin': $err"
+        }
+    }
+    let norm_target = std.path.normalize(worktree_dir)
+    let canon_target = canonicalize_with_existing_ancestor(norm_target)
+    for ent in entries {
+        if ent.name.is_empty() || ent.name == "." || ent.name == ".." {
+            continue
+        }
+        let entry_dir = std.path.normalize("$worktrees_admin/${ent.name}")
+        let lst_res = try std.sys.Fs.lstat(entry_dir)
+        let .Ok(lst) = lst_res else { continue }
+        if !(lst.kind is .Dir) {
+            continue
+        }
+        let gitdir_file = std.path.normalize("$entry_dir/gitdir")
+        let g_lst = try std.sys.Fs.lstat(gitdir_file)
+        if !(g_lst is .Ok(gs) && gs.kind is .File) {
+            continue
+        }
+        let raw_gd_opt: Option<str> = try std.sys.Fs.read_text(gitdir_file)
+        let .Some(raw_gd) = raw_gd_opt else { continue }
+        let trimmed = raw_gd.trim()
+        if !trimmed.ends_with("/.git") || trimmed.len() <= 5 {
+            continue
+        }
+        let reg_wt = trimmed[0..(trimmed.len() - 5)].clone()
+        let norm_reg = std.path.normalize(reg_wt)
+        let canon_reg = canonicalize_with_existing_ancestor(norm_reg)
+        let matches = norm_reg == norm_target
+            || canon_reg == canon_target
+            || norm_reg == canon_target
+            || canon_reg == norm_target
+        if !matches {
+            continue
+        }
+        if path_aliases_or_contains_source(reg_wt, source_repo_root) {
+            fail btm.core.AdapterError.PreconditionFailed {
+                reason: "worktree admin entry '$entry_dir' resolves to source worktree; refusing removal"
+            }
+        }
+        try {
+            std.sys.Fs.remove_tree(entry_dir)?
+        } catch {
+            err => fail btm.core.AdapterError.TransientFailure {
+                operation: "worktree.remove_admin_entry"
+                reason: "failed removing targeted worktree admin dir '$entry_dir': $err"
+            }
+        }
+        let _ = sync_dir_best_effort(worktrees_admin)
     }
 }
 
@@ -1117,8 +1209,30 @@ pub fn remove_git_worktree_best_effort(
     }
 }
 
-/// Safely removes a disposable worktree directory created via `git worktree add` (used for
-/// staging cleanup, rollback, and `cleanup_owned`), never touching the source worktree.
+priv fn run_git_remove_double_force_best_effort(
+    source_repo_root: str,
+    worktree_dir: str,
+    timeout_ns: u64,
+) -> bool needs { std.sys.Env, std.sys.Process } {
+    match try run_git_raw(
+        source_repo_root,
+        ["worktree", "remove", "-f", "-f", "--", worktree_dir.clone()],
+        false,
+        timeout_ns,
+    ) {
+        .Ok(r) => r.exit_code == 0i32
+        .Err(_) => false
+    }
+}
+
+/// Safely removes ONLY the exact verified disposable worktree at `worktree_dir` (including
+/// `locked initializing` entries left by interrupted/timed-out `git worktree add`):
+/// 1. Uses targeted `git worktree remove -f -f -- <worktree_dir>` (NEVER repo-wide `git worktree prune`).
+/// 2. Removes remaining directory contents if still present on disk (refusing symlinks & source).
+/// 3. Falls back to removing ONLY the single `<git-common-dir>/worktrees/<entry>` matching
+///    `worktree_dir/.git` if still registered.
+/// 4. Verifies via `git worktree list --porcelain -z` that `worktree_dir` is ACTUALLY GONE,
+///    failing closed if the registration still persists!
 pub fn remove_git_worktree_force(
     source_repo_root: str,
     worktree_dir: str,
@@ -1129,12 +1243,13 @@ pub fn remove_git_worktree_force(
             reason: "refusing git worktree remove on source-aliased path '$worktree_dir'"
         }
     }
-    let res = run_git_raw(
-        source_repo_root,
-        ["worktree", "remove", "--force", worktree_dir.clone()],
-        false,
-        timeout_ns,
-    )?
+    if is_symlink_path(worktree_dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "refusing worktree removal on symbolic link '$worktree_dir'"
+        }
+    }
+    let cleanup_timeout = std.num.max<u64>(timeout_ns, 10_000_000_000u64)
+    let _ = run_git_remove_double_force_best_effort(source_repo_root, worktree_dir, cleanup_timeout)
     if path_present_or_dangling(worktree_dir) {
         if is_symlink_path(worktree_dir) {
             fail btm.core.AdapterError.PreconditionFailed {
@@ -1149,9 +1264,22 @@ pub fn remove_git_worktree_force(
                 reason: "failed removing worktree directory '$worktree_dir': $err"
             }
         }
-        let _ = prune_git_worktrees_best_effort(source_repo_root, timeout_ns)
-    } else if res.exit_code != 0i32 {
-        let _ = prune_git_worktrees_best_effort(source_repo_root, timeout_ns)
+        let _ = run_git_remove_double_force_best_effort(source_repo_root, worktree_dir, cleanup_timeout)
+    }
+    if is_worktree_registered(source_repo_root, worktree_dir, cleanup_timeout)? {
+        remove_targeted_worktree_admin_entry(source_repo_root, worktree_dir, cleanup_timeout)?
+    }
+    if path_present_or_dangling(worktree_dir) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "worktree.remove_verify_dir"
+            reason: "disposable worktree directory '$worktree_dir' still exists after targeted removal"
+        }
+    }
+    if is_worktree_registered(source_repo_root, worktree_dir, cleanup_timeout)? {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "worktree.remove_verify_registration"
+            reason: "disposable worktree '$worktree_dir' is still registered in git worktree list after targeted removal"
+        }
     }
 }
 
@@ -1176,8 +1304,10 @@ pub fn materialize_bundle_into_worktree(
             reason: "refusing restore of incomplete snapshot bundle with excluded tracked modifications"
         }
     }
+    let cleanup_timeout = std.num.max<u64>(timeout_ns, 10_000_000_000u64)
     // Create isolated detached git worktree at exact captured HEAD revision.
-    // Clean up and prune immediately on ANY failure or timeout so no unmarked worktree leaks!
+    // On ANY failure or timeout, perform targeted double-force removal (cleaning up even
+    // `locked initializing` entries) WITHOUT repo-wide `git worktree prune`!
     if (try run_git_checked_bytes(
         source_repo_root,
         ["worktree", "add", "--detach", target_dir.clone(), bundle.head_revision.clone()],
@@ -1185,8 +1315,7 @@ pub fn materialize_bundle_into_worktree(
         timeout_ns,
         "git worktree add --detach",
     )) is .Err(err) {
-        let _ = remove_git_worktree_best_effort(source_repo_root, target_dir, timeout_ns)
-        let _ = prune_git_worktrees_best_effort(source_repo_root, timeout_ns)
+        let _ = remove_git_worktree_best_effort(source_repo_root, target_dir, cleanup_timeout)
         fail err
     }
 

@@ -52,7 +52,7 @@ priv fn mk_dest(
     }
 }
 
-priv fn git_test(repo_dir: str, args: Vec<str>) needs { std.sys.Process } fails { btm.core.AdapterError } {
+priv fn git_test(repo_dir: str, args: Vec<str>) needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
     let _ = run_git_checked_bytes(repo_dir, args, false, DEFAULT_GIT_TIMEOUT_NS, "test git")?
 }
 
@@ -70,7 +70,7 @@ priv fn write_test_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs }
     let _ = write_file_atomic_with_mode(path, bytes, .Some(mode), .Ordered)?
 }
 
-priv fn init_test_git_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+priv fn init_test_git_repo(repo_dir: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     ensure_real_dir_all(repo_dir)?
     git_test(repo_dir, ["init", "-b", "main"])?
     git_test(repo_dir, ["config", "user.name", "BTM Test"])?
@@ -83,7 +83,7 @@ priv fn init_test_git_repo(repo_dir: str) needs { std.sys.Fs, std.sys.Process } 
 priv fn snapshot_source_tree_invariance(
     repo_dir: str,
     rel_files: Vec<str>,
-) -> str needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     let buf = std.bytes.Bytes.with_capacity(512)
     let status_raw = run_git_checked_bytes(
         repo_dir,
@@ -1996,8 +1996,8 @@ test "workspace adapter: selective-undo crash boundaries support exact post-rest
                 approval: bdev.contract.MutationApproval {
                     target_identity: target_id.clone()
                     generation: 2
-                    plan_digest: plan2.plan_digest
-                    content_fingerprint: plan2.content_fingerprint
+                    plan_digest: plan2.plan_digest.clone()
+                    content_fingerprint: plan2.content_fingerprint.clone()
                 }
             })) is .Err(.TransientFailure { .. })
             let .Some(rec_id_2) = std.sync.Shared.with_mutex(st_h) { st => st.last_recovery_point_id.clone() } else {
@@ -2010,9 +2010,24 @@ test "workspace adapter: selective-undo crash boundaries support exact post-rest
             assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "a_external_human_edit\n"
             assert load_recovery_point(recovery_root, rec_id_2)?.phase == .ManualRecoveryConflict
 
-            // Case 4: Mid-write external human edit lands on b.txt right BEFORE writing b.txt ->
-            //         apply_selective_undo halts WITHOUT overwriting b.txt, and rollback halts
-            //         in HaltedIdentityDrifted preserving b.txt's human edit!
+            // Case 4: Unresolved ManualRecoveryConflict blocks starting a new undo on the same
+            //         worktree until explicitly acknowledged, after which mid-write human edit
+            //         before file 1 halts cleanly without overwriting b.txt!
+            assert btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_id.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id.clone()
+                    generation: 2
+                    plan_digest: plan2.plan_digest
+                    content_fingerprint: plan2.content_fingerprint
+                }
+            })? is .RefusedPrecondition { .. }
+            let acked = acknowledge_manual_recovery_resolved(AdapterState.new(cfg)?, rec_id_2, f2)?
+            assert acked.phase == .ManuallyResolved
+
             write_test_file("$repo_dir/a.txt", "a_agent\n")?
             write_test_file("$repo_dir/b.txt", "b_agent\n")?
             let plan3 = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
@@ -2248,5 +2263,962 @@ test "workspace adapter: selective undo cleanly reverses agent file creation, ag
             assert std.sys.Fs.read_text("$repo_dir/deleted_by_agent.txt")? == "keep_this_file\n"
             assert ((std.sys.Fs.lstat("$repo_dir/tool.sh")?.mode.to_u32()) & 0o111u32) == 0u32
         }
+    }
+}
+
+// ============================================================================
+// 11. Regression Tests for Review Findings: Staged-Delete + Approved Untracked,
+//     Intent-to-Add Index Entries, Write-Ahead Undo Intent, Non-Clobbering
+//     Recovery IDs Across Restarts, and Pre-Image-Bound Undo Replacement
+// ============================================================================
+
+test "workspace adapter: snapshot capture and restore preserve staged-delete-recreated allowlisted paths and intent-to-add index entries" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-ita-recreate-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_root = td.join("forks")?
+        init_test_git_repo(repo_dir)?
+
+        write_test_file("$repo_dir/base.txt", "base_line\n")?
+        write_test_file("$repo_dir/recreated.txt", "tracked_original_v1\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "base"])?
+
+        // 1. Staged deletion (`git rm --cached`) with a brand-new untracked file at the same path!
+        git_test(repo_dir, ["rm", "--cached", "recreated.txt"])?
+        write_test_file("$repo_dir/recreated.txt", "recreated_untracked_v2\n")?
+
+        // 2. Intent-to-add (`git add -N`) entries: regular, empty, executable, and post-add-N deleted!
+        write_test_file("$repo_dir/ita_reg.txt", "intent_regular_payload\n")?
+        write_test_bytes("$repo_dir/ita_empty.txt", [], 0o644u32)?
+        write_test_bytes("$repo_dir/ita_exec.sh", std.bytes.of_str("#!/bin/sh\necho ita\n"), 0o755u32)?
+        write_test_file("$repo_dir/ita_del.txt", "to_be_deleted_after_n\n")?
+        git_test(repo_dir, ["add", "-N", "ita_reg.txt", "ita_empty.txt", "ita_exec.sh", "ita_del.txt"])?
+        std.sys.Fs.remove("$repo_dir/ita_del.txt")?
+
+        let watched: Vec<str> = ["base.txt", "recreated.txt", "ita_reg.txt", "ita_empty.txt", "ita_exec.sh", "ita_del.txt"]
+        let inv_before = snapshot_source_tree_invariance(repo_dir, watched)?
+        let src_staged_before = compute_staged_index_digest(repo_dir, DEFAULT_GIT_TIMEOUT_NS)?
+
+        let target_id = "wt:main:ita-recreate"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_ita_000001")?
+        let cp_id = bdev.contract.CheckpointId.from_str("cp_ita_000001")?
+        let owner = mk_owner("owner_ita", "run_ita_01", .Some("fk_ita_00001"))
+        let f2 = mk_fence(target_id, 2, "holder_ita")
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_root
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        let ws_l = std.sync.Shared.share(st_h)
+        provide { WorkspaceAdapter.Git(move ws_l) } {
+            // Under RefuseUntracked, recreated.txt is untracked on disk so capture must refuse it.
+            assert btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                worktree_id: wt_id.clone()
+                source_identity: target_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:ws:ita_refuse", target_id, owner, 2)
+                fencing: f2.clone()
+                untracked_policy: .RefuseUntracked
+            })? is .RefusedUnsupportedState { unsupported_item: "recreated.txt", required: true, .. }
+
+            // Under ApprovedAllowlist for recreated.txt, capture preserves BOTH the staged deletion +
+            // untracked recreation AND all 4 intent-to-add index entries!
+            let stg_id = "stage:ws:ita_ok"
+            let .Captured { artifact, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                checkpoint_id: cp_id.clone()
+                worktree_id: wt_id.clone()
+                source_identity: target_id.clone()
+                staging_destination: mk_dest(.StagingDir, stg_id, target_id, owner, 2)
+                fencing: f2.clone()
+                untracked_policy: .ApprovedAllowlist { relative_paths: ["recreated.txt"] }
+            })? else { std.test.fail_msg("expected Captured for ita + recreated"); return }
+
+            let stg_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg_id) }
+            let mat = materialize_staged_artifact_for_test(stg_dir, cp_id, artifact, "lease_ita", 2)?
+
+            let fork_id = "wt:fork:ita_01"
+            let fork_dest = mk_dest(.Worktree, fork_id, target_id, owner, 2)
+            assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                checkpoint_id: cp_id
+                materialized: mat
+                destination: fork_dest.clone()
+                fencing: f2.clone()
+                expected_source_identity: target_id
+            })? is .Restored { .. }
+
+            let fork_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_dir_path(st, fork_id) }
+
+            // 1. Exact Git index digest matches source (staged deletion + all 4 intent-to-add entries!).
+            assert compute_staged_index_digest(fork_dir, DEFAULT_GIT_TIMEOUT_NS)? == src_staged_before
+
+            // 2. Staged deletion + untracked recreated.txt preserved faithfully!
+            assert std.sys.Fs.read_text("$fork_dir/recreated.txt")? == "recreated_untracked_v2\n"
+            let statuses = git_status_porcelain(fork_dir, DEFAULT_GIT_TIMEOUT_NS)?
+            let saw_recreated_deleted = false
+            let saw_recreated_untracked = false
+            let saw_ita_reg = false
+            let saw_ita_exec = false
+            for entry in statuses {
+                if entry.path == "recreated.txt" && entry.x == 'D' && entry.y == ' ' {
+                    saw_recreated_deleted = true
+                }
+                if entry.path == "recreated.txt" && entry.x == '?' && entry.y == '?' {
+                    saw_recreated_untracked = true
+                }
+                if entry.path == "ita_reg.txt" && entry.x == ' ' && entry.y == 'A' {
+                    saw_ita_reg = true
+                }
+                if entry.path == "ita_exec.sh" && entry.x == ' ' && entry.y == 'A' {
+                    saw_ita_exec = true
+                }
+            }
+            assert saw_recreated_deleted
+            assert saw_recreated_untracked
+            assert saw_ita_reg
+            assert saw_ita_exec
+
+            // 3. Working-tree contents, executable modes, and deleted intent-to-add absence all match!
+            assert std.sys.Fs.read_text("$fork_dir/ita_reg.txt")? == "intent_regular_payload\n"
+            assert std.sys.Fs.read("$fork_dir/ita_empty.txt")?.is_empty()
+            assert std.sys.Fs.read_text("$fork_dir/ita_exec.sh")? == "#!/bin/sh\necho ita\n"
+            assert ((std.sys.Fs.lstat("$fork_dir/ita_exec.sh")?.mode.to_u32()) & 0o111u32) != 0u32
+            assert ((std.sys.Fs.lstat("$fork_dir/ita_reg.txt")?.mode.to_u32()) & 0o111u32) == 0u32
+            assert !path_exists_safe("$fork_dir/ita_del.txt")
+
+            assert btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_dest.ownership
+                fencing: f2
+            })? is .Cleaned { .. }
+        }
+
+        // Source worktree and .git/index remained 100% untouched!
+        assert snapshot_source_tree_invariance(repo_dir, watched)? == inv_before
+    }
+}
+
+test "workspace adapter: selective undo persists write-ahead intent, allocates non-clobbering recovery IDs across restarts, and binds writes to pre-image" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-undo-wal-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_root = td.join("forks")?
+        let recovery_root = td.join("recovery")?
+        init_test_git_repo(repo_dir)?
+
+        write_test_file("$repo_dir/a.txt", "a_base\n")?
+        write_test_file("$repo_dir/b.txt", "b_base\n")?
+        write_test_file("$repo_dir/deleted_by_agent.txt", "restore_me\n")?
+        write_test_file("$repo_dir/human.txt", "human_keep\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "base"])?
+
+        let target_id = "wt:main:undo-wal"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_uwal_00001")?
+        let cp_ab = bdev.contract.CheckpointId.from_str("cp_uwal_ab_01")?
+        let cp_del = bdev.contract.CheckpointId.from_str("cp_uwal_del01")?
+        let f2 = mk_fence(target_id, 2, "holder_uwal")
+
+        let b_ab = snapshot_worktree_files(repo_dir, ["a.txt", "b.txt"], DEFAULT_MAX_FILE_BYTES)?
+        let b_del = snapshot_worktree_files(repo_dir, ["deleted_by_agent.txt"], DEFAULT_MAX_FILE_BYTES)?
+
+        write_test_file("$repo_dir/a.txt", "a_agent\n")?
+        write_test_file("$repo_dir/b.txt", "b_agent\n")?
+        std.sys.Fs.remove("$repo_dir/deleted_by_agent.txt")?
+        let a_ab = snapshot_worktree_files(repo_dir, ["a.txt", "b.txt"], DEFAULT_MAX_FILE_BYTES)?
+        let a_del = snapshot_worktree_files(repo_dir, ["deleted_by_agent.txt"], DEFAULT_MAX_FILE_BYTES)?
+
+        let cfg = AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_root
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+            recovery_root_dir: .Some(recovery_root.clone())
+        }
+        let st_h1 = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h1)
+
+        std.sync.Shared.with_mutex(st_h1) { mut st =>
+            let _ = record_managed_undo(mut st, cp_ab, wt_id, "agent", "edit a+b", .Trusted, [
+                ManagedFileChange {
+                    relative_path: "a.txt"
+                    before: b_ab.lookup("a.txt") ?? .Absent
+                    after: a_ab.lookup("a.txt") ?? .Absent
+                },
+                ManagedFileChange {
+                    relative_path: "b.txt"
+                    before: b_ab.lookup("b.txt") ?? .Absent
+                    after: a_ab.lookup("b.txt") ?? .Absent
+                },
+            ])?
+            let _ = record_managed_undo(mut st, cp_del, wt_id, "agent", "delete file", .Trusted, [
+                ManagedFileChange {
+                    relative_path: "deleted_by_agent.txt"
+                    before: b_del.lookup("deleted_by_agent.txt") ?? .Absent
+                    after: a_del.lookup("deleted_by_agent.txt") ?? .Absent
+                },
+            ])?
+        }
+
+        // Case 1 (Finding 1): Crash AFTER writing a.txt on disk BEFORE marking written=true!
+        let rec_id_1: str = ""
+        let ws_l1 = std.sync.Shared.share(st_h1)
+        provide { WorkspaceAdapter.Git(move ws_l1) } {
+            let plan = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+            })?
+            std.sync.Shared.with_mutex(st_h1) { mut st =>
+                st.set_fault_point(.CrashUndoAfterFileWriteBeforeJournalCommit { file_index: 0 })
+            }
+            assert (try btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id.clone()
+                    generation: 2
+                    plan_digest: plan.plan_digest
+                    content_fingerprint: plan.content_fingerprint
+                }
+            })) is .Err(.TransientFailure { .. })
+
+            // a.txt was already mutated on disk, yet the journal has phase=Writing + write_pending=true, written=false!
+            assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "a_base\n"
+            assert std.sys.Fs.read_text("$repo_dir/b.txt")? == "b_agent\n"
+            let .Some(rid1) = std.sync.Shared.with_mutex(st_h1) { st => st.last_recovery_point_id.clone() } else {
+                std.test.fail_msg("missing rec_id_1"); return
+            }
+            rec_id_1 = rid1
+            let persisted1 = load_recovery_point(recovery_root, rec_id_1)?
+            assert persisted1.phase == .Writing
+            assert persisted1.entries[0].write_pending && !persisted1.entries[0].written
+            assert !persisted1.entries[1].write_pending && !persisted1.entries[1].written
+        }
+
+        // Case 2 (Finding 2): Reopen a BRAND-NEW AdapterState (resetting next_recovery_seq=1 at
+        // the SAME generation=2!) and trigger a second undo BEFORE recovering `rec_id_1` ->
+        // MUST allocate a strictly distinct recovery ID and preserve `rec_id_1` intact on disk!
+        let b_fid_before = stat_bound_file_id("$repo_dir/b.txt")?
+        let h_fid_before = stat_bound_file_id("$repo_dir/human.txt")?
+        let rb1 = recover_interrupted_undo(AdapterState.new(cfg)?, rec_id_1, f2)?
+        assert rb1 == .RolledBackExact {
+            recovery_id: rec_id_1.clone()
+            restored_files: ["a.txt"]
+        }
+        assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "a_agent\n"
+        assert stat_bound_file_id("$repo_dir/b.txt")? == b_fid_before
+        assert stat_bound_file_id("$repo_dir/human.txt")? == h_fid_before
+
+        // Now crash at file_index=1 BEFORE journal commit (so a.txt is written=true AND b.txt is write_pending=true!),
+        // then reopen a brand-new AdapterState at same generation=2 and start another undo on `cp_del`!
+        let rec_id_2: str = ""
+        let st_h2 = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h2)
+        let ws_l2 = std.sync.Shared.share(st_h2)
+        provide { WorkspaceAdapter.Git(move ws_l2) } {
+            let plan = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+            })?
+            std.sync.Shared.with_mutex(st_h2) { mut st =>
+                st.set_fault_point(.CrashUndoAfterFileWriteBeforeJournalCommit { file_index: 1 })
+            }
+            assert (try btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id.clone()
+                    generation: 2
+                    plan_digest: plan.plan_digest
+                    content_fingerprint: plan.content_fingerprint
+                }
+            })) is .Err(.TransientFailure { .. })
+            let .Some(rid2) = std.sync.Shared.with_mutex(st_h2) { st => st.last_recovery_point_id.clone() } else {
+                std.test.fail_msg("missing rec_id_2"); return
+            }
+            rec_id_2 = rid2
+            assert rec_id_2 != rec_id_1
+            let p2 = load_recovery_point(recovery_root, rec_id_2)?
+            assert p2.phase == .Writing
+            assert p2.entries[0].written && !p2.entries[0].write_pending
+            assert p2.entries[1].write_pending && !p2.entries[1].written
+        }
+
+        // Reopen brand-new AdapterState #3 (next_recovery_seq resets to 1 at same generation=2!):
+        // 1. Discovers unresolved `rec_id_2` across restart via `list_active_recovery_points`!
+        // 2. REFUSES starting another selective undo on `wt_id` while `rec_id_2` is unresolved!
+        let active_after_crash = list_active_recovery_points_for_worktree(recovery_root, wt_id)?
+        assert active_after_crash.len() == 1 && active_after_crash[0].recovery_id == rec_id_2
+
+        let st_h3 = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+        defer std.sync.Shared.release_mutex(move st_h3)
+        let ws_l3 = std.sync.Shared.share(st_h3)
+        provide { WorkspaceAdapter.Git(move ws_l3) } {
+            let blocked_plan = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_del.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+            })?
+            assert !blocked_plan.can_apply
+            assert btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_del.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id.clone()
+                    generation: 2
+                    plan_digest: blocked_plan.plan_digest
+                    content_fingerprint: blocked_plan.content_fingerprint
+                }
+            })? is .RefusedPrecondition { .. }
+            // Earlier unresolved recovery point `rec_id_2` stayed completely intact on disk!
+            assert load_recovery_point(recovery_root, rec_id_2)?.phase == .Writing
+
+            // Case 2b (Finding 3 — Repeatable mid-rollback crash!):
+            // Simulate a hard crash RIGHT AFTER restoring the first rollback file (`b.txt`, step 0)
+            // BEFORE restoring `a.txt` or finalizing `.RolledBack`!
+            let crash_rb_st = AdapterState.new(cfg)?
+            crash_rb_st.set_fault_point(.CrashUndoRollbackAfterFileRestore { file_index: 0 })
+            assert (try recover_interrupted_undo(crash_rb_st, rec_id_2, f2)) is .Err(.TransientFailure { .. })
+            // `b.txt` is already restored to `b_agent\n`, `a.txt` is still `a_base\n`, and phase is `.RollingBack`!
+            assert std.sys.Fs.read_text("$repo_dir/b.txt")? == "b_agent\n"
+            assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "a_base\n"
+            assert load_recovery_point(recovery_root, rec_id_2)?.phase == .RollingBack
+
+            // Retrying `recover_interrupted_undo` on a freshly reopened adapter cleanly accepts `b.txt`
+            // already in `pre_state` (idempotent!), restores `a.txt`, and marks `.RolledBack`!
+            let rb2_retry = recover_interrupted_undo(AdapterState.new(cfg)?, rec_id_2, f2)?
+            assert rb2_retry == .RolledBackExact {
+                recovery_id: rec_id_2.clone()
+                restored_files: ["a.txt"]
+            }
+            assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "a_agent\n"
+            assert std.sys.Fs.read_text("$repo_dir/b.txt")? == "b_agent\n"
+            assert load_recovery_point(recovery_root, rec_id_2)?.phase == .RolledBack
+
+            // Now no unresolved recovery points remain -> reopened `st_h3` (whose `next_recovery_seq`
+            // started at `1` at same `generation = 2`!) MUST allocate a strictly distinct recovery ID
+            // without overwriting `rec_id_1` or `rec_id_2` on disk!
+            // Case 3 (Finding 3/10): external human edit arrives AFTER drift check + temp staging!
+            // (a) Absent -> Regular pre-image-bound no-clobber check on `deleted_by_agent.txt`!
+            let p_del = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_del.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+            })?
+            assert p_del.can_apply
+            std.sync.Shared.with_mutex(st_h3) { mut st =>
+                st.set_fault_point(.ExternalHumanEditDuringUndoTempStage {
+                    file_index: 0
+                    target_relative_path: "deleted_by_agent.txt"
+                    injected_content: "human_recreated_concurrently\n"
+                })
+            }
+            assert (try btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_del
+                attribution: .Trusted
+                fencing: f2.clone()
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id.clone()
+                    generation: 2
+                    plan_digest: p_del.plan_digest
+                    content_fingerprint: p_del.content_fingerprint
+                }
+            })) is .Err(.TransientFailure { .. })
+            // Human's concurrently created file was NOT clobbered!
+            assert std.sys.Fs.read_text("$repo_dir/deleted_by_agent.txt")? == "human_recreated_concurrently\n"
+
+            let .Some(rec_id_3) = std.sync.Shared.with_mutex(st_h3) { st => st.last_recovery_point_id.clone() } else {
+                std.test.fail_msg("missing rec_id_3"); return
+            }
+            assert rec_id_3 != rec_id_1 && rec_id_3 != rec_id_2
+            assert load_recovery_point(recovery_root, rec_id_1)?.phase == .RolledBack
+            assert load_recovery_point(recovery_root, rec_id_2)?.phase == .RolledBack
+            // Recovering `rec_id_3` sees `deleted_by_agent.txt` was created by human (third state) -> halts!
+            assert recover_interrupted_undo(AdapterState.new(cfg)?, rec_id_3, f2)? is .HaltedHumanEditPreserved { .. }
+            assert std.sys.Fs.read_text("$repo_dir/deleted_by_agent.txt")? == "human_recreated_concurrently\n"
+            let _ = acknowledge_manual_recovery_resolved(AdapterState.new(cfg)?, rec_id_3, f2)?
+
+            // (b) Regular -> Regular pre-image-bound commit check: external human edit lands AFTER
+            //     drift check AND AFTER temp file staging, right before rename!
+            let p_reg = btm.core.WorkspaceAdapter.plan_selective_undo(btm.core.SelectiveUndoPlanRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab.clone()
+                attribution: .Trusted
+                fencing: f2.clone()
+            })?
+            std.sync.Shared.with_mutex(st_h3) { mut st =>
+                st.set_fault_point(.ExternalHumanEditDuringUndoTempStage {
+                    file_index: 0
+                    target_relative_path: "a.txt"
+                    injected_content: "human_saved_during_temp_stage\n"
+                })
+            }
+            assert (try btm.core.WorkspaceAdapter.apply_selective_undo(btm.core.SelectiveUndoApplyRequest {
+                worktree_id: wt_id.clone()
+                target_checkpoint_id: cp_ab
+                attribution: .Trusted
+                fencing: f2
+                approval: bdev.contract.MutationApproval {
+                    target_identity: target_id
+                    generation: 2
+                    plan_digest: p_reg.plan_digest
+                    content_fingerprint: p_reg.content_fingerprint
+                }
+            })) is .Err(.TransientFailure { .. })
+            // Human save during temp-staging window was preserved verbatim, and zero orphan temp files remain!
+            assert std.sys.Fs.read_text("$repo_dir/a.txt")? == "human_saved_during_temp_stage\n"
+            for entry in std.sys.Fs.list(repo_dir)? {
+                assert !entry.name.starts_with(".btm-tmp-")
+            }
+
+            // Case 4 (Finding 11): Exclusion policy is enforced on undo snapshots & managed undo records!
+            write_test_file("$repo_dir/.env", "SECRET=no_undo\n")?
+            assert (try snapshot_worktree_files(repo_dir, [".git/config"], DEFAULT_MAX_FILE_BYTES)) is .Err(.InvalidInput { .. })
+            assert (try snapshot_worktree_files(repo_dir, [".env"], DEFAULT_MAX_FILE_BYTES)) is .Err(.InvalidInput { .. })
+            let cp_excl = bdev.contract.CheckpointId.from_str("cp_uwal_excl1")?
+            std.sync.Shared.with_mutex(st_h3) { mut st =>
+                assert (try record_managed_undo(mut st, cp_excl, wt_id, "agent", "touch .git", .Trusted, [
+                    ManagedFileChange {
+                        relative_path: ".git/HEAD"
+                        before: .Absent
+                        after: .Absent
+                    },
+                ])) is .Err(.InvalidInput { .. })
+                assert (try record_managed_undo(mut st, cp_excl, wt_id, "agent", "touch .env", .Trusted, [
+                    ManagedFileChange {
+                        relative_path: ".env"
+                        before: .Absent
+                        after: .Absent
+                    },
+                ])) is .Err(.InvalidInput { .. })
+            }
+        }
+    }
+}
+
+// ============================================================================
+// 12. Git Security & Invariance Regression Tests (Findings 1, 5, 6, 7):
+//     Sanitized GIT_* Env, Disabled Repo Hooks, Zero .git/index Mutation on
+//     mtime-only Touch, Source-Code Secret Non-False-Positives, & Tracked
+//     Exclusion Fail-Closed Refusal
+// ============================================================================
+
+test "workspace adapter: sanitizes poisoned GIT_* env, blocks repo post-checkout hooks, preserves .git/index on mtime touch, and captures src/tokens.ts without dropping tracked secrets" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-git-hard-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_root = td.join("forks")?
+        init_test_git_repo(repo_dir)?
+
+        // Tracked normal source code files whose names contain `token` / `tokens` (MUST NOT be misclassified!)
+        write_test_file("$repo_dir/src/tokens.ts", "export const TOKEN_V = 1;\n")?
+        write_test_file("$repo_dir/pkg/token.go", "package tok\nconst V = 1\n")?
+        write_test_file("$repo_dir/touched_only.txt", "unchanged_content_bytes\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "base"])?
+
+        // 1. Finding 5: Install an executable FAILING `post-checkout` hook in `.git/hooks/`!
+        let hook_marker = td.join("hook_fired.marker")?
+        let hook_path = "$repo_dir/.git/hooks/post-checkout"
+        write_test_bytes(
+            hook_path,
+            std.bytes.of_str("#!/bin/sh\necho FIRED > \"$hook_marker\"\nexit 99\n"),
+            0o755u32,
+        )?
+
+        let target_id = "wt:main:git-hardened"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_ghard_0001")?
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_ghard_0001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_ghard_0002")?
+        let cp3 = bdev.contract.CheckpointId.from_str("cp_ghard_0003")?
+        let owner = mk_owner("owner_ghard", "run_ghard_01", .Some("fk_ghard_0001"))
+        let f2 = mk_fence(target_id, 2, "holder_ghard")
+
+        let st_h = std.sync.Shared.new_mutex(AdapterState.new(AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_root
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+        })?)
+        defer std.sync.Shared.release_mutex(move st_h)
+
+        // 2. Finding 6: Update mtime ONLY on `touched_only.txt` (identical bytes!) and prove
+        //    inspect, is_clean, and capture_snapshot leave `.git/index` SHA-256 + (dev, ino)
+        //    100% UNCHANGED and do NOT falsely record `touched_only.txt` as modified!
+        let touch_out = std.sys.Process.run_status(std.sys.Command {
+            program: "touch"
+            args: ["-t", "203001010000", "$repo_dir/touched_only.txt"]
+            cwd: repo_dir.clone()
+            stdout: std.sys.Stream.Capture
+            stderr: std.sys.Stream.Capture
+            timeout_ns: DEFAULT_GIT_TIMEOUT_NS
+        })?
+        assert touch_out.status is .Code { code: 0u8 }
+
+        let idx_path = "$repo_dir/.git/index"
+        let idx_bytes_before = std.sys.Fs.read(idx_path)?
+        let idx_sha_before = btm.core.sha256_hex_digest(idx_bytes_before)
+        let idx_fid_before = stat_bound_file_id(idx_path)?
+
+        let ws_l = std.sync.Shared.share(st_h)
+        provide { WorkspaceAdapter.Git(move ws_l) } {
+            let desc_clean = btm.core.WorkspaceAdapter.inspect(wt_id)?
+            assert !desc_clean.dirty
+            assert btm.core.WorkspaceAdapter.is_clean(wt_id)?
+
+            let stg_clean = "stage:ws:ghard_clean"
+            assert btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                checkpoint_id: cp1.clone()
+                worktree_id: wt_id.clone()
+                source_identity: target_id.clone()
+                staging_destination: mk_dest(.StagingDir, stg_clean, target_id, owner, 2)
+                fencing: f2.clone()
+                untracked_policy: .RefuseUntracked
+            })? is .Captured { .. }
+
+            // Exact `.git/index` SHA-256 AND inode untouched after mtime-only touch!
+            assert btm.core.sha256_hex_digest(std.sys.Fs.read(idx_path)?) == idx_sha_before
+            assert stat_bound_file_id(idx_path)? == idx_fid_before
+            let .Some(rep_clean) = std.sync.Shared.with_mutex(st_h) { st => st.last_capture_report.clone() } else {
+                std.test.fail_msg("missing clean capture report"); return
+            }
+            assert rep_clean.unstaged_count == 0
+            assert rep_clean.staged_count == 0
+
+            // 3. Finding 7 (Part A): Modify tracked `src/tokens.ts` and `pkg/token.go`, then
+            //    capture & restore UNDER A POISONED GIT_* ENVIRONMENT (Finding 1)!
+            write_test_file("$repo_dir/src/tokens.ts", "export const TOKEN_V = 2;\n")?
+            git_test(repo_dir, ["add", "src/tokens.ts"])?
+            write_test_file("$repo_dir/pkg/token.go", "package tok\nconst V = 2\n")?
+
+            let watched: Vec<str> = ["src/tokens.ts", "pkg/token.go", "touched_only.txt"]
+            let inv_before = snapshot_source_tree_invariance(repo_dir, watched)?
+
+            let poison = std.sys.EnvPatch.new()
+                .set("GIT_DIR", "$repo_dir/.git")?
+                .set("GIT_INDEX_FILE", "$repo_dir/.git/index")?
+                .set("GIT_WORK_TREE", repo_dir)?
+                .set("GIT_COMMON_DIR", "$repo_dir/.git")?
+                .set("GIT_OBJECT_DIRECTORY", "$repo_dir/.git/objects")?
+                .set("GIT_CONFIG_PARAMETERS", "'core.hooksPath=$repo_dir/.git/hooks'")?
+                .set("GIT_EXTERNAL_DIFF", "/usr/bin/false")?
+
+            provide { std.sys.Env.Overlay(move poison) } {
+                // Verify sanitized env vector strips ALL poisoned GIT_* vars!
+                let sanitized = build_sanitized_git_env()
+                for kv in sanitized {
+                    assert !kv.starts_with("GIT_DIR=")
+                    assert !kv.starts_with("GIT_INDEX_FILE=")
+                    assert !kv.starts_with("GIT_WORK_TREE=")
+                    assert !kv.starts_with("GIT_COMMON_DIR=")
+                    assert !kv.starts_with("GIT_OBJECT_DIRECTORY=")
+                    assert !kv.starts_with("GIT_CONFIG_PARAMETERS=")
+                    assert !kv.starts_with("GIT_EXTERNAL_DIFF=")
+                }
+
+                let stg_tok = "stage:ws:ghard_tok"
+                let .Captured { artifact: art_tok, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp2.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: mk_dest(.StagingDir, stg_tok, target_id, owner, 2)
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("expected Captured for src/tokens.ts + pkg/token.go"); return }
+
+                let stg_tok_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg_tok) }
+                let mat_tok = materialize_staged_artifact_for_test(stg_tok_dir, cp2, art_tok, "lease_ghard", 2)?
+                let fork_id = "wt:fork:ghard_01"
+                let fork_dest = mk_dest(.Worktree, fork_id, target_id, owner, 2)
+
+                // Restore under poisoned GIT_DIR + GIT_INDEX_FILE AND active failing post-checkout hook!
+                assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp2
+                    materialized: mat_tok
+                    destination: fork_dest.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })? is .Restored { .. }
+
+                let fork_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_dir_path(st, fork_id) }
+                // Hook NEVER fired!
+                assert !path_exists_safe(hook_marker)
+                // Both `src/tokens.ts` (staged) and `pkg/token.go` (unstaged) restored losslessly!
+                assert std.sys.Fs.read_text("$fork_dir/src/tokens.ts")? == "export const TOKEN_V = 2;\n"
+                assert std.sys.Fs.read_text("$fork_dir/pkg/token.go")? == "package tok\nconst V = 2\n"
+                // Source repo tree + `.git/index` remained 100% untouched despite poisoned GIT_DIR/GIT_INDEX_FILE!
+                assert snapshot_source_tree_invariance(repo_dir, watched)? == inv_before
+
+                assert btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                    ownership: fork_dest.ownership
+                    fencing: f2.clone()
+                })? is .Cleaned { .. }
+            }
+
+            // 4. Finding 5 (Part B): Failed `git worktree add` (invalid commit OID) leaves ZERO
+            //    registered worktrees behind!
+            let bogus_dir = td.join("bogus_wt")?
+            let bogus_bundle = SnapshotBundle {
+                format_version: SNAPSHOT_BUNDLE_VERSION
+                magic: SNAPSHOT_BUNDLE_MAGIC
+                checkpoint_id: cp3.value.clone()
+                source_identity: target_id.clone()
+                repo_common_dir_digest: btm.core.sha256_str_digest("x")
+                head_revision: "1111111111111111111111111111111111111111"
+                head_state: .Detached
+                staged_index_digest: btm.core.sha256_str_digest("y")
+                has_tracked_exclusions: false
+                lockfiles: []
+                config_migration_digest: btm.core.sha256_str_digest("z")
+                staged_entries: []
+                unstaged_entries: []
+                untracked_entries: []
+                exclusions: []
+                bundle_digest: ""
+            }.with_computed_digest()
+            assert (try materialize_bundle_into_worktree(
+                repo_dir, bogus_dir, bogus_bundle, DEFAULT_GIT_TIMEOUT_NS, DEFAULT_MAX_FILE_BYTES,
+            )) is .Err(_)
+            assert !path_exists_safe(bogus_dir)
+            let wt_list = std.text.from_utf8_slice(run_git_checked_bytes(
+                repo_dir, ["worktree", "list", "--porcelain"], true, DEFAULT_GIT_TIMEOUT_NS, "wt list",
+            )?)?
+            assert !wt_list.contains("bogus_wt")
+
+            // 5. Finding 7 (Part B): A genuinely modified tracked secret (`.env`) MUST fail closed
+            //    with `RefusedUnsupportedState` rather than silently dropping the edit!
+            write_test_file("$repo_dir/.env", "TRACKED_SECRET=v1\n")?
+            git_test(repo_dir, ["add", "-f", ".env"])?
+            git_test(repo_dir, ["commit", "-m", "track env"])?
+            write_test_file("$repo_dir/.env", "TRACKED_SECRET=v2_modified\n")?
+
+            assert btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                checkpoint_id: cp3
+                worktree_id: wt_id
+                source_identity: target_id.clone()
+                staging_destination: mk_dest(.StagingDir, "stage:ws:ghard_env", target_id, owner, 2)
+                fencing: f2
+                untracked_policy: .RefuseUntracked
+            })? is .RefusedUnsupportedState { unsupported_item: ".env", required: true, .. }
+        }
+    }
+}
+
+// ============================================================================
+// 13. Durable Operation Journal & Startup Reconciliation Tests (Finding 4):
+//     True Hard `kill -9` Crash States Across Capture, Restore, and Handoff
+//     (ZERO Inline Cleanup Shortcuts!)
+// ============================================================================
+
+priv fn count_registered_worktrees(repo_dir: str) -> u64 needs { std.sys.Env, std.sys.Process } fails { btm.core.AdapterError } {
+    let raw = run_git_checked_bytes(
+        repo_dir, ["worktree", "list", "--porcelain"], true, DEFAULT_GIT_TIMEOUT_NS, "worktree list",
+    )?
+    let text = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        _ => fail btm.core.AdapterError.Unavailable {
+            provider: "git"
+            reason: "non-UTF-8 output from git worktree list --porcelain"
+        }
+    }
+    let count: u64 = 0
+    for line in text.split("\n") {
+        if line.starts_with("worktree ") {
+            count += 1
+        }
+    }
+    count
+}
+
+test "workspace adapter: reconcile_on_startup heals all hard kill-9 crash states across capture, restore, and handoff without inline cleanup" {
+    provide { std.sys.Host } {
+        let td = std.r#test.TempDir.with_prefix("btm-ws-reconcile-")?
+        defer close_test_temp_dir(move td)
+
+        let repo_dir = td.join("repo")?
+        let staging_root = td.join("staging")?
+        let forks_root = td.join("forks")?
+        let recovery_root = td.join("recovery")?
+        init_test_git_repo(repo_dir)?
+
+        write_test_file("$repo_dir/app.txt", "version_v1\n")?
+        git_test(repo_dir, ["add", "."])?
+        git_test(repo_dir, ["commit", "-m", "v1"])?
+
+        let target_id = "wt:main:reconcile-hard"
+        let wt_id = bdev.contract.WorktreeId.from_str("wt_rec_000001")?
+        let cp1 = bdev.contract.CheckpointId.from_str("cp_rec_000001")?
+        let cp2 = bdev.contract.CheckpointId.from_str("cp_rec_000002")?
+        let owner_a = mk_owner("owner_rec_a", "run_rec_01", .Some("fk_rec_00001"))
+        let owner_b = mk_owner("owner_rec_b", "run_rec_02", .Some("fk_rec_00002"))
+        let f2 = mk_fence(target_id, 2, "holder_rec")
+        let f3 = mk_fence(target_id, 3, "holder_rec")
+
+        let cfg = AdapterConfig {
+            source_identity: target_id.clone()
+            source_worktree_path: repo_dir.clone()
+            staging_root_dir: staging_root
+            forks_root_dir: forks_root
+            current_generation: 2
+            source_worktree_id: .Some(wt_id.clone())
+            recovery_root_dir: .Some(recovery_root.clone())
+        }
+
+        // Crash Point A: Hard `kill -9` capture crash AFTER creating staging dir + pending marker + blob!
+        let stg_id_1 = "stage:ws:rec_cap1"
+        let stg_dest_1 = mk_dest(.StagingDir, stg_id_1, target_id, owner_a, 2)
+        let stg_dir_1 = ""
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            stg_dir_1 = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg_id_1) }
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashCaptureAfterStagingDir) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: stg_dest_1.clone()
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        // Verify true hard crash state: staging dir + pending marker + op journal remain on disk!
+        assert path_exists_safe(stg_dir_1)
+        assert path_exists_safe(ownership_sidecar_path(stg_dir_1))
+        assert !list_op_journal_ids(recovery_root)?.is_empty()
+
+        // Reopen fresh adapter and reconcile_on_startup -> heals completely so recapture succeeds!
+        let fresh_a = AdapterState.new(cfg)?
+        let rep_a = reconcile_on_startup(mut fresh_a)?
+        assert rep_a.reconciled_ops.len() == 1 && rep_a.reconciled_ops[0].outcome == "rolled_back"
+        assert !path_exists_safe(stg_dir_1)
+        assert !path_exists_safe(ownership_sidecar_path(stg_dir_1))
+        assert list_op_journal_ids(recovery_root)?.is_empty()
+
+        // Now capture v1 and v2 cleanly for restore/handoff crash tests!
+        let mat1_opt: Option<btm.core.MaterializedArtifact> = .None
+        let mat2_opt: Option<btm.core.MaterializedArtifact> = .None
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                let .Captured { artifact: art1, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp1.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: stg_dest_1
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("expected retry capture v1"); return }
+                mat1_opt = .Some(materialize_staged_artifact_for_test(stg_dir_1, cp1, art1, "lease_rec1", 2)?)
+
+                write_test_file("$repo_dir/app.txt", "version_v2\n")?
+                let stg_id_2 = "stage:ws:rec_cap2"
+                let .Captured { artifact: art2, .. } = btm.core.WorkspaceAdapter.capture_snapshot(btm.core.WorkspaceCaptureRequest {
+                    checkpoint_id: cp2.clone()
+                    worktree_id: wt_id.clone()
+                    source_identity: target_id.clone()
+                    staging_destination: mk_dest(.StagingDir, stg_id_2, target_id, owner_a, 2)
+                    fencing: f2.clone()
+                    untracked_policy: .RefuseUntracked
+                })? else { std.test.fail_msg("expected capture v2"); return }
+                let stg_dir_2 = std.sync.Shared.with_mutex(st_h) { st => resolve_staging_dir_path(st, stg_id_2) }
+                mat2_opt = .Some(materialize_staged_artifact_for_test(stg_dir_2, cp2, art2, "lease_rec2", 2)?)
+            }
+        }
+        let .Some(mat1) = mat1_opt else { std.test.fail_msg("mat1"); return }
+        let .Some(mat2) = mat2_opt else { std.test.fail_msg("mat2"); return }
+
+        // Crash Point B: Hard `kill -9` restore crash AFTER `git worktree move`, BEFORE marker commit!
+        let fork_id = "wt:fork:rec_01"
+        let fork_a2 = mk_dest(.Worktree, fork_id, target_id, owner_a, 2)
+        let fork_dir = ""
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            fork_dir = std.sync.Shared.with_mutex(st_h) { st => resolve_fork_dir_path(st, fork_id) }
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashRestoreAfterMoveBeforeMarkerCommit) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1.clone()
+                    materialized: mat1.clone()
+                    destination: fork_a2.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        // True hard crash state: moved worktree + pending marker remain on disk, 2 worktrees registered!
+        assert path_exists_safe(fork_dir)
+        assert path_exists_safe(ownership_sidecar_path(fork_dir))
+        assert count_registered_worktrees(repo_dir)? == 2
+
+        let fresh_b = AdapterState.new(cfg)?
+        let rep_b = reconcile_on_startup(mut fresh_b)?
+        assert rep_b.reconciled_ops.len() == 1 && rep_b.reconciled_ops[0].outcome == "rolled_back"
+        assert !path_exists_safe(fork_dir)
+        assert !path_exists_safe(ownership_sidecar_path(fork_dir))
+        assert count_registered_worktrees(repo_dir)? == 1
+
+        // Fresh restore now succeeds cleanly on the exact same fork_id!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp1
+                    materialized: mat1
+                    destination: fork_a2.clone()
+                    fencing: f2.clone()
+                    expected_source_identity: target_id.clone()
+                })? is .Restored { .. }
+            }
+        }
+        let prior_dir_id = stat_bound_dir_id(fork_dir)?
+        write_test_file("$fork_dir/local_work.txt", "PRIOR_OWNER_A_WORK\n")?
+
+        let fork_b3 = mk_dest(.Worktree, fork_id, target_id, owner_b, 3)
+        let ho = btm.core.OwnershipHandoff {
+            previous_ownership: fork_a2.ownership.clone()
+            new_ownership: fork_b3.ownership.clone()
+            handoff_reason: "reconcile handoff crash tests"
+        }
+
+        // Crash Point C: Hard `kill -9` handoff crash AFTER moving prior worktree aside (`rbk_wt` + `stage_dir`)!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashHandoffAfterPriorMove) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp2.clone()
+                    materialized: mat2.clone()
+                    destination: fork_b3.clone()
+                    fencing: f3.clone()
+                    expected_source_identity: target_id.clone()
+                    ownership_handoff: .Some(ho.clone())
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        // True hard crash state: `dest_dir` absent, 3 worktrees registered (main + rbk_wt + stage_dir)!
+        assert !path_exists_safe(fork_dir)
+        assert count_registered_worktrees(repo_dir)? == 3
+
+        let fresh_c = AdapterState.new(cfg)?
+        let rep_c = reconcile_on_startup(mut fresh_c)?
+        assert rep_c.reconciled_ops.len() == 1 && rep_c.reconciled_ops[0].outcome == "rolled_back"
+        // Prior worktree restored with EXACT original inode, data, and owner_a marker; only 2 worktrees (main + fork)!
+        assert stat_bound_dir_id(fork_dir)? == prior_dir_id
+        assert std.sys.Fs.read_text("$fork_dir/local_work.txt")? == "PRIOR_OWNER_A_WORK\n"
+        assert count_registered_worktrees(repo_dir)? == 2
+
+        // Crash Point D: Hard `kill -9` handoff crash AFTER swapping new worktree into `dest_dir`, BEFORE marker swap!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashHandoffAfterSwapBeforeMarkerCommit) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp2.clone()
+                    materialized: mat2.clone()
+                    destination: fork_b3.clone()
+                    fencing: f3.clone()
+                    expected_source_identity: target_id.clone()
+                    ownership_handoff: .Some(ho.clone())
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        // True hard crash state: `fork_dir` holds uncommitted v2, prior is at `rbk_wt`, 3 worktrees registered!
+        assert std.sys.Fs.read_text("$fork_dir/app.txt")? == "version_v2\n"
+        assert count_registered_worktrees(repo_dir)? == 3
+
+        let fresh_d = AdapterState.new(cfg)?
+        let rep_d = reconcile_on_startup(mut fresh_d)?
+        assert rep_d.reconciled_ops.len() == 1 && rep_d.reconciled_ops[0].outcome == "rolled_back"
+        assert stat_bound_dir_id(fork_dir)? == prior_dir_id
+        assert std.sys.Fs.read_text("$fork_dir/app.txt")? == "version_v1\n"
+        assert std.sys.Fs.read_text("$fork_dir/local_work.txt")? == "PRIOR_OWNER_A_WORK\n"
+        assert count_registered_worktrees(repo_dir)? == 2
+
+        // Crash Point E: Hard `kill -9` handoff crash AFTER marker commit, BEFORE removing displaced `rbk_wt`!
+        {
+            let st_h = std.sync.Shared.new_mutex(AdapterState.new(cfg)?)
+            defer std.sync.Shared.release_mutex(move st_h)
+            std.sync.Shared.with_mutex(st_h) { mut st => st.set_fault_point(.HardCrashHandoffAfterMarkerCommitBeforeCleanup) }
+            let ws_l = std.sync.Shared.share(st_h)
+            provide { WorkspaceAdapter.Git(move ws_l) } {
+                assert (try btm.core.WorkspaceAdapter.restore_disposable(btm.core.WorkspaceRestoreRequest {
+                    checkpoint_id: cp2
+                    materialized: mat2
+                    destination: fork_b3.clone()
+                    fencing: f3.clone()
+                    expected_source_identity: target_id
+                    ownership_handoff: .Some(ho)
+                })) is .Err(.TransientFailure { .. })
+            }
+        }
+        assert count_registered_worktrees(repo_dir)? == 3
+
+        let fresh_e = AdapterState.new(cfg)?
+        let rep_e = reconcile_on_startup(mut fresh_e)?
+        assert rep_e.reconciled_ops.len() == 1 && rep_e.reconciled_ops[0].outcome == "completed_cleanup"
+        assert fresh_e.current_generation == 3
+        assert std.sys.Fs.read_text("$fork_dir/app.txt")? == "version_v2\n"
+        assert count_registered_worktrees(repo_dir)? == 2
+        // Reconcile is idempotent on second run!
+        let rep_e2 = reconcile_on_startup(mut fresh_e)?
+        assert rep_e2.reconciled_ops.is_empty()
+
+        // Final cleanup of the reconciled handed-off worktree succeeds cleanly!
+        let st_h_final = std.sync.Shared.new_mutex(fresh_e)
+        defer std.sync.Shared.release_mutex(move st_h_final)
+        let ws_l_final = std.sync.Shared.share(st_h_final)
+        provide { WorkspaceAdapter.Git(move ws_l_final) } {
+            assert btm.core.WorkspaceAdapter.cleanup_owned(btm.core.CleanupRequest {
+                ownership: fork_b3.ownership
+                fencing: f3
+            })? is .Cleaned { .. }
+        }
+        assert count_registered_worktrees(repo_dir)? == 1
     }
 }

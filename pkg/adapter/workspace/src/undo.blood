@@ -342,7 +342,8 @@ pub fn capture_live_managed_file_state(
     }
 }
 
-/// Captures exact `ManagedFileState` for a list of relative paths inside a real worktree.
+/// Captures exact `ManagedFileState` for a list of relative paths inside a real worktree,
+/// refusing `.git/` and policy-excluded secret/cache paths.
 pub fn snapshot_worktree_files(
     worktree_path: str,
     relative_paths: Vec<str>,
@@ -351,6 +352,18 @@ pub fn snapshot_worktree_files(
     let canon = canonicalize_with_existing_ancestor(worktree_path)
     let out: Map<str, ManagedFileState> = Map.new()
     for rel in relative_paths {
+        if !btm.core.is_safe_relative_artifact_path(rel) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "undo.relative_path"
+                reason: "unsafe relative path '$rel'"
+            }
+        }
+        if classify_policy_exclusion(rel) is .Some(ex) {
+            fail btm.core.AdapterError.InvalidInput {
+                field: "undo.relative_path"
+                reason: "refusing to snapshot excluded path '$rel' (${ex.detail})"
+            }
+        }
         let (state, _) = capture_live_managed_file_state(canon, rel, max_file_bytes)?
         out.insert(rel.clone(), state)
     }
@@ -412,16 +425,38 @@ pub fn ManagedUndoRecord.validate(rec: ManagedUndoRecord) fails { btm.core.Adapt
                 reason: "unsafe relative path '${ch.relative_path}'"
             }
         }
-        if ch.renamed_from is .Some(rf) && !btm.core.is_safe_relative_artifact_path(rf) {
+        if classify_policy_exclusion(ch.relative_path) is .Some(ex) {
             fail btm.core.AdapterError.InvalidInput {
-                field: "managed_undo.changes.renamed_from"
-                reason: "unsafe renamed_from path '$rf'"
+                field: "managed_undo.changes.relative_path"
+                reason: "refusing managed undo on policy-excluded path '${ch.relative_path}' (${ex.detail})"
             }
         }
-        if ch.renamed_to is .Some(rt) && !btm.core.is_safe_relative_artifact_path(rt) {
-            fail btm.core.AdapterError.InvalidInput {
-                field: "managed_undo.changes.renamed_to"
-                reason: "unsafe renamed_to path '$rt'"
+        if ch.renamed_from is .Some(rf) {
+            if !btm.core.is_safe_relative_artifact_path(rf) {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "managed_undo.changes.renamed_from"
+                    reason: "unsafe renamed_from path '$rf'"
+                }
+            }
+            if classify_policy_exclusion(rf) is .Some(ex) {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "managed_undo.changes.renamed_from"
+                    reason: "refusing managed undo on policy-excluded rename source '$rf' (${ex.detail})"
+                }
+            }
+        }
+        if ch.renamed_to is .Some(rt) {
+            if !btm.core.is_safe_relative_artifact_path(rt) {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "managed_undo.changes.renamed_to"
+                    reason: "unsafe renamed_to path '$rt'"
+                }
+            }
+            if classify_policy_exclusion(rt) is .Some(ex) {
+                fail btm.core.AdapterError.InvalidInput {
+                    field: "managed_undo.changes.renamed_to"
+                    reason: "refusing managed undo on policy-excluded rename destination '$rt' (${ex.detail})"
+                }
             }
         }
     }
@@ -556,24 +591,173 @@ pub fn RecoveryPointRecord.validate(rec: RecoveryPointRecord) fails { btm.core.A
     }
 }
 
-priv fn persist_recovery_point(
-    recovery_root_dir: str,
-    rec: RecoveryPointRecord,
-) -> RecoveryPointRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
-    let sealed = rec.with_computed_digest()
-    let dir = recovery_points_dir(recovery_root_dir)
-    ensure_real_dir_all(dir)?
-    let path = recovery_point_file(recovery_root_dir, sealed.recovery_id)
-    let bytes = std.bytes.of_str(std.json.encode(sealed))
-    let _ = write_file_atomic_with_mode(path, bytes, .Some(0o600u32), .Stable)?
-    sealed
+/// Returns true if `phase` represents an unresolved/active recovery point that must be
+/// recovered or explicitly acknowledged before starting another selective undo on that worktree.
+pub fn is_active_recovery_phase(phase: RecoveryPhase) -> bool {
+    phase is .Created | .Writing | .Interrupted | .RollingBack | .ManualRecoveryConflict
 }
 
-/// Reads and validates a persisted `RecoveryPointRecord` from disk.
-pub fn load_recovery_point(
+/// Scans `recovery_root_dir/recovery_points/` on disk and returns every unresolved selective-undo
+/// recovery point sorted deterministically by `recovery_id`. Fails closed if any persisted
+/// recovery point file is corrupted or symlinked so interrupted undos are never silently skipped.
+pub fn list_active_recovery_points(
+    recovery_root_dir: str,
+) -> Vec<RecoveryPointRecord> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let dir = recovery_points_dir(recovery_root_dir)
+    if !path_present_or_dangling(dir) {
+        return []
+    }
+    if has_untrusted_symlink_component(dir) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "recovery points directory '$dir' traverses a symbolic link"
+        }
+    }
+    let dir_entries = try {
+        std.sys.Fs.list(dir)?
+    } catch {
+        err => fail btm.core.AdapterError.Unavailable {
+            provider: "workspace"
+            reason: "failed listing recovery points dir '$dir': $err"
+        }
+    }
+    let ids: Vec<str> = []
+    for ent in dir_entries {
+        if ent.name.ends_with(".json") && !ent.name.starts_with(".btm-tmp-") {
+            let id_len = ent.name.len() - 5
+            if id_len > 0 {
+                ids.push(ent.name[0..id_len].clone())
+            }
+        }
+    }
+    let sorted_ids = sort_strings_unique(ids)
+    let active: Vec<RecoveryPointRecord> = []
+    for rid in sorted_ids {
+        let rec = load_recovery_point(recovery_root_dir, rid)?
+        if is_active_recovery_phase(rec.phase) {
+            active.push(rec)
+        }
+    }
+    active
+}
+
+/// Returns all unresolved selective-undo recovery points belonging to `worktree_id`.
+pub fn list_active_recovery_points_for_worktree(
+    recovery_root_dir: str,
+    worktree_id: bdev.contract.WorktreeId,
+) -> Vec<RecoveryPointRecord> needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let all = list_active_recovery_points(recovery_root_dir)?
+    let out: Vec<RecoveryPointRecord> = []
+    for rec in all {
+        if rec.worktree_id == worktree_id {
+            out.push(rec.clone())
+        }
+    }
+    out
+}
+
+/// Explicitly marks a `ManualRecoveryConflict` recovery point as `ManuallyResolved` after an
+/// operator has inspected and reconciled external edits, unblocking future selective undos.
+pub fn acknowledge_manual_recovery_resolved(
+    st: AdapterState,
+    recovery_id: str,
+    fencing: btm.core.FencingToken,
+) -> RecoveryPointRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    fencing.verify_against(st.source_identity, st.current_generation)?
+    let bound = load_recovery_point_bound(st.recovery_root_dir, recovery_id)?
+    let rec = bound.rec.clone()
+    if rec.target_identity != st.source_identity {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "recovery point '$recovery_id' belongs to target '${rec.target_identity}', not '${st.source_identity}'"
+        }
+    }
+    if !(rec.phase is .ManualRecoveryConflict) {
+        fail btm.core.AdapterError.PreconditionFailed {
+            reason: "recovery point '$recovery_id' is in phase '${rec.phase}', expected ManualRecoveryConflict"
+        }
+    }
+    let updated = update_bound_recovery_point(
+        st.recovery_root_dir,
+        bound,
+        RecoveryPointRecord { phase: .ManuallyResolved, ..rec },
+    )?
+    updated.rec
+}
+
+/// Bound handle to a persisted recovery point on disk so every phase transition updates
+/// ONLY its exact `(dev, ino)` and prior bytes without ever clobbering another record.
+priv struct BoundRecoveryRecord {
+    rec: RecoveryPointRecord
+    fid: BoundFileId
+    bytes: Vec<u8>
+}
+
+/// Exclusively allocates a brand-new `recovery_id` and persists the initial `RecoveryPointRecord`
+/// using kernel-enforced `O_CREAT | O_EXCL` + no-clobber `link(2)` so a reopened adapter or
+/// retry at the same generation can NEVER overwrite an earlier unresolved recovery point.
+priv fn create_exclusive_recovery_point(
+    recovery_root_dir: str,
+    start_seq: u64,
+    template: RecoveryPointRecord,
+) -> (BoundRecoveryRecord, u64) needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let dir = recovery_points_dir(recovery_root_dir)
+    ensure_real_dir_all(dir)?
+    let cur_seq = start_seq
+    for attempt in 0u64..64u64 {
+        let seq = cur_seq
+        cur_seq = seq + 1
+        let (pid, seed) = std.sys.Fs.temp_seed("btm-rec")
+        let rec_hash = btm.core.sha256_str_digest(
+            "btm.ws.rec_id.v2|${template.target_identity}|${template.checkpoint_id.value}|$seq|${template.generation}|$pid|$seed|$attempt",
+        )
+        let candidate_id = "rec_ws_${seq}_${rec_hash[7..19]}"
+        let sealed = (RecoveryPointRecord {
+            recovery_id: candidate_id.clone()
+            ..template.clone()
+        }).with_computed_digest()
+        let path = recovery_point_file(recovery_root_dir, candidate_id)
+        let bytes = std.bytes.of_str(std.json.encode(sealed))
+        if create_exclusive_file_bytes_bound(path, bytes, .Some(0o600u32))? is .Some(fid) {
+            try {
+                sync_dir(dir)?
+            } catch {
+                err => fail btm.core.AdapterError.TransientFailure {
+                    operation: "create_exclusive_recovery_point.sync_dir"
+                    reason: "failed syncing recovery_points dir '$dir': $err"
+                }
+            }
+            return (BoundRecoveryRecord { rec: sealed, fid, bytes }, cur_seq)
+        }
+    }
+    fail btm.core.AdapterError.TransientFailure {
+        operation: "create_exclusive_recovery_point"
+        reason: "exhausted exclusive recovery point ID allocation attempts in '$dir'"
+    }
+}
+
+/// Durably updates an existing recovery point in place ONLY when its live `(dev, ino)` and
+/// exact bytes still match `bound`, preserving durability and preventing cross-record clobber.
+priv fn update_bound_recovery_point(
+    recovery_root_dir: str,
+    bound: BoundRecoveryRecord,
+    next_rec: RecoveryPointRecord,
+) -> BoundRecoveryRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    let sealed = next_rec.with_computed_digest()
+    let path = recovery_point_file(recovery_root_dir, sealed.recovery_id)
+    let next_bytes = std.bytes.of_str(std.json.encode(sealed))
+    let next_fid = replace_bound_file_atomic(path, bound.fid, bound.bytes, next_bytes)?
+    BoundRecoveryRecord {
+        rec: sealed
+        fid: next_fid
+        bytes: next_bytes
+    }
+}
+
+/// Reads and validates a persisted `RecoveryPointRecord` from disk together with its bound
+/// `(dev, ino)` and raw bytes.
+priv fn load_recovery_point_bound(
     recovery_root_dir: str,
     recovery_id: str,
-) -> RecoveryPointRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+) -> BoundRecoveryRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if !bdev.contract.is_valid_opaque_id(recovery_id) {
         fail btm.core.AdapterError.InvalidInput {
             field: "recovery_id"
@@ -589,6 +773,7 @@ pub fn load_recovery_point(
     if !path_present_or_dangling(path) {
         fail btm.core.AdapterError.NotFound { resource: recovery_id.clone() }
     }
+    let fid = stat_bound_file_id(path)?
     let raw = try {
         std.sys.Fs.read_text(path)?
     } catch {
@@ -601,6 +786,13 @@ pub fn load_recovery_point(
             reason: "recovery point '$path' is not valid UTF-8"
         }
     }
+    let bytes = std.bytes.of_str(raw)
+    if !file_matches_bound(path, fid, bytes) {
+        fail btm.core.AdapterError.TransientFailure {
+            operation: "load_recovery_point_bound"
+            reason: "recovery point '$path' changed while reading"
+        }
+    }
     let rec = try {
         std.json.decode<RecoveryPointRecord>(raw)?
     } catch {
@@ -610,7 +802,15 @@ pub fn load_recovery_point(
         }
     }
     rec.validate()?
-    rec
+    BoundRecoveryRecord { rec, fid, bytes }
+}
+
+/// Reads and validates a persisted `RecoveryPointRecord` from disk.
+pub fn load_recovery_point(
+    recovery_root_dir: str,
+    recovery_id: str,
+) -> RecoveryPointRecord needs { std.sys.Fs } fails { btm.core.AdapterError } {
+    load_recovery_point_bound(recovery_root_dir, recovery_id)?.rec
 }
 
 /// Planned write action computed for one file during three-way selective undo planning.
@@ -842,7 +1042,7 @@ pub fn compute_live_selective_undo_plan(
     worktree_id: bdev.contract.WorktreeId,
     checkpoint_id: bdev.contract.CheckpointId,
     requested_attribution: btm.core.AttributionStrength,
-) -> ComputedUndoPlan needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> ComputedUndoPlan needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     let wt_path = resolve_worktree_path(st, worktree_id)?
     let ident = inspect_git_code_identity(
         worktree_id,
@@ -982,8 +1182,13 @@ pub fn compute_live_selective_undo_plan(
         planned_writes: write_digests
     })
     let plan_digest = btm.core.sha256_str_digest(plan_payload)
+    let active_rps = list_active_recovery_points_for_worktree(st.recovery_root_dir, worktree_id)?
     let trusted = effective_attr is .Trusted
-    let can_apply = trusted && (conflict is .None) && has_record && !sorted_revert.is_empty()
+    let can_apply = trusted
+        && (conflict is .None)
+        && has_record
+        && !sorted_revert.is_empty()
+        && active_rps.is_empty()
 
     ComputedUndoPlan {
         public_plan: btm.core.SelectiveUndoPlan {
@@ -1102,11 +1307,26 @@ priv fn watches_all_intact(
     drifted
 }
 
-priv fn apply_managed_file_state_to_worktree(
+priv struct StagedEditFault {
+    target_relative_path: str
+    injected_content: str
+}
+
+/// Applies `target` to `canonical_root/rel_path` strictly bound to `(expected_pre_state, expected_pre_fid)`:
+/// - `Absent -> Regular`: uses kernel no-clobber `create_exclusive_file_bytes_bound` so a
+///   concurrently created file is NEVER overwritten.
+/// - `Regular -> Regular`: stages the replacement into an exclusive sibling temp file first,
+///   then commits via `commit_bound_staged_replacement` ONLY if the live file STILL matches its
+///   exact `(expected_pre_fid, pre_bytes, pre_mode)` immediately before `rename_os`.
+/// - `Regular -> Absent`: re-verifies exact `(expected_pre_fid, pre_bytes, pre_mode)` right
+///   before `remove_if_file_id_strict`.
+priv fn apply_managed_file_state_bound(
     canonical_root: str,
     rel_path: str,
-    target: ManagedFileState,
+    expected_pre_state: ManagedFileState,
     expected_pre_fid: Option<BoundFileId>,
+    target: ManagedFileState,
+    staged_fault: Option<StagedEditFault>,
 ) -> Option<BoundFileId> needs { std.sys.Fs } fails { btm.core.AdapterError } {
     if !btm.core.is_safe_relative_artifact_path(rel_path) {
         fail btm.core.AdapterError.InvalidInput {
@@ -1117,25 +1337,42 @@ priv fn apply_managed_file_state_to_worktree(
     let full_path = std.path.normalize("$canonical_root/$rel_path")
     match target {
         .Absent => {
-            if expected_pre_fid is .Some(fid) {
-                match remove_if_file_id_strict(full_path, fid) {
-                    .Removed | .AlreadyAbsent => {
-                        if (try std.path.parent(full_path)) is .Ok(p) && !p.is_empty() {
-                            let _ = sync_dir_best_effort(p)
-                        }
-                        .None
-                    }
-                    .InodeMismatch { detail } => fail btm.core.AdapterError.TransientFailure {
-                        operation: "undo.delete_inode_drift"
-                        reason: detail
-                    }
-                    .IoFailed { detail } => fail btm.core.AdapterError.TransientFailure {
-                        operation: "undo.delete_io"
-                        reason: detail
-                    }
+            let .Regular { bytes_b64: pre_b64, mode: pre_mode, .. } = expected_pre_state else {
+                if !path_present_or_dangling(full_path) {
+                    return .None
                 }
-            } else {
-                .None
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "undo.delete_unexpected_file"
+                    reason: "unexpected file present at '$rel_path' where Absent was expected"
+                }
+            }
+            let .Some(fid) = expected_pre_fid else {
+                fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "missing bound file_id before deleting '$rel_path'"
+                }
+            }
+            let pre_bytes = base64_decode(pre_b64)?
+            if !file_matches_bound_with_mode(full_path, fid, pre_bytes, pre_mode) {
+                fail btm.core.AdapterError.TransientFailure {
+                    operation: "undo.delete_drift"
+                    reason: "target '$rel_path' drifted from checked pre-image before deletion; refusing to unlink"
+                }
+            }
+            match remove_if_file_id_strict(full_path, fid) {
+                .Removed | .AlreadyAbsent => {
+                    if (try std.path.parent(full_path)) is .Ok(p) && !p.is_empty() {
+                        let _ = sync_dir_best_effort(p)
+                    }
+                    .None
+                }
+                .InodeMismatch { detail } => fail btm.core.AdapterError.TransientFailure {
+                    operation: "undo.delete_inode_drift"
+                    reason: detail
+                }
+                .IoFailed { detail } => fail btm.core.AdapterError.TransientFailure {
+                    operation: "undo.delete_io"
+                    reason: detail
+                }
             }
         }
         .Regular { bytes_b64, mode, .. } => {
@@ -1171,8 +1408,66 @@ priv fn apply_managed_file_state_to_worktree(
                 }
             }
             let raw = base64_decode(bytes_b64)?
-            let new_fid = write_file_atomic_with_mode(full_path, raw, .Some(mode & 0o777u32), .Ordered)?
-            .Some(new_fid)
+            let target_mode = mode & 0o777u32
+            match expected_pre_state {
+                .Absent => {
+                    if staged_fault is .Some(sf) {
+                        let inject_path = std.path.normalize("$canonical_root/${sf.target_relative_path}")
+                        let _ = write_file_atomic_with_mode(
+                            inject_path,
+                            std.bytes.of_str(sf.injected_content),
+                            .Some(0o644u32),
+                            .Ordered,
+                        )?
+                    }
+                    match create_exclusive_file_bytes_bound(full_path, raw, .Some(target_mode))? {
+                        .Some(new_fid) => .Some(new_fid)
+                        .None => fail btm.core.AdapterError.TransientFailure {
+                            operation: "undo.create_occupied"
+                            reason: "target '$rel_path' became occupied by a concurrent file while undo prepared to restore it; refusing overwrite"
+                        }
+                    }
+                }
+                .Regular { bytes_b64: pre_b64, mode: pre_mode, .. } => {
+                    let .Some(pre_fid) = expected_pre_fid else {
+                        fail btm.core.AdapterError.PreconditionFailed {
+                            reason: "missing bound pre_file_id for regular-file replacement '$rel_path'"
+                        }
+                    }
+                    let pre_bytes = base64_decode(pre_b64)?
+                    let (tmp_path, tmp_fid) = stage_exclusive_temp_file_with_mode(
+                        full_path,
+                        raw,
+                        target_mode,
+                        .Ordered,
+                    )?
+                    // Deterministic test fault simulating an editor saving `target_relative_path`
+                    // AFTER the replacement temp file was staged and BEFORE commit re-verification!
+                    if staged_fault is .Some(sf) {
+                        let inject_path = std.path.normalize("$canonical_root/${sf.target_relative_path}")
+                        let _ = write_file_atomic_with_mode(
+                            inject_path,
+                            std.bytes.of_str(sf.injected_content),
+                            .Some(0o644u32),
+                            .Ordered,
+                        )?
+                    }
+                    let committed_fid = commit_bound_staged_replacement(BoundReplaceSpec {
+                        tmp_path
+                        tmp_fid
+                        target_path: full_path
+                        expected_fid: pre_fid
+                        expected_bytes: pre_bytes
+                        expected_mode: pre_mode & 0o777u32
+                        replacement_bytes: raw
+                        replacement_mode: target_mode
+                    })?
+                    .Some(committed_fid)
+                }
+                .Symlink { .. } => fail btm.core.AdapterError.PreconditionFailed {
+                    reason: "refusing to overwrite symlink pre-state during selective undo for '$rel_path'"
+                }
+            }
         }
         .Symlink { .. } => fail btm.core.AdapterError.PreconditionFailed {
             reason: "refusing to write symlink during selective undo for '$rel_path'"
@@ -1184,12 +1479,15 @@ priv fn apply_managed_file_state_to_worktree(
 /// 1. Enforces `AttributionStrength` (`Weak` -> `RefusedWeakAttribution`).
 /// 2. Verifies ALL FOUR fields of `MutationApproval` via production `btm.core.MutationPrecondition.verify`.
 /// 3. Halts with zero mutations on any conflict (`RefusedConflict`).
-/// 4. Creates & durably persists `RecoveryPointRecord` BEFORE writing the first tracked file.
-/// 5. Writes each target sequentially with per-file pre-write drift & external-edit guards.
+/// 4. Exclusively allocates & durably persists a non-clobbering `RecoveryPointRecord` BEFORE
+///    writing the first tracked file.
+/// 5. Persists write-ahead intent (`write_pending = true`) BEFORE mutating each target, binds
+///    every regular/absent/delete mutation directly to the checked pre-image `(dev, ino)` + bytes
+///    + mode, and updates the journal durably after each write.
 pub fn execute_selective_undo(
     mut st: AdapterState,
     req: btm.core.SelectiveUndoApplyRequest,
-) -> btm.core.SelectiveUndoApplyOutcome needs { std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
+) -> btm.core.SelectiveUndoApplyOutcome needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { btm.core.AdapterError } {
     req.fencing.verify_against(st.source_identity, st.current_generation)?
     let wt_path = resolve_worktree_path(st, req.worktree_id)?
     let canon_root = canonicalize_with_existing_ancestor(wt_path)
@@ -1198,6 +1496,15 @@ pub fn execute_selective_undo(
     if req.attribution is .Weak {
         return btm.core.SelectiveUndoApplyOutcome.RefusedWeakAttribution {
             diff_fallback_available: true
+        }
+    }
+    // Block starting a new selective undo while any unresolved recovery point exists on disk
+    // for this worktree (survives adapter restarts).
+    let active_rps = list_active_recovery_points_for_worktree(st.recovery_root_dir, req.worktree_id)?
+    if !active_rps.is_empty() {
+        let blocker = active_rps[0].clone()
+        return btm.core.SelectiveUndoApplyOutcome.RefusedPrecondition {
+            reason: "unresolved recovery point '${blocker.recovery_id}' (phase=${blocker.phase}) exists for worktree '${req.worktree_id.value}'; recover or resolve it before starting another selective undo"
         }
     }
     let computed = compute_live_selective_undo_plan(
@@ -1239,14 +1546,6 @@ pub fn execute_selective_undo(
         }
     }
 
-    // Build and durably persist RecoveryPointRecord BEFORE writing the first tracked file!
-    let seq = st.next_recovery_seq
-    st.next_recovery_seq = seq + 1
-    let rec_hash = btm.core.sha256_str_digest(
-        "btm.ws.rec_id.v1|${st.source_identity}|${req.target_checkpoint_id.value}|$seq|${st.current_generation}",
-    )
-    let recovery_id = "rec_ws_${seq}_${rec_hash[7..15]}"
-
     let entries: Vec<RecoveryFileEntry> = Vec.with_capacity(computed.planned_writes.len())
     for pw in computed.planned_writes {
         entries.push(RecoveryFileEntry {
@@ -1254,6 +1553,7 @@ pub fn execute_selective_undo(
             pre_state: pw.pre_state.clone()
             pre_file_id: pw.pre_file_id
             target_state: pw.target_state.clone()
+            write_pending: false
             written: false
             written_file_id: .None
         })
@@ -1268,29 +1568,34 @@ pub fn execute_selective_undo(
         }
     }
 
-    let rec = persist_recovery_point(
+    // Exclusively allocate & durably persist RecoveryPointRecord BEFORE touching the first file!
+    let template = RecoveryPointRecord {
+        version: RECOVERY_POINT_VERSION
+        recovery_id: ""
+        checkpoint_id: req.target_checkpoint_id.clone()
+        worktree_id: req.worktree_id.clone()
+        target_identity: st.source_identity.clone()
+        generation: st.current_generation
+        approval: req.approval.clone()
+        phase: .Created
+        entries
+        preserved_human_watches: computed.preserved_human_watches.clone()
+        record_digest: ""
+    }
+    let (bound, next_seq) = create_exclusive_recovery_point(
         st.recovery_root_dir,
-        RecoveryPointRecord {
-            version: RECOVERY_POINT_VERSION
-            recovery_id: recovery_id.clone()
-            checkpoint_id: req.target_checkpoint_id.clone()
-            worktree_id: req.worktree_id.clone()
-            target_identity: st.source_identity.clone()
-            generation: st.current_generation
-            approval: req.approval.clone()
-            phase: .Created
-            entries
-            preserved_human_watches: computed.preserved_human_watches.clone()
-            record_digest: ""
-        },
+        st.next_recovery_seq,
+        template,
     )?
+    st.next_recovery_seq = next_seq
+    let recovery_id = bound.rec.recovery_id.clone()
     st.last_recovery_point_id = .Some(recovery_id.clone())
 
-    // Write each planned file sequentially with per-target precondition & external-edit guards.
-    let count = rec.entries.len()
+    // Write each planned file sequentially with write-ahead intent + pre-image-bound replacement.
+    let count = bound.rec.entries.len()
     for i in 0..count {
         // Optional deterministic test fault simulating an external human edit landing mid-write
-        // right before writing file `i`!
+        // right before the per-file drift check for file `i`.
         let fault_copy = st.fault_point.clone()
         if fault_copy is .ExternalHumanEditBeforeFileWrite {
             file_index,
@@ -1312,9 +1617,9 @@ pub fn execute_selective_undo(
         // 1. All independent human files must remain untouched.
         // 2. All already-written files `0..i` must still match their written post-images.
         // 3. Target file `i` must still match its recorded pre-image and `(dev, ino)`.
-        let drifted_human = watches_all_intact(canon_root, rec.preserved_human_watches, st.max_file_bytes)
+        let drifted_human = watches_all_intact(canon_root, bound.rec.preserved_human_watches, st.max_file_bytes)
         let prior_ok = for prev_i in 0..i {
-            let pe = rec.entries[prev_i]
+            let pe = bound.rec.entries[prev_i]
             if !live_matches_managed_state(
                 canon_root,
                 pe.relative_path,
@@ -1327,7 +1632,7 @@ pub fn execute_selective_undo(
         } else {
             true
         }
-        let cur_e = rec.entries[i].clone()
+        let cur_e = bound.rec.entries[i].clone()
         let cur_ok = live_matches_managed_state(
             canon_root,
             cur_e.relative_path,
@@ -1336,9 +1641,11 @@ pub fn execute_selective_undo(
             st.max_file_bytes,
         )
         if !drifted_human.is_empty() || !prior_ok || !cur_ok {
-            rec = persist_recovery_point(
+            let cur_rec = bound.rec.clone()
+            bound = update_bound_recovery_point(
                 st.recovery_root_dir,
-                RecoveryPointRecord { phase: .Interrupted, ..rec },
+                bound,
+                RecoveryPointRecord { phase: .Interrupted, ..cur_rec },
             )?
             fail btm.core.AdapterError.TransientFailure {
                 operation: "apply_selective_undo.mid_write_drift"
@@ -1346,33 +1653,100 @@ pub fn execute_selective_undo(
             }
         }
 
-        let new_fid = apply_managed_file_state_to_worktree(
+        // Step A (Write-Ahead Intent): durably record `phase: .Writing` and
+        // `entries[i].write_pending = true` BEFORE mutating `cur_e.relative_path` so a crash
+        // immediately after the rename/unlink is always recoverable!
+        let intent_entries = bound.rec.entries.clone()
+        intent_entries[i] = RecoveryFileEntry {
+            write_pending: true
+            ..cur_e.clone()
+        }
+        let pre_intent_rec = bound.rec.clone()
+        bound = update_bound_recovery_point(
+            st.recovery_root_dir,
+            bound,
+            RecoveryPointRecord {
+                phase: .Writing
+                entries: intent_entries
+                ..pre_intent_rec
+            },
+        )?
+
+        // Optional deterministic test fault simulating an external editor saving the target
+        // file AFTER the drift check and AFTER temp staging, immediately BEFORE rename!
+        let staged_fault: Option<StagedEditFault> = match st.fault_point.clone() {
+            .ExternalHumanEditDuringUndoTempStage {
+                file_index,
+                target_relative_path,
+                injected_content,
+            } if file_index == i => {
+                st.fault_point = .None
+                .Some(StagedEditFault { target_relative_path, injected_content })
+            }
+            _ => .None
+        }
+
+        // Step B (Bound Mutation): apply strictly bound to checked `(pre_state, pre_file_id)`.
+        let write_res = try apply_managed_file_state_bound(
             canon_root,
             cur_e.relative_path,
-            cur_e.target_state,
+            cur_e.pre_state,
             cur_e.pre_file_id,
-        )?
-        let updated_entries = rec.entries.clone()
-        updated_entries[i] = RecoveryFileEntry {
+            cur_e.target_state,
+            staged_fault,
+        )
+        let new_fid = match write_res {
+            .Ok(fid) => fid
+            .Err(err) => {
+                let err_rec = bound.rec.clone()
+                bound = update_bound_recovery_point(
+                    st.recovery_root_dir,
+                    bound,
+                    RecoveryPointRecord { phase: .Interrupted, ..err_rec },
+                )?
+                fail err.clone()
+            }
+        }
+
+        // Optional deterministic test fault simulating a hard process crash RIGHT AFTER the
+        // file mutation succeeded on disk and BEFORE the post-write journal commit!
+        // Notice: `bound` STILL has `phase: .Writing` and `entries[i].write_pending: true`
+        // durably persisted on disk — proving post-crash reconciliation recovers it cleanly!
+        if st.fault_point is .CrashUndoAfterFileWriteBeforeJournalCommit { file_index } && file_index == i {
+            st.fault_point = .None
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "apply_selective_undo.crash_before_journal_commit"
+                reason: "simulated hard crash after mutating '${cur_e.relative_path}' before post-write journal update; write-ahead recovery point '$recovery_id' persisted"
+            }
+        }
+
+        // Step C (Journal Commit): durably clear `write_pending` and record `written = true` + `written_file_id`.
+        let done_entries = bound.rec.entries.clone()
+        done_entries[i] = RecoveryFileEntry {
+            write_pending: false
             written: true
             written_file_id: new_fid
             ..cur_e.clone()
         }
-        rec = persist_recovery_point(
+        let pre_done_rec = bound.rec.clone()
+        bound = update_bound_recovery_point(
             st.recovery_root_dir,
+            bound,
             RecoveryPointRecord {
                 phase: .Writing
-                entries: updated_entries
-                ..rec
+                entries: done_entries
+                ..pre_done_rec
             },
         )?
 
-        // Optional deterministic test fault simulating a process crash immediately after file `i`.
+        // Optional deterministic test fault simulating a crash after the post-write journal commit.
         if st.fault_point is .CrashUndoAfterFileWrite { file_index } && file_index == i {
             st.fault_point = .None
-            rec = persist_recovery_point(
+            let crash_rec = bound.rec.clone()
+            bound = update_bound_recovery_point(
                 st.recovery_root_dir,
-                RecoveryPointRecord { phase: .Interrupted, ..rec },
+                bound,
+                RecoveryPointRecord { phase: .Interrupted, ..crash_rec },
             )?
             fail btm.core.AdapterError.TransientFailure {
                 operation: "apply_selective_undo.crash_mid_write"
@@ -1381,9 +1755,11 @@ pub fn execute_selective_undo(
         }
     }
 
-    let _ = persist_recovery_point(
+    let final_rec = bound.rec.clone()
+    let _ = update_bound_recovery_point(
         st.recovery_root_dir,
-        RecoveryPointRecord { phase: .Completed, ..rec },
+        bound,
+        RecoveryPointRecord { phase: .Completed, ..final_rec },
     )?
     st.current_generation += 1
     btm.core.SelectiveUndoApplyOutcome.Applied {
@@ -1393,28 +1769,38 @@ pub fn execute_selective_undo(
     }
 }
 
-/// Performs safe conditional rollback of an interrupted selective undo from its durable
-/// recovery point (`workspace_mutation_sm.blood` `RecoverRollback` invariants):
+priv struct ScheduledRollbackItem {
+    entry_index: u64
+    relative_path: str
+    expected_live_state: ManagedFileState
+    expected_live_fid: Option<BoundFileId>
+    restore_to_state: ManagedFileState
+}
+
+/// Performs safe, idempotent, repeatable conditional rollback of an interrupted selective undo
+/// from its durable recovery point (`workspace_mutation_sm.blood` `RecoverRollback` invariants):
 /// - Verifies live generation & fencing token.
-/// - Revalidates EVERY preserved human file, EVERY written file's post-image, and EVERY
-///   unwritten file's pre-image BEFORE restoring anything.
-/// - Halts in `ManualRecoveryConflict` (retaining the recovery point intact and touching ZERO
-///   files) if ANY external human edit or identity drift occurred.
-/// - On clean rollback, restores ONLY files actually written (`written == true`) back to their
-///   exact `pre_state`, leaving unwritten files and human files untouched.
+/// - Accepts `Created`, `Writing`, `Interrupted`, and `RollingBack` phases and reconciles any
+///   written or `write_pending` entry matching EITHER its recorded `pre_state` (already restored
+///   or pre-mutation no-op) OR its recorded `target_state` (needs restore).
+/// - Halts in `ManualRecoveryConflict` ONLY on a third (external human) state, preserving human
+///   edits untouched and making rollback safely repeatable after a mid-rollback crash!
+/// - Persists `phase: .RollingBack` BEFORE mutating the first file and binds every rollback write
+///   strictly to its checked live `(dev, ino)` + bytes + mode.
 pub fn recover_interrupted_undo(
     st: AdapterState,
     recovery_id: str,
     fencing: btm.core.FencingToken,
 ) -> UndoRecoveryOutcome needs { std.sys.Fs } fails { btm.core.AdapterError } {
     fencing.verify_against(st.source_identity, st.current_generation)?
-    let rec = load_recovery_point(st.recovery_root_dir, recovery_id)?
+    let bound = load_recovery_point_bound(st.recovery_root_dir, recovery_id)?
+    let rec = bound.rec.clone()
     if rec.target_identity != st.source_identity {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "recovery point '$recovery_id' belongs to target '${rec.target_identity}', not '${st.source_identity}'"
         }
     }
-    if !(rec.phase is .Writing | .Interrupted) {
+    if !(rec.phase is .Created | .Writing | .Interrupted | .RollingBack) {
         fail btm.core.AdapterError.PreconditionFailed {
             reason: "recovery point '$recovery_id' is in phase '${rec.phase}' and cannot be rolled back"
         }
@@ -1425,8 +1811,9 @@ pub fn recover_interrupted_undo(
     // 1. Check preserved independent human files.
     let human_drifted = watches_all_intact(canon_root, rec.preserved_human_watches, st.max_file_bytes)
     if !human_drifted.is_empty() {
-        let _ = persist_recovery_point(
+        let _ = update_bound_recovery_point(
             st.recovery_root_dir,
+            bound,
             RecoveryPointRecord { phase: .ManualRecoveryConflict, ..rec },
         )?
         return UndoRecoveryOutcome.HaltedHumanEditPreserved {
@@ -1436,51 +1823,83 @@ pub fn recover_interrupted_undo(
         }
     }
 
-    // 2. Verify EVERY written file STILL matches its exact post-image (`written_file_id` + bytes + mode).
+    // 2. Inspect EVERY entry (written, write_pending, and unwritten) and build the exact
+    //    bound rollback plan BEFORE mutating a single file.
+    //    Any written or write_pending entry matching EITHER `pre_state` (already restored /
+    //    pre-write no-op) OR `target_state` (needs restore) is safe; ONLY a third state halts!
     let written_drifted: Vec<str> = []
-    for e in rec.entries {
-        if e.written {
-            if !live_matches_managed_state(
-                canon_root,
-                e.relative_path,
-                e.target_state,
-                e.written_file_id,
-                st.max_file_bytes,
-            ) {
+    let unwritten_drifted: Vec<str> = []
+    let forward_items: Vec<ScheduledRollbackItem> = []
+
+    for idx in 0..rec.entries.len() {
+        let e = rec.entries[idx].clone()
+        if e.written || e.write_pending {
+            let live_res = try capture_live_managed_file_state(canon_root, e.relative_path, st.max_file_bytes)
+            let .Ok((live_state, live_fid)) = live_res else {
                 written_drifted.push(e.relative_path.clone())
+                continue
+            }
+            if live_state == e.pre_state {
+                // Already in exact pre-undo state (either crash happened before the write landed,
+                // or a prior interrupted rollback already restored this file): idempotent no-op!
+                continue
+            }
+            let target_fid_ok = if e.written {
+                match e.written_file_id {
+                    .Some(wfid) => live_fid == .Some(wfid)
+                    .None => true
+                }
+            } else {
+                true
+            }
+            if live_state == e.target_state && target_fid_ok {
+                forward_items.push(ScheduledRollbackItem {
+                    entry_index: idx
+                    relative_path: e.relative_path.clone()
+                    expected_live_state: e.target_state.clone()
+                    expected_live_fid: live_fid
+                    restore_to_state: e.pre_state.clone()
+                })
+            } else {
+                // Third state (external human edit) or drifted inode on a written target!
+                written_drifted.push(e.relative_path.clone())
+            }
+        } else {
+            let live_res = try capture_live_managed_file_state(canon_root, e.relative_path, st.max_file_bytes)
+            let .Ok((live_state, live_fid)) = live_res else {
+                unwritten_drifted.push(e.relative_path.clone())
+                continue
+            }
+            let fid_ok = if rec.phase is .RollingBack {
+                true
+            } else {
+                match e.pre_file_id {
+                    .Some(pfid) => live_fid == .Some(pfid)
+                    .None => true
+                }
+            }
+            if live_state != e.pre_state || !fid_ok {
+                unwritten_drifted.push(e.relative_path.clone())
             }
         }
     }
+
     if !written_drifted.is_empty() {
-        let _ = persist_recovery_point(
+        let _ = update_bound_recovery_point(
             st.recovery_root_dir,
+            bound,
             RecoveryPointRecord { phase: .ManualRecoveryConflict, ..rec },
         )?
         return UndoRecoveryOutcome.HaltedHumanEditPreserved {
             recovery_id: recovery_id.clone()
             conflicting_paths: written_drifted
-            reason: "already-written undo file was externally modified after partial write; halting rollback to preserve human edits"
-        }
-    }
-
-    // 3. Verify EVERY unwritten file STILL matches its exact pre-image (`pre_file_id` + bytes + mode).
-    let unwritten_drifted: Vec<str> = []
-    for e in rec.entries {
-        if !e.written {
-            if !live_matches_managed_state(
-                canon_root,
-                e.relative_path,
-                e.pre_state,
-                e.pre_file_id,
-                st.max_file_bytes,
-            ) {
-                unwritten_drifted.push(e.relative_path.clone())
-            }
+            reason: "written or in-flight undo file was externally modified after partial write; halting rollback to preserve human edits"
         }
     }
     if !unwritten_drifted.is_empty() {
-        let _ = persist_recovery_point(
+        let _ = update_bound_recovery_point(
             st.recovery_root_dir,
+            bound,
             RecoveryPointRecord { phase: .ManualRecoveryConflict, ..rec },
         )?
         return UndoRecoveryOutcome.HaltedIdentityDrifted {
@@ -1490,22 +1909,100 @@ pub fn recover_interrupted_undo(
         }
     }
 
-    // 4. Clean exact rollback: restore ONLY files where `written == true`!
-    let restored: Vec<str> = []
-    for e in rec.entries {
-        if e.written {
-            let _ = apply_managed_file_state_to_worktree(
-                canon_root,
-                e.relative_path,
-                e.pre_state,
-                e.written_file_id,
-            )?
-            restored.push(e.relative_path.clone())
-        }
+    // 3. Persist `phase: .RollingBack` durably BEFORE writing the first rollback file so a
+    //    mid-rollback crash is always explicitly recorded and safely repeatable on restart!
+    if !(bound.rec.phase is .RollingBack) {
+        let cur_r = bound.rec.clone()
+        bound = update_bound_recovery_point(
+            st.recovery_root_dir,
+            bound,
+            RecoveryPointRecord { phase: .RollingBack, ..cur_r },
+        )?
     }
-    let _ = persist_recovery_point(
+
+    // Roll back in reverse write order (LIFO), re-verifying preserved human watches and exact
+    // live `(dev, ino)` + bytes + mode right before committing each file!
+    let rollback_items: Vec<ScheduledRollbackItem> = Vec.with_capacity(forward_items.len())
+    let rev_i = forward_items.len()
+    while rev_i > 0 {
+        rev_i -= 1
+        rollback_items.push(forward_items[rev_i].clone())
+    }
+
+    let restored: Vec<str> = []
+    for step_idx in 0..rollback_items.len() {
+        let item = rollback_items[step_idx].clone()
+        let mid_human = watches_all_intact(canon_root, bound.rec.preserved_human_watches, st.max_file_bytes)
+        if !mid_human.is_empty() {
+            let cur_r = bound.rec.clone()
+            let _ = update_bound_recovery_point(
+                st.recovery_root_dir,
+                bound,
+                RecoveryPointRecord { phase: .ManualRecoveryConflict, ..cur_r },
+            )?
+            return UndoRecoveryOutcome.HaltedHumanEditPreserved {
+                recovery_id: recovery_id.clone()
+                conflicting_paths: mid_human
+                reason: "independent human file changed during rollback; halting to preserve human edits"
+            }
+        }
+        let apply_res = try apply_managed_file_state_bound(
+            canon_root,
+            item.relative_path,
+            item.expected_live_state,
+            item.expected_live_fid,
+            item.restore_to_state,
+            .None,
+        )
+        if apply_res is .Err(_) {
+            let cur_r = bound.rec.clone()
+            let _ = update_bound_recovery_point(
+                st.recovery_root_dir,
+                bound,
+                RecoveryPointRecord { phase: .ManualRecoveryConflict, ..cur_r },
+            )?
+            return UndoRecoveryOutcome.HaltedHumanEditPreserved {
+                recovery_id: recovery_id.clone()
+                conflicting_paths: [item.relative_path.clone()]
+                reason: "target '${item.relative_path}' changed concurrently during rollback; halted without overwriting"
+            }
+        }
+
+        // Optional deterministic test fault simulating a hard process crash RIGHT AFTER restoring
+        // `step_idx` and BEFORE updating the recovery point journal! Retrying `recover_interrupted_undo`
+        // must cleanly observe `live_state == pre_state` for this file and finish the remaining files.
+        if st.fault_point is .CrashUndoRollbackAfterFileRestore { file_index } && file_index == step_idx {
+            fail btm.core.AdapterError.TransientFailure {
+                operation: "recover_interrupted_undo.crash_mid_rollback"
+                reason: "simulated hard crash after restoring '${item.relative_path}' during rollback; retry recover_interrupted_undo to complete"
+            }
+        }
+
+        let cur_r = bound.rec.clone()
+        let next_entries = cur_r.entries.clone()
+        let old_e = next_entries[item.entry_index].clone()
+        next_entries[item.entry_index] = RecoveryFileEntry {
+            write_pending: false
+            written: false
+            written_file_id: .None
+            ..old_e
+        }
+        bound = update_bound_recovery_point(
+            st.recovery_root_dir,
+            bound,
+            RecoveryPointRecord {
+                phase: .RollingBack
+                entries: next_entries
+                ..cur_r
+            },
+        )?
+        restored.push(item.relative_path.clone())
+    }
+    let final_r = bound.rec.clone()
+    let _ = update_bound_recovery_point(
         st.recovery_root_dir,
-        RecoveryPointRecord { phase: .RolledBack, ..rec },
+        bound,
+        RecoveryPointRecord { phase: .RolledBack, ..final_r },
     )?
     UndoRecoveryOutcome.RolledBackExact {
         recovery_id: recovery_id.clone()

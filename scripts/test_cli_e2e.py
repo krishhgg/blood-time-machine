@@ -1365,6 +1365,118 @@ def main() -> int:
         assert not huge_dest.exists()
         checks += 1
 
+        # 7f-3. Non-ASCII UTF-8 paths (`café` NFC/NFD/CAFÉ + macOS `/.vol/<dev>/<ino>`) fail closed exit 2
+        #       with valid JSON envelope (never rc 101 `utf8_boundary` trap, zero writes inside protected dirs!)
+        utf8_parent = restore_root / "caf\u00e9"
+        utf8_parent.mkdir()
+        utf8_nfd_parent = restore_root / "cafe\u0301"
+        utf8_upper_parent = restore_root / "CAF\u00c9"
+        utf8_state = utf8_parent / "state"
+        utf8_fx = seed_five_domain_project(utf8_parent)
+        utf8_repo: Path = utf8_fx["repo"]
+        utf8_uploads: Path = utf8_parent / "uploads"
+        proc_u_save = run_bdev(
+            binary,
+            ["save", "utf8-e2e", "--state-root", str(utf8_state), "--json"],
+            utf8_repo,
+            env=r_env,
+            check_cwd_unchanged=False,
+        )
+        assert proc_u_save.returncode == 0 and proc_u_save.stderr == "", (
+            f"utf8 save failed: rc={proc_u_save.returncode} out={proc_u_save.stdout!r} err={proc_u_save.stderr!r}"
+        )
+        utf8_bad_dests: list[tuple[str, Path, Path]] = [
+            ("utf8-nfc-in-repo", utf8_repo / "fl_nfc", utf8_repo / "fl_nfc"),
+        ]
+        nfc_stat = os.stat(utf8_parent)
+        if utf8_nfd_parent.exists() and (os.stat(utf8_nfd_parent).st_dev, os.stat(utf8_nfd_parent).st_ino) == (nfc_stat.st_dev, nfc_stat.st_ino):
+            utf8_bad_dests.extend(
+                [
+                    ("utf8-nfd-in-repo", utf8_nfd_parent / "repo" / "fl_nfd", utf8_repo / "fl_nfd"),
+                    ("utf8-nfd-in-uploads", utf8_nfd_parent / "uploads" / "fl_nfd", utf8_uploads / "fl_nfd"),
+                    (
+                        "utf8-nfd-in-registry",
+                        utf8_nfd_parent / "state" / "forks" / "registry" / "fl_nfd",
+                        utf8_state / "forks" / "registry" / "fl_nfd",
+                    ),
+                ]
+            )
+        if utf8_upper_parent.exists() and (os.stat(utf8_upper_parent).st_dev, os.stat(utf8_upper_parent).st_ino) == (nfc_stat.st_dev, nfc_stat.st_ino):
+            utf8_bad_dests.append(
+                ("utf8-upper-in-repo", utf8_upper_parent / "repo" / "fl_up", utf8_repo / "fl_up")
+            )
+        u_repo_st = os.stat(utf8_repo)
+        u_src_st = os.stat(utf8_repo / "src")
+        vol_repo_path = Path(f"/.vol/{u_repo_st.st_dev}/{u_repo_st.st_ino}")
+        if vol_repo_path.exists():
+            utf8_bad_dests.extend(
+                [
+                    ("volfs-repo", vol_repo_path / "fl_vol", utf8_repo / "fl_vol"),
+                    (
+                        "volfs-repo-sub",
+                        Path(f"/.vol/{u_src_st.st_dev}/{u_src_st.st_ino}") / "fl_vol_sub",
+                        utf8_repo / "src" / "fl_vol_sub",
+                    ),
+                ]
+            )
+        for u_lbl, bad_u_dest, check_absent in utf8_bad_dests:
+            proc_ub = run_bdev(
+                binary,
+                [
+                    "restore",
+                    "utf8-e2e",
+                    "--dest",
+                    str(bad_u_dest),
+                    "--state-root",
+                    str(utf8_state),
+                    "--json",
+                ],
+                utf8_repo,
+                env=r_env,
+                check_cwd_unchanged=False,
+            )
+            assert proc_ub.returncode == 2 and proc_ub.stderr == "", (
+                f"{u_lbl}: expected exit 2 JSON, got rc={proc_ub.returncode} out={proc_ub.stdout!r} err={proc_ub.stderr!r}"
+            )
+            env_ub = assert_valid_json_envelope(proc_ub.stdout, root_schema, u_lbl)
+            assert env_ub["errors"][0]["code"] == "PRECONDITION_FAILED"
+            assert not check_absent.exists(), f"{u_lbl}: unexpectedly wrote {check_absent}"
+        checks += 1
+
+        # 7f-4. CLI-level `RESTORE_FAILED` assertion (never `SAVE_FAILED`!) on read-only `--dest` parent
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            ro_parent = restore_root / "ro-dest-parent"
+            ro_parent.mkdir()
+            os.chmod(ro_parent, 0o555)
+            try:
+                proc_rf = run_bdev(
+                    binary,
+                    [
+                        "restore",
+                        "checkout-flow",
+                        "--dest",
+                        str(ro_parent / "blocked_fork"),
+                        "--state-root",
+                        str(r_state),
+                        "--json",
+                    ],
+                    r_repo,
+                    env=r_env,
+                    check_cwd_unchanged=False,
+                )
+            finally:
+                os.chmod(ro_parent, 0o755)
+            assert proc_rf.returncode == 1 and proc_rf.stderr == "", (
+                f"restore-failed expected exit 1 JSON, got rc={proc_rf.returncode} out={proc_rf.stdout!r} err={proc_rf.stderr!r}"
+            )
+            env_rf = assert_valid_json_envelope(proc_rf.stdout, root_schema, "restore-failed-readonly-dest")
+            assert env_rf["status"] == "error" and env_rf["ok"] is False
+            assert env_rf["errors"][0]["code"] == "RESTORE_FAILED", (
+                f"expected RESTORE_FAILED, got {env_rf['errors']}"
+            )
+            assert list((r_state / "engine_journals").iterdir()) == []
+            checks += 1
+
         # 7g. Schema drift refusal (ALTER TABLE on live SQLite -> --current-code fails exit 2 SCHEMA_DRIFT,
         #     zero leftover fork dir created!)
         forks_before_drift = sorted(p.name for p in (r_state / "forks").iterdir())
